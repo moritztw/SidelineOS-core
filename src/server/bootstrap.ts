@@ -17,7 +17,26 @@ const CORE_MIGRATIONS: Array<{ name: string; sql: string }> = [
   },
 ];
 
+/**
+ * Erkennt ein bestehendes v0.1-Schema (core.teams ohne club_id) vor dem Ausführen von 001_core_v2.sql
+ * und bricht mit einer klaren Handlungsanweisung statt eines rohen Indexfehlers ab.
+ */
+async function pruefeKeinLegacyV1Schema(db: CoreDatabaseClient): Promise<void> {
+  const spalten = await db.query<{ column_name: string }>(
+    `SELECT column_name
+     FROM information_schema.columns
+     WHERE table_schema = 'core' AND table_name = 'teams'`
+  );
+  if (spalten.rows.length > 0 && !spalten.rows.some((r) => r.column_name === 'club_id')) {
+    throw new Error(
+      'Inkompatibles v0.1-Datenbankschema im Schema "core" erkannt (Spalte "core.teams.club_id" fehlt). ' +
+        'SidelineOS-core v0.2.0 erfordert ein sauberes v2-Schema: Backup prüfen, "DROP SCHEMA core CASCADE;" ausführen und Dienst neu starten.'
+    );
+  }
+}
+
 async function fuehreCoreMigrationenAus(db: CoreDatabaseClient): Promise<void> {
+  await pruefeKeinLegacyV1Schema(db);
   for (const migration of CORE_MIGRATIONS) {
     await db.exec(migration.sql);
     const checksum = crypto.createHash('sha256').update(migration.sql).digest('hex');

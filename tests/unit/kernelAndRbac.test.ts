@@ -183,4 +183,25 @@ describe('Core v0.2.0 Kernel, Club->Team RBAC (#23), Archivierung (#25) & Onboar
       await freshDb.close();
     }
   });
+
+  it('erkennt ein inkompatibles v0.1-Schema (core.teams ohne club_id) mit klarer Fehlermeldung', async () => {
+    const config = loadCoreConfig({
+      DATABASE_URL: '',
+      PGLITE_DATA_DIR: '',
+      SESSION_SECRET: 'legacy-guard-test-secret-32-chars-min',
+    });
+    const legacyDb = await erstelleDatenbankClient(config);
+    try {
+      await legacyDb.exec(`
+        CREATE SCHEMA core;
+        CREATE TABLE core.teams (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+      `);
+      await assert.rejects(
+        () => bootstrapCoreInstance(legacyDb, config),
+        /Inkompatibles v0\.1-Datenbankschema.*DROP SCHEMA core CASCADE/
+      );
+    } finally {
+      await legacyDb.close();
+    }
+  });
 });

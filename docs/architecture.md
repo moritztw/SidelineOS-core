@@ -1,84 +1,47 @@
-# SidelineOS-Core — System- & Architektur-Dokumentation
+# SidelineOS-Core v0.2.0 — System- & Micro-Kernel-Architektur
 
-Dieses Dokument beschreibt die verbindliche Architektur von **SidelineOS-Core**: ein schlanker, mandantenfähiger **Core** (Auth, Einladungen, Teams/Saisons, S3-Broker, Plugin Store) kombiniert mit **unabhängigen GitHub-Plugins** über das `@sidelineos/plugin-sdk`.
-
----
-
-## 1. Architekturprinzipien (KISS & Core/Plugin-Trennung)
-
-1. **Schlanker Core statt fachlichem Monolith:** SidelineOS-Core stellt ausschließlich Startseite, Authentifizierung (`/login`), Einladungs-Registrierung (`/invite/<token>`), globale Benutzerkonten, dauerhafte Multi-Saison-Teams (Multi-Unit), zentrale Einstellungsseiten (`User`, `Team`, `Sysadmin`), S3-/SMTP-Infrastruktur sowie den **Plugin Store** bereit.
-2. **Entkoppelte GitHub-Plugins (`@sidelineos/plugin-sdk`):** Fachmodule wie `video-analysis`, `playbook` oder `roster-attendance` werden als eigenständige Plugins gegen `src/sdk/plugin.ts` entwickelt. Sie können jeweils in eigenen GitHub-Repositories gepflegt, unabhängig versioniert und im Sysadmin-Plugin-Store installiert oder deinstalliert werden (Details siehe [Plugin SDK Spezifikation](plugin-sdk.md)).
-3. **Zweistufige Freigabe & ENV-Bootstrap:** Die Ersteinrichtung erfolgt deployment-unabhängig ausschließlich über `.env` (`INITIAL_SYSADMIN_*`, S3, SMTP) ohne Browser-Wizard. Plugins werden über die Sysadmin-GUI im Plugin Store installiert und pro Mandant/Team freigeschaltet oder ausgeblendet.
-4. **Stateless Anwendungscontainer & S3 Object Storage:** Keine lokale Medienspeicherung im Container. Alle Dateien liegen in einem S3-kompatiblen Object Storage (MinIO, Hetzner Object Storage, Ceph, AWS S3) unter strikten team- und plugin-isolierten Präfixen (`teams/{teamId}/plugins/{pluginSlug}/`).
-5. **Datenbank als Single Source of Truth:** Core-Tabellen und isolierte Plugin-Tabellen (`mod_<plugin>_*`) liegen in PostgreSQL – keine Manifest-Dateien auf S3 als Datenquelle.
+Dieses Dokument beschreibt die verbindliche Architektur von **SidelineOS-Core v0.2.0**: ein schlanker, sportart- und speicherort-agnostischer **Micro-Kernel** kombiniert mit **unabhängigen System- und Fach-Plugins** über `@sidelineos/plugin-sdk` **v2.0**.
 
 ---
 
-## 2. Multi-Tenancy, Rollenmodell (RBAC) & Konto-Portabilität
+## 1. Architekturprinzipien (KISS & Micro-Kernel)
 
-| Rolle | Befugnisse | Datenzugriff |
+1. **Minimaler Core-Kernel:** `SidelineOS-core` enthält ausschließlich:
+   - Authentifizierung, `scrypt`-Passwort-Hashing, `HttpOnly`/Bearer-Sessions & Ersteinrichtung (`/api/v2/auth/*`)
+   - Mandanten- und Rollenmodell `Club (1:n) -> Team -> flexible Gruppen/Tags` (`#23`, `#25`, `#26`)
+   - Plugin-Runtime-Loader, Gateway (`/api/v2/plugins/*`), isolierte `plugin_<slug>`-DB-Schemas & minimaler `.tar.gz`-Archiv-Installer (+ `CORE_BOOTSTRAP_PLUGINS`)
+   - Abstrakter Storage-Broker (Präfix-Isolation, Club-Speicherpool-Quotas `#21/#24`, Multi-Node-Routing über `nodeId` `#22` — **0 AWS/S3-Abhängigkeiten**)
+   - Reiner Notification-Dispatcher (In-App-Posteingang + `notifications:channel`-Plugins — **0 SMTP-Abhängigkeiten**)
+   - Feste 4-Ebenen-Navigation & minimaler Notfall-Admin (`/admin/system/recovery`)
+2. **Ausgelagerte System-Plugins (5 eigene Repos):** Vereins-/Team-UI (`SidelineOS-org-admin`), Multi-Node S3/R2/MinIO/Garage (`SidelineOS-storage-s3`), E-Mail/SMTP (`SidelineOS-channel-smtp`), Plugin-Store & Updates (`SidelineOS-plugin-store`) und isolierte Dev-Git-Tools (`SidelineOS-dev-git-tools`). Siehe [`docs/plugins/README.md`](./plugins/README.md).
+3. **Explizite Capability-Freigabe:** Kein Plugin erhält jemals direkten SQL-Zugriff auf das Schema `core`. Privilegierte System-Capabilities (`storage:provider`, `core:org-manage`, `core:users-manage`, `core:plugins-manage`, `core:storage-quota-manage`, `core:storage-nodes-manage`, `dev:git-install`) werden erst nach expliziter Sysadmin-Freigabe aktiv.
+
+---
+
+## 2. Mandanten-, Rollen- & Lebenszyklusmodell (#23, #25, #26)
+
+| Ebene | Rollen | Regeln |
 | :--- | :--- | :--- |
-| **Instance Admin (Sysadmin)** | Plugin Store (GitHub-Install), Team-Freigabe-Matrix, Teams/Mandanten, globale Benutzer, S3/SMTP, Plugin-Sysadmin-Panels (z. B. S3-Cleanup) | **Kein App-Zugriff** auf Team-Videos, Breakdowns, Notizen oder Kommentare |
-| **Team Admin (Head Coach)** | Teammitglieder, Multi-Units, Einladungen (E-Mail & Team-Link inkl. Freigabe-Warteliste), Spieler-Custom-Felder, Plugin-Team-Konfigurationen (z. B. Tagging-Schema) | Vollzugriff im eigenen Team |
-| **Coordinator / Position Coach** | Nutzung aller freigeschalteten Team-Plugins (z. B. Upload, Film Room, Breakdown, `DRAFT`-Notizen, `Publish Session`) | Schreibzugriff im eigenen Team |
-| **Player** | Freigegebene Plugin-Ansichten, eigenes Profil (Nummer, Position, Kontakte, Team-Custom-Felder), persönliche Plugin-Optionen | Nur **explizit freigegebene** Inhalte |
-
-> **Hub, dauerhafte Multi-Saison-Teams & Konto-Portabilität:**
-> * **Aufgeräumte Startseite & Einstellungs-Hub:** Die Startseite zeigt ausschließlich Kacheln für die installierten und fürs Team freigeschalteten Plugins sowie eine Kachel `Einstellungen`. Nicht freigeschaltete Plugins werden vollständig ausgeblendet. Hinter `Einstellungen` liegt eine dedizierte Einstellungs-Übersichtsseite (`Persönliche Einstellungen`, `Team-Einstellungen`, `Sysadmin & Instanz` – jeweils nach Berechtigung), die in ein einheitliches 2-Spalten-Layout mit offenem sticky Seitenmenü führt. Aktive Plugins klinken ihre eigenen Einstellungs-Sektionen dynamisch über das SDK ein.
-> * **Team-sortierte Modulverwaltung:** Im Sysadmin-Bereich werden GitHub-Plugins über den **Plugin Store** verwaltet und die Mandanten-Freigaben darunter übersichtlich **nach Team sortiert** zugewiesen.
-> * **Dauerhafte Multi-Saison-Teams:** Teams werden bei einem Saisonwechsel nicht neu angelegt. Jedes Team führt eine `aktiveSaison` und eine Liste aller bisherigen `saisons` (`2026`, `2025`, `2024`, …). Kader, Units, Custom-Felder und Plugin-Stammdaten bleiben erhalten, während ältere Spielzeiten direkt über den Saison-Umschalter abrufbar bleiben.
-> * **Produktiver Ansichts-Umschalter:** Konten mit untergeordneten Rollen können gezielt in deren Ansicht wechseln (`Team Admin` → `Coach` / `Spieler`; `Coach` → `Spieler`). Für reine `Spieler` ist der Umschalter ausgeblendet.
-> * **Konto-Erhalt & spätere Migration:** Globale Benutzerkonten (`user_uuid`) sind strikt von `team_memberships` getrennt. Ein Entfernen aus einem Team löscht das Konto nicht – das bereitet einen späteren **Konto-Umzug zwischen Teams oder SidelineOS-Core-Servern** vor.
+| **System (`istSysadmin`)** | System-Administrator | `/admin/system/*` — Instanzstatus, Plugin-Archive, Capability-Freigaben, Storage-Nodes & Quotas; **strikt kein Zugriff auf Vereinsinhalte** (`#23`). |
+| **Verein (`core.club_memberships`)** | `CLUB_ADMIN`, `CLUB_MEMBER` | Zwingende 1:n-Beziehung zu Teams. Ein aktiver `CLUB_ADMIN` kaskadiert unveränderlich als `TEAM_ADMIN` in jedes aktive und zukünftige Team seines Vereins (`#23`). |
+| **Team (`core.team_memberships`)** | `TEAM_ADMIN`, `STAFF`, `MEMBER` + `groups: string[]` | Sportartagnostische Gruppen/Tags. Atomare Einlösung von Team-Einladungen legt Club- + Team-Mitgliedschaft in einer Transaktion an (`#26`). |
+| **Team-Status (`ACTIVE \| ARCHIVED`)** | Lesemodus im Archiv | Archivierte Teams werden standardmäßig im Switcher ausgeblendet; alle schreibenden Gateway-Requests & Uploads werden serverseitig mit `HTTP 409 TEAM_ARCHIVED_READ_ONLY` blockiert, während Lese- und Download-Zugriffe offen bleiben (`#25`). |
 
 ---
 
-## 3. Hybrid-Video-Modell (Externes Plugin `SidelineOS-video`)
+## 3. Virtueller Storage-Broker & Vereins-Speicherpool (#21, #22, #24)
 
-Das gekapselte Referenz-Plugin [`SidelineOS-video`](https://github.com/moritztw/SidelineOS-video) bildet beide Praxis-Szenarien über ein gemeinsames Modell ab:
-
-```text
-mod_video_media_reels (physisches Asset-Container-Objekt)
- └── mod_video_team_reel_access (team_id, reel_id, title, category, event_date, visibility, shared_from)
-      └── mod_video_plays (play_number, breakdown_json)
-           └── mod_video_play_angles (angle_code: SIDELINE | ENDZONE | TIGHT,
-                                      source_mode: CLIP_FILE | TIME_SLICE,
-                                      s3_key, start_ms, end_ms,
-                                      offset_ms NULLABLE)
-```
-
-* **`CLIP_FILE` (Einzelclips) & `TIME_SLICE` (Einzeldatei-Tape):** Einzeldateien werden per HTTP `206 Partial Content` segmentweise gestreamt.
-* **Optionaler Offset & fehlende Winkel:** `offset_ms` ist vollständig optional (`undefined`/`null` = `0 ms`), einzelne Winkel dürfen fehlen.
+- **Gemeinsamer Club-Pool:** Kontingente (`storage_quota_bytes`, `storage_soft_limit_percent`, Standard `90 %`) liegen auf `core.clubs`. Alle Teams teilen sich diesen Pool dynamisch.
+- **Soft-Limit (90 %):** Globales Core-Warnbanner für Club-/Team-Admins.
+- **Hard-Limit (100 %):** Upload-Presigning und Multipart-Init werden mit `HTTP 413 STORAGE_QUOTA_EXCEEDED` gestoppt; Downloads (`getSignedDownloadUrl`) bleiben jederzeit verfügbar.
+- **Multi-Node-Routing:** Jedes `Club`-Objekt trägt eine virtuelle `storage_node_id` (Standard `default`). Der Core reicht `nodeId` transparent an den registrierten `StorageProviderAdapter` weiter — konkrete S3-/R2-/MinIO-/Garage-Konfiguration und Node-Migration liegen in `SidelineOS-storage-s3`.
 
 ---
 
-## 4. Team-Sharing, `/share/`-Download-Links & S3-Cleanup mit Schonfrist
+## 4. Verbindliche 4-Ebenen-Navigation
 
-* **Granulare Tagging-Freigabe:** Bei Team-zu-Team-Freigaben sowie externen `/share/<token>`-Download-Links mit Ablaufzeit wird pro Empfänger festgelegt, welche Breakdown-Spalten mitgegeben werden. Coach-Notizen und Canvas-Zeichnungen bleiben immer privat.
-* **Outbox-Pattern & Retention-Delay:** Löscht ein Team ein Reel und sinkt `ref_count` auf `0`, registriert das Plugin einen anonymisierten Eintrag in der Sysadmin-Cleanup-Queue (`scheduled_delete_at = NOW() + S3_CLEANUP_RETENTION_DAYS`). Innerhalb der Schonfrist kann wiederhergestellt werden.
-
----
-
-## 5. Sicherheitsprinzipien für KI-Suche & Canvas
-
-* **Normalisierte & frame-gebundene Canvas-Zeichnungen:** Vektorzeichnungen (`0.0` bis `1.0`) sind strikt an Kamerawinkel und exakten 25fps-Frame (`FRAME_MS = 40`) gebunden.
-* **Plugin-Isolation & typsichere KI-Suche:** Plugins erhalten im Backend ausschließlich Scope-gebundene Datenbank- und S3-Proxys (`dbPrefix`, `s3Prefix`, `team_id` serverseitig erzwungen). Optionale KI-Filter erzeugen ausschließlich validierte JSON-Filterobjekte, niemals rohes SQL.
-
----
-
-## 6. Cross-Platform & App-Architektur (Android, iOS, Linux, Windows, macOS)
-
-1. **Headless TypeScript Logik (`src/core/*`, `src/sdk/*`, `src/plugins/*/services/*`):** Alle Fachregeln (RBAC, Saisonfilter, Tagging-Auto-Calc, Frame-Quantisierung, Bundle-Validierung, GitHub-Store-Parser) sind frei von Browser-DOM-Abhängigkeiten.
-2. **Strikte API-Grenze (Core-Backend):** Auth, Presigned S3-URLs (`206 Partial Content`), Plugin-Manifeste und Metadaten laufen ausschließlich über `/api/v1/*`.
-3. **Mobile & Desktop:** **Capacitor** (Android/iOS) und **Tauri v2** (Linux/Windows/macOS) können direkt auf derselben Web-App + REST-API aufsetzen.
-
----
-
-## 7. Instanz-Federation & Lokale Teamkopie („Camp-Modus“)
-
-* **Dezentrale Peer-Federation (`team@instance`):** Zwei SidelineOS-Core-Instanzen können über ein einmaliges Sysadmin-Pairing (Ed25519-/HMAC-signierte Requests, ohne zentralen Relay-Server) verbunden werden. Es werden ausschließlich minimale Team-Metadaten synchronisiert. Plugins nutzen das einheitliche `ExchangeTarget`-Format des SDKs, wodurch Teams fremder Instanzen beim Austausch wie lokale Teams angesprochen werden können.
-* **Lokale Teamkopie & Offline-Camp-Modus (Raspberry Pi / `linux/arm64`):**
-  * **Berechtigungen:** Sysadmins dürfen beliebige Teams der Instanz kopieren; Team Admins dürfen ihr eigenes Team exportieren/mitnehmen.
-  * **Selektive Mitnahme:** Pro Team-Snapshot wird getrennt gewählt, welche **Module** (Alle / Gefiltert / Keine) und welche **S3-Objekte** (Alle / Ausgewählte / Keine) übertragen werden. Nicht übertragene S3-Medien werden auf der Ziel-Instanz sauber als offline nicht verfügbar markiert.
-  * **Offline-Logins:** Optional werden die bestehenden **Passwort-Hashes** (Argon2id/scrypt) der Teammitglieder mitübertragen, sodass sich Coaches und Spieler vor Ort ohne Internet direkt mit ihren gewohnten Zugangsdaten anmelden können.
-  * **Dualer Transfer & Delta-Rück-Sync:** Der Transport unterstützt sowohl den direkten **Core-to-Core-Transfer** (LAN/HTTPS) als auch portable **`.sideline-camp.tar`-Archive** (USB/Air-Gapped). Änderungen aus dem Trainingslager (neue Uploads, Tags, Zeichnungen, Notizen) erhalten `origin_instance_id` + `updated_at` und werden nach Rückkehr per **UUID-Delta-Merge** zurück in die Haupt-Instanz gespielt.
-
+Siehe [`docs/navigation-guidelines.md`](./navigation-guidelines.md):
+- **Ebene 0:** Feste `CoreTopBar` (wird von Plugins nie überschrieben)
+- **Ebene 1:** Start-Hub (`/`, nur Fach-Plugins mit `surface: 'app'`)
+- **Ebene 2:** Einheitliche linke `ContextSidebar` (248 px, echte URL-Routen)
+- **Ebene 3:** In-Page Sub-Navigation & Aktionen innerhalb der Inhaltsfläche
