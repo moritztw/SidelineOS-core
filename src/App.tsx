@@ -782,23 +782,33 @@ export default function App() {
       />
 
       <main className="mx-auto max-w-[1440px] px-4 py-6 sm:px-6">
-        {sidebarKonfig ? (
-          <div className="flex items-start gap-6">
-            <ContextSidebar
-              bereichTitel={sidebarKonfig.titel}
-              bereichUntertitel={sidebarKonfig.untertitel}
-              gruppen={sidebarKonfig.gruppen}
-              aktivesSegment={sidebarKonfig.aktivesSegment}
-              mobilOffen={sidebarMobilOffen}
-              onMobilSchliessen={() => setSidebarMobilOffen(false)}
-              onSegmentWaehlen={handleSidebarSegmentWaehlen}
-              onZurueckZumHub={() => handleBereichWechseln('hub')}
-            />
-            <div className="min-w-0 flex-1">{renderHauptInhalt()}</div>
-          </div>
-        ) : (
-          renderHauptInhalt()
-        )}
+        <div className={sidebarKonfig ? 'flex items-start gap-6' : undefined}>
+          <ContextSidebar
+            bereich={ansicht.bereich}
+            darfClubAdmin={darfClubAdmin}
+            istSysadmin={session.user.istSysadmin}
+            clubs={session.clubs}
+            teams={session.teams}
+            aktiverClub={aktiverClub}
+            aktivesTeam={aktivesTeam}
+            archivSichtbar={archivSichtbar}
+            bereichTitel={sidebarKonfig?.titel}
+            bereichUntertitel={sidebarKonfig?.untertitel}
+            gruppen={sidebarKonfig?.gruppen ?? []}
+            aktivesSegment={sidebarKonfig?.aktivesSegment ?? ''}
+            mobilOffen={sidebarMobilOffen}
+            onMobilSchliessen={() => setSidebarMobilOffen(false)}
+            onArchivSichtbarWechseln={setArchivSichtbar}
+            onKontextWechseln={(clubId, teamId) => {
+              setAktiveClubId(clubId);
+              setAktiveTeamId(teamId);
+            }}
+            onBereichWechseln={handleBereichWechseln}
+            onSegmentWaehlen={handleSidebarSegmentWaehlen}
+            onZurueckZumHub={() => handleBereichWechseln('hub')}
+          />
+          <div className={sidebarKonfig ? 'min-w-0 flex-1' : undefined}>{renderHauptInhalt()}</div>
+        </div>
       </main>
     </div>
   );

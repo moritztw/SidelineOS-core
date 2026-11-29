@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Bell, ChevronDown, LogOut, Menu, Settings } from 'lucide-react';
+import { Bell, ChevronDown, LogOut, Menu, Settings, User } from 'lucide-react';
 import type { SessionClubDTO, SessionTeamDTO } from '../apiClient.ts';
 import type { BenutzerKonto, CoreBereich, NotificationEintrag } from '../../shared/types.ts';
 import { BrandWortmarke } from '../i18n/I18nContext.tsx';
@@ -28,7 +28,9 @@ interface CoreTopBarProps {
 
 /**
  * Ebene 0 — Feste TopBar (56px, sticky, 3 Zonen):
- * Bleibt in Core-Ansichten, Einstellungen und Plugins unverändert (kein TopBar-Hijacking mehr!).
+ * - Mobil (< md): kompakt mit Burger-Menü, Wortmarke, Glocke und Benutzermenü (kein Überlauf).
+ * - Desktop (>= md): 3 Zonen inkl. globaler Navigation und Club-/Team-Wechsler.
+ * Bleibt in Core-Ansichten, Einstellungen und Plugins unverändert (kein TopBar-Hijacking).
  */
 export function CoreTopBar({
   bereich,
@@ -61,7 +63,11 @@ export function CoreTopBar({
 
   const darfArchivSehen =
     aktiverClub?.clubRolle === 'CLUB_ADMIN' ||
-    teams.some((t) => t.status === 'ARCHIVED' && (t.effektiveTeamRolle === 'TEAM_ADMIN' || t.effektiveTeamRolle === 'STAFF'));
+    teams.some(
+      (t) =>
+        t.status === 'ARCHIVED' &&
+        (t.effektiveTeamRolle === 'TEAM_ADMIN' || t.effektiveTeamRolle === 'STAFF')
+    );
 
   const sichtbareTeamsFuerClub = (clubId: string) =>
     teams.filter(
@@ -80,36 +86,42 @@ export function CoreTopBar({
 
   return (
     <header className="sticky top-0 z-30 h-14 border-b border-sl-border bg-sl-topbar/95 backdrop-blur-sm">
-      <div className="mx-auto flex h-full max-w-[1440px] items-center justify-between gap-8 px-4 sm:px-6">
-        {/* Zone 1: Wortmarke + Kontext-Breadcrumb */}
+      <div className="mx-auto flex h-full max-w-[1440px] items-center justify-between gap-2 px-3 sm:gap-4 sm:px-6 lg:gap-8">
+        {/* Zone 1: Burger-Menü (mobil immer, Tablet bei aktiver Sidebar) + Wortmarke */}
         <div className="flex min-w-0 items-center gap-2.5 shrink-0">
-          {hatSidebar && (
-            <button
-              type="button"
-              onClick={onSidebarMobilOeffnen}
-              aria-label="Seitenmenü öffnen"
-              className="inline-flex h-9 w-9 items-center justify-center rounded-md border border-sl-border text-sl-muted hover:text-sl-heading lg:hidden"
-            >
-              <Menu className="h-4 w-4" aria-hidden="true" />
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => {
+              setKontextOffen(false);
+              setGlockeOffen(false);
+              setKontoOffen(false);
+              onSidebarMobilOeffnen();
+            }}
+            aria-label="Menü öffnen"
+            className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-sl-border bg-sl-surface text-sl-muted hover:text-sl-heading ${
+              hatSidebar ? 'lg:hidden' : 'md:hidden'
+            }`}
+          >
+            <Menu className="h-4 w-4" aria-hidden="true" />
+          </button>
+
           <button
             type="button"
             onClick={() => onBereichWechseln('hub')}
-            className="font-display text-lg font-bold tracking-tight text-sl-heading whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sl-accent"
+            className="font-display text-base sm:text-lg font-bold tracking-tight text-sl-heading whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sl-accent"
           >
             <BrandWortmarke />
           </button>
 
           {aktivesModulName && bereich === 'modul' && (
-            <span className="hidden items-center gap-2 text-xs text-sl-muted sm:inline-flex whitespace-nowrap">
+            <span className="hidden items-center gap-2 text-xs text-sl-muted md:inline-flex whitespace-nowrap">
               <span aria-hidden="true" className="text-sl-border-strong">/</span>
               <span className="font-medium text-sl-primary">{aktivesModulName}</span>
             </span>
           )}
         </div>
 
-        {/* Zone 2: Globale einzeilige Text-Navigation (bleibt auch in Plugins stabil!) */}
+        {/* Zone 2: Globale einzeilige Text-Navigation (ab md; mobil im Burger-Menü) */}
         <nav aria-label="Hauptnavigation" className="hidden md:flex items-center gap-6">
           <button
             type="button"
@@ -155,11 +167,10 @@ export function CoreTopBar({
           )}
         </nav>
 
-        {/* Zone 3: Kontextwechsler + Glocke + Konto */}
-        <div className="flex items-center gap-3 shrink-0">
-          {/* Club-/Team-Wechsler (#23, #25) */}
+        {/* Zone 3: Kontextwechsler (ab md; mobil im Burger-Menü) + Glocke + Benutzerkonto */}
+        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           {clubs.length > 0 && (
-            <div className="relative">
+            <div className="relative hidden md:block">
               <button
                 type="button"
                 onClick={() => {
@@ -167,7 +178,7 @@ export function CoreTopBar({
                   setGlockeOffen(false);
                   setKontoOffen(false);
                 }}
-                className="inline-flex h-9 max-w-[240px] items-center gap-2 rounded-md border border-sl-border bg-sl-surface px-3 text-xs font-medium text-sl-primary hover:border-sl-border-strong whitespace-nowrap"
+                className="inline-flex h-9 max-w-[220px] items-center gap-2 rounded-md border border-sl-border bg-sl-surface px-3 text-xs font-medium text-sl-primary hover:border-sl-border-strong whitespace-nowrap"
               >
                 <span className="truncate">
                   {aktiverClub?.name}
@@ -264,7 +275,7 @@ export function CoreTopBar({
             </button>
 
             {glockeOffen && (
-              <div className="absolute right-0 mt-2 w-80 rounded-lg border border-sl-border bg-sl-surface p-3 shadow-lg z-40">
+              <div className="absolute right-0 mt-2 w-[min(20rem,calc(100vw-1.5rem))] rounded-lg border border-sl-border bg-sl-surface p-3 shadow-lg z-40">
                 <div className="flex items-center justify-between border-b border-sl-border pb-2">
                   <span className="text-xs font-semibold text-sl-heading">Posteingang</span>
                   {ungeleseneNotifications > 0 && (
@@ -307,7 +318,7 @@ export function CoreTopBar({
             )}
           </div>
 
-          {/* Benutzer-Menü */}
+          {/* Benutzer-Menü: mobil kompakt (Icon), ab md mit Namen */}
           <div className="relative">
             <button
               type="button"
@@ -316,10 +327,12 @@ export function CoreTopBar({
                 setKontextOffen(false);
                 setGlockeOffen(false);
               }}
-              className="inline-flex h-9 items-center gap-2 rounded-md border border-sl-border bg-sl-surface px-3 text-xs font-medium text-sl-primary hover:border-sl-border-strong whitespace-nowrap"
+              aria-label={`Benutzermenü (${user.vollerName})`}
+              className="inline-flex h-9 w-9 items-center justify-center rounded-md border border-sl-border bg-sl-surface text-xs font-medium text-sl-primary hover:border-sl-border-strong whitespace-nowrap md:w-auto md:gap-2 md:px-3"
             >
-              <span className="max-w-[120px] truncate">{user.vollerName}</span>
-              <ChevronDown className="h-3.5 w-3.5 text-sl-muted" aria-hidden="true" />
+              <User className="h-4 w-4 text-sl-muted md:hidden" aria-hidden="true" />
+              <span className="hidden max-w-[120px] truncate md:inline">{user.vollerName}</span>
+              <ChevronDown className="hidden h-3.5 w-3.5 text-sl-muted md:inline" aria-hidden="true" />
             </button>
 
             {kontoOffen && (
