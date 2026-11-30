@@ -37,6 +37,12 @@ export interface NotificationDispatcherBridge {
   listeKanaele(kontext?: { clubId?: string; teamId?: string }): Promise<PluginNotificationChannelInfo[]>;
 }
 
+function erstelleStatusFehler(status: number, message: string): Error & { status: number } {
+  const err = new Error(message) as Error & { status: number };
+  err.status = status;
+  return err;
+}
+
 /**
  * Verwaltet registrierte Plugin-Backends (SDK v2.0) und erzwingt isolierte DB-, Storage-,
  * Notification- und privilegierte Core-Admin-Scopes (ohne direkten SQL-Zugriff auf `core.*`).
@@ -159,6 +165,7 @@ export class PluginBackendHost {
     const coreAdmin = this.erstelleCoreAdminScope({
       user: params.user,
       club: params.club,
+      team: params.team,
       clubRolle: params.clubRolle,
       effektiveTeamRolle: params.effektiveTeamRolle,
       hasApproved,
@@ -189,6 +196,7 @@ export class PluginBackendHost {
   private erstelleCoreAdminScope(params: {
     user: BenutzerKonto;
     club: ClubKontext | null;
+    team: TeamKontext | null;
     clubRolle: ClubRolle | null;
     effektiveTeamRolle: TeamRolle | null;
     hasApproved: (cap: PrivilegiertePluginPermission) => boolean;
@@ -285,6 +293,79 @@ export class PluginBackendHost {
           return this.repo.listeEinladungenNachClub(clubId);
         },
         revokeInvitation: (invitationId) => this.repo.deaktiviereEinladung(invitationId),
+        listAvailableModules: async () =>
+          (await this.repo.listeInstalliertePlugins())
+            .filter(
+              (p) => p.enabledGlobally && p.manifest.navigation.surface === 'app'
+            )
+            .map((p) => ({
+              pluginId: p.pluginId,
+              version: p.version,
+              manifest: p.manifest,
+            })),
+        listScopeModules: async (scopeTyp, scopeId) => {
+          if (scopeTyp !== 'club' && scopeTyp !== 'team') {
+            throw erstelleStatusFehler(400, 'Ungültiger Scope-Typ (erlaubt: "club" oder "team").');
+          }
+          if (scopeTyp === 'club') {
+            if (!istSysadmin && !(istClubAdmin && params.club?.id === scopeId)) {
+              throw erstelleStatusFehler(403, 'Kein Zugriff auf Module dieses Vereins.');
+            }
+          } else {
+            const team = await this.repo.findeTeamNachId(scopeId);
+            const darfTeamSehen =
+              istSysadmin ||
+              (istClubAdmin && team !== null && params.club?.id === team.clubId) ||
+              (istTeamAdmin && team !== null && params.team?.id === team.id);
+            if (!team || !darfTeamSehen) {
+              throw erstelleStatusFehler(403, 'Kein Zugriff auf Module eines fremden Teams.');
+            }
+          }
+          return this.repo.listeAktiveScopeModule(scopeTyp, scopeId);
+        },
+        setScopeModuleEnabled: async (scopeTyp, scopeId, pluginId, enabled) => {
+          if (!istSysadmin && !istClubAdmin) {
+            throw erstelleStatusFehler(
+              403,
+              'Nur Vereinsadmins dürfen Module für Verein oder Teams freischalten.'
+            );
+          }
+          if (scopeTyp !== 'club' && scopeTyp !== 'team') {
+            throw erstelleStatusFehler(400, 'Ungültiger Scope-Typ (erlaubt: "club" oder "team").');
+          }
+          if (scopeTyp === 'club') {
+            if (!istSysadmin && params.club?.id !== scopeId) {
+              throw erstelleStatusFehler(403, 'Kein Zugriff auf Module eines fremden Vereins.');
+            }
+          } else {
+            const team = await this.repo.findeTeamNachId(scopeId);
+            if (!team || (!istSysadmin && params.club?.id !== team.clubId)) {
+              throw erstelleStatusFehler(403, 'Kein Zugriff auf Module eines fremden Teams.');
+            }
+          }
+
+          const plugin = await this.repo.findePlugin(pluginId);
+          if (!plugin || !plugin.enabledGlobally) {
+            throw erstelleStatusFehler(
+              400,
+              `Modul "${pluginId}" ist nicht installiert oder global deaktiviert.`
+            );
+          }
+          if (plugin.manifest.navigation.surface !== 'app') {
+            throw erstelleStatusFehler(
+              403,
+              `Nur Fachmodule (surface: "app") können pro Verein oder Team geschaltet werden.`
+            );
+          }
+          if (!plugin.manifest.navigation.scopes.includes(scopeTyp)) {
+            throw erstelleStatusFehler(
+              400,
+              `Modul "${pluginId}" unterstützt den Scope "${scopeTyp}" nicht.`
+            );
+          }
+
+          await this.repo.setzeScopeModulAktiv(scopeTyp, scopeId, pluginId, Boolean(enabled));
+        },
       };
     }
 

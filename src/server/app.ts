@@ -94,8 +94,18 @@ export function erstelleCoreApp(params: {
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     const nachricht = err instanceof Error ? err.message : 'Interner Serverfehler.';
-    console.error('[SidelineOS-Core] Unerwarteter API-Fehler:', err);
-    res.status(500).json({ fehler: nachricht });
+    const rawStatus =
+      err && typeof err === 'object' && 'status' in err
+        ? (err as { status?: unknown }).status
+        : undefined;
+    const status =
+      typeof rawStatus === 'number' && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600
+        ? rawStatus
+        : 500;
+    if (status >= 500) {
+      console.error('[SidelineOS-Core] Unerwarteter API-Fehler:', err);
+    }
+    res.status(status).json({ fehler: nachricht });
   });
 
   return {

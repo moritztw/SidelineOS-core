@@ -233,23 +233,28 @@ export default function App() {
     aktivesTeam?.akzentFarbe,
   ]);
 
-  // Freigeschaltete Fach-Plugins im aktuellen Club/Team-Kontext
+  // Freigeschaltete Fach-Plugins im aktuellen Club/Team-Kontext (identische Regel wie pluginGateway.ts, #28)
   const aktiveScopePlugins = useMemo(() => {
     if (!session) return [];
     const clubSet = new Set(aktiverClub ? session.scopeModules.clubs[aktiverClub.id] ?? [] : []);
     const teamSet = new Set(aktivesTeam ? session.scopeModules.teams[aktivesTeam.id] ?? [] : []);
-    const keineScopeRestriktion = clubSet.size === 0 && teamSet.size === 0;
 
     return geladenePlugins.filter((plugin) => {
       const { scopes } = plugin.manifest.navigation;
       if (scopes.includes('global')) return true;
-      if (keineScopeRestriktion) return true;
+      const imClubAktiv = clubSet.has(plugin.manifest.id);
+      const imTeamAktiv = Boolean(aktivesTeam) && (teamSet.has(plugin.manifest.id) || imClubAktiv);
       return (
-        (scopes.includes('club') && clubSet.has(plugin.manifest.id)) ||
-        (scopes.includes('team') && teamSet.has(plugin.manifest.id))
+        (scopes.includes('club') && imClubAktiv) ||
+        (scopes.includes('team') && imTeamAktiv)
       );
     });
   }, [session, aktiverClub, aktivesTeam, geladenePlugins]);
+
+  const aktiveScopePluginIds = useMemo(
+    () => new Set(aktiveScopePlugins.map((p) => p.manifest.id)),
+    [aktiveScopePlugins]
+  );
 
   // Settings-Panels aus allen geladenen Plugins nach Ziel (account / club / system)
   const panelsFuerZiel = useCallback(
@@ -257,6 +262,14 @@ export default function App() {
       const liste: RegistriertesSettingsPanel[] = [];
       for (const plugin of geladenePlugins) {
         if (!plugin.SettingsPanel) continue;
+        // Fachmodule (surface: 'app') zeigen Club-Settings-Panels nur an, wenn sie im Scope aktiviert sind (#28)
+        if (
+          ziel === 'club' &&
+          plugin.manifest.navigation.surface === 'app' &&
+          !aktiveScopePluginIds.has(plugin.manifest.id)
+        ) {
+          continue;
+        }
         for (const def of plugin.manifest.navigation.settingsPanels ?? []) {
           if (def.target !== ziel) continue;
           if (
@@ -278,7 +291,7 @@ export default function App() {
       }
       return liste;
     },
-    [geladenePlugins, aktiverClub, aktivesTeam]
+    [geladenePlugins, aktiveScopePluginIds, aktiverClub, aktivesTeam]
   );
 
   const aktivesModulPlugin = useMemo(
@@ -621,13 +634,27 @@ export default function App() {
 
   const renderHauptInhalt = () => {
     if (ansicht.bereich === 'hub') {
+      const hatClubModulesPanel = panelsFuerZiel('club').some(
+        (p) => p.def.routeSegment === 'modules'
+      );
       return (
         <SidelineHubView
           aktivePlugins={aktiveScopePlugins}
           aktiverClub={aktiverClub}
           aktivesTeam={aktivesTeam}
           istSysadmin={session.user.istSysadmin}
+          darfClubAdmin={darfClubAdmin}
           onModulOeffnen={handleModulOeffnen}
+          onClubModuleOeffnen={() =>
+            navigiere(
+              { art: 'app' },
+              {
+                bereich: 'club-admin',
+                pluginId: null,
+                subRoute: hatClubModulesPanel ? 'modules' : 'overview',
+              }
+            )
+          }
           onSystemOeffnen={() => handleBereichWechseln('system-admin')}
         />
       );

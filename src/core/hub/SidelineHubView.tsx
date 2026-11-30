@@ -21,7 +21,9 @@ interface SidelineHubViewProps {
   aktiverClub: SessionClubDTO | null;
   aktivesTeam: SessionTeamDTO | null;
   istSysadmin: boolean;
+  darfClubAdmin: boolean;
   onModulOeffnen: (pluginId: PluginId) => void;
+  onClubModuleOeffnen: () => void;
   onSystemOeffnen: () => void;
 }
 
@@ -49,7 +51,9 @@ export function SidelineHubView({
   aktiverClub,
   aktivesTeam,
   istSysadmin,
+  darfClubAdmin,
   onModulOeffnen,
+  onClubModuleOeffnen,
   onSystemOeffnen,
 }: SidelineHubViewProps) {
   const appPlugins = aktivePlugins.filter(
@@ -86,20 +90,34 @@ export function SidelineHubView({
             Noch keine Fach-Module aktiviert
           </h2>
           <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-sl-muted">
-            {istSysadmin
-              ? 'Installiere System- oder Fach-Plugins über den Notfall-Admin oder konfiguriere CORE_BOOTSTRAP_PLUGINS.'
-              : 'Für diesen Verein oder dieses Team wurden noch keine Module freigeschaltet.'}
+            {darfClubAdmin
+              ? 'Aktiviere installierte Fachmodule unter Verein → Module für diesen Verein oder einzelne Teams.'
+              : istSysadmin
+                ? 'Installiere System- oder Fach-Plugins über den Notfall-Admin oder konfiguriere CORE_BOOTSTRAP_PLUGINS.'
+                : 'Für diesen Verein oder dieses Team wurden noch keine Module freigeschaltet.'}
           </p>
-          {istSysadmin && (
-            <button
-              type="button"
-              onClick={onSystemOeffnen}
-              className="mt-5 inline-flex items-center gap-2 rounded-md bg-sl-accent px-4 py-2 text-xs font-semibold text-sl-accent-contrast transition-colors hover:bg-sl-accent-hover"
-            >
-              <span>System-Administration öffnen</span>
-              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          )}
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+            {darfClubAdmin && (
+              <button
+                type="button"
+                onClick={onClubModuleOeffnen}
+                className="inline-flex items-center gap-2 rounded-md bg-sl-accent px-4 py-2 text-xs font-semibold text-sl-accent-contrast transition-colors hover:bg-sl-accent-hover"
+              >
+                <span>Module im Verein verwalten</span>
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
+            {istSysadmin && (
+              <button
+                type="button"
+                onClick={onSystemOeffnen}
+                className="inline-flex items-center gap-2 rounded-md border border-sl-border bg-sl-canvas px-4 py-2 text-xs font-semibold text-sl-primary transition-colors hover:border-sl-accent hover:text-sl-heading"
+              >
+                <span>System-Administration öffnen</span>
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">

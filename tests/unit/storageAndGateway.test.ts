@@ -275,4 +275,302 @@ describe('Abstrakter StorageBroker (#21, #22, #24), Archiv-ReadOnly (#25) & Capa
     const postBody = await postRes.json();
     assert.equal(postBody.code, 'TEAM_ARCHIVED_READ_ONLY');
   });
+
+  it('erlaubt CLUB_ADMIN mandantenisolierte Modul-Freischaltung über core:org-manage (#28)', async () => {
+    const clubA = await appBundle.repo.erstelleClub({ slug: 'sc-alpha', name: 'SC Alpha' });
+    const teamA = await appBundle.repo.erstelleTeam({
+      clubId: clubA.id,
+      slug: 'u19',
+      name: 'U19 Alpha',
+    });
+    const clubB = await appBundle.repo.erstelleClub({ slug: 'sc-beta', name: 'SC Beta' });
+    const teamB = await appBundle.repo.erstelleTeam({
+      clubId: clubB.id,
+      slug: 'u17',
+      name: 'U17 Beta',
+    });
+
+    const clubAdminA = await appBundle.repo.erstelleBenutzer(
+      { benutzername: 'admin_a', vollerName: 'Club Admin A', email: 'admin-a@test.de' },
+      hashPasswort('Geheim1234!')
+    );
+    await appBundle.repo.speichereClubMitgliedschaft({
+      userUuid: clubAdminA.uuid,
+      clubId: clubA.id,
+      rolle: 'CLUB_ADMIN',
+    });
+
+    const teamAdminA = await appBundle.repo.erstelleBenutzer(
+      { benutzername: 'coach_a', vollerName: 'Team Admin A', email: 'coach-a@test.de' },
+      hashPasswort('Geheim1234!')
+    );
+    await appBundle.repo.speichereClubMitgliedschaft({
+      userUuid: teamAdminA.uuid,
+      clubId: clubA.id,
+      rolle: 'CLUB_MEMBER',
+    });
+    await appBundle.repo.speichereTeamMitgliedschaft({
+      userUuid: teamAdminA.uuid,
+      teamId: teamA.id,
+      rolle: 'TEAM_ADMIN',
+    });
+
+    // 1) org-admin System-Plugin nur mit core:org-manage (OHNE core:plugins-manage)
+    const orgAdminPlugin = definiereBackendPlugin({
+      manifest: {
+        id: 'org-admin',
+        name: 'Vereinsverwaltung',
+        kurzbeschreibung: 'System-Plugin für Verein & Module',
+        version: '1.0.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        minCoreVersion: '0.2.0',
+        icon: 'users',
+        permissions: ['core:org-manage'],
+        navigation: { surface: 'system', scopes: ['club'] },
+      },
+      async handleRequest(req, ctx) {
+        const org = ctx.coreAdmin?.org;
+        if (!org) {
+          return { status: 403, body: { error: 'Kein Org-Admin-Scope verfügbar.' } };
+        }
+        if (req.method === 'GET' && req.path === '/available') {
+          const modules = await org.listAvailableModules();
+          return { status: 200, body: { modules: modules.map((m) => m.pluginId) } };
+        }
+        if (req.method === 'GET' && req.path === '/scope') {
+          const scopeTyp = String(req.query.scopeTyp ?? '') as 'club' | 'team';
+          const scopeId = String(req.query.scopeId ?? '');
+          const active = await org.listScopeModules(scopeTyp, scopeId);
+          return { status: 200, body: { active } };
+        }
+        if (req.method === 'POST' && req.path === '/toggle') {
+          const body = req.body as {
+            scopeTyp: 'club' | 'team';
+            scopeId: string;
+            pluginId: string;
+            enabled: boolean;
+          };
+          await org.setScopeModuleEnabled(body.scopeTyp, body.scopeId, body.pluginId, body.enabled);
+          return { status: 200, body: { ok: true } };
+        }
+        return { status: 404, body: { error: 'Unbekannter Pfad.' } };
+      },
+    });
+
+    // 2) Fachmodul attendance (nur Team-Scope, global aktiviert)
+    const attendancePlugin = definiereBackendPlugin({
+      manifest: {
+        id: 'attendance',
+        name: 'Anwesenheit',
+        kurzbeschreibung: 'Team-Anwesenheit',
+        version: '1.0.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        minCoreVersion: '0.2.0',
+        icon: 'clipboard-check',
+        permissions: ['db:plugin-schema'],
+        navigation: { surface: 'app', scopes: ['team'] },
+      },
+      async handleRequest() {
+        return { status: 200, body: { ok: true, modul: 'attendance' } };
+      },
+    });
+
+    // 3) Global deaktiviertes Fachmodul (darf nicht gelistet oder aktiviert werden)
+    const disabledAppManifest: PluginManifest = {
+      id: 'disabled-app',
+      name: 'Deaktiviertes Modul',
+      kurzbeschreibung: 'Global aus',
+      version: '1.0.0',
+      sdkVersion: SIDELINE_SDK_VERSION,
+      minCoreVersion: '0.2.0',
+      icon: 'layers',
+      permissions: ['db:plugin-schema'],
+      navigation: { surface: 'app', scopes: ['club', 'team'] },
+    };
+
+    // 4) Headless-Plugin (darf nicht in listAvailableModules auftauchen)
+    const headlessManifest: PluginManifest = {
+      id: 'mail-bridge',
+      name: 'Mail Bridge',
+      kurzbeschreibung: 'Headless',
+      version: '1.0.0',
+      sdkVersion: SIDELINE_SDK_VERSION,
+      minCoreVersion: '0.2.0',
+      icon: 'mail',
+      permissions: ['notifications:channel'],
+      navigation: { surface: 'headless', scopes: ['global'] },
+    };
+
+    await appBundle.repo.speichereInstalliertesPlugin({
+      manifest: orgAdminPlugin.manifest,
+      enabledGlobally: true,
+      approvedCapabilities: ['core:org-manage'],
+    });
+    await appBundle.pluginHost.registriereBackendPlugin(orgAdminPlugin, ['core:org-manage']);
+
+    await appBundle.repo.speichereInstalliertesPlugin({
+      manifest: attendancePlugin.manifest,
+      enabledGlobally: true,
+      approvedCapabilities: [],
+    });
+    await appBundle.pluginHost.registriereBackendPlugin(attendancePlugin, []);
+
+    await appBundle.repo.speichereInstalliertesPlugin({
+      manifest: disabledAppManifest,
+      enabledGlobally: false,
+      approvedCapabilities: [],
+    });
+    await appBundle.repo.speichereInstalliertesPlugin({
+      manifest: headlessManifest,
+      enabledGlobally: true,
+      approvedCapabilities: [],
+    });
+
+    const loginAdminA = await fetch(`${baseUrl}/api/v2/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kennung: 'admin_a', passwort: 'Geheim1234!' }),
+    }).then((r) => r.json());
+
+    const loginCoachA = await fetch(`${baseUrl}/api/v2/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kennung: 'coach_a', passwort: 'Geheim1234!' }),
+    }).then((r) => r.json());
+
+    // Vor Aktivierung blockiert das Gateway den Zugriff auf attendance mit 403
+    const vorAktivierung = await fetch(
+      `${baseUrl}/api/v2/plugins/attendance/teams/${teamA.id}/ping`,
+      { headers: { Authorization: `Bearer ${loginAdminA.token}` } }
+    );
+    assert.equal(vorAktivierung.status, 403);
+
+    // listAvailableModules liefert nur global aktive surface === 'app'-Module
+    const availRes = await fetch(
+      `${baseUrl}/api/v2/plugins/org-admin/clubs/${clubA.id}/available`,
+      { headers: { Authorization: `Bearer ${loginAdminA.token}` } }
+    );
+    assert.equal(availRes.status, 200);
+    const availBody = (await availRes.json()) as { modules: string[] };
+    assert.ok(availBody.modules.includes('attendance'));
+    assert.ok(!availBody.modules.includes('org-admin'));
+    assert.ok(!availBody.modules.includes('disabled-app'));
+    assert.ok(!availBody.modules.includes('mail-bridge'));
+
+    // CLUB_ADMIN darf attendance für eigenes Team aktivieren -> anschließend 200 am Gateway
+    const enableRes = await fetch(
+      `${baseUrl}/api/v2/plugins/org-admin/clubs/${clubA.id}/toggle`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${loginAdminA.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          scopeTyp: 'team',
+          scopeId: teamA.id,
+          pluginId: 'attendance',
+          enabled: true,
+        }),
+      }
+    );
+    assert.equal(enableRes.status, 200);
+
+    const listScopeRes = await fetch(
+      `${baseUrl}/api/v2/plugins/org-admin/clubs/${clubA.id}/scope?scopeTyp=team&scopeId=${teamA.id}`,
+      { headers: { Authorization: `Bearer ${loginAdminA.token}` } }
+    );
+    assert.equal(listScopeRes.status, 200);
+    const listScopeBody = (await listScopeRes.json()) as { active: string[] };
+    assert.deepEqual(listScopeBody.active, ['attendance']);
+
+    const nachAktivierung = await fetch(
+      `${baseUrl}/api/v2/plugins/attendance/teams/${teamA.id}/ping`,
+      { headers: { Authorization: `Bearer ${loginAdminA.token}` } }
+    );
+    assert.equal(nachAktivierung.status, 200);
+
+    // Nicht unterstützter Scope (attendance erlaubt nur 'team', nicht 'club') -> 400
+    const wrongScopeRes = await fetch(
+      `${baseUrl}/api/v2/plugins/org-admin/clubs/${clubA.id}/toggle`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${loginAdminA.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          scopeTyp: 'club',
+          scopeId: clubA.id,
+          pluginId: 'attendance',
+          enabled: true,
+        }),
+      }
+    );
+    assert.equal(wrongScopeRes.status, 400);
+
+    // System-Plugin darf nicht per org-Scope geschaltet werden -> 403
+    const systemToggleRes = await fetch(
+      `${baseUrl}/api/v2/plugins/org-admin/clubs/${clubA.id}/toggle`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${loginAdminA.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          scopeTyp: 'club',
+          scopeId: clubA.id,
+          pluginId: 'org-admin',
+          enabled: false,
+        }),
+      }
+    );
+    assert.equal(systemToggleRes.status, 403);
+
+    // Strikte Mandanten-Isolation: CLUB_ADMIN A darf fremden Club B / Team B weder lesen noch schalten -> 403
+    const fremdClubToggle = await fetch(
+      `${baseUrl}/api/v2/plugins/org-admin/clubs/${clubA.id}/toggle`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${loginAdminA.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          scopeTyp: 'team',
+          scopeId: teamB.id,
+          pluginId: 'attendance',
+          enabled: true,
+        }),
+      }
+    );
+    assert.equal(fremdClubToggle.status, 403);
+
+    const fremdClubRead = await fetch(
+      `${baseUrl}/api/v2/plugins/org-admin/clubs/${clubA.id}/scope?scopeTyp=club&scopeId=${clubB.id}`,
+      { headers: { Authorization: `Bearer ${loginAdminA.token}` } }
+    );
+    assert.equal(fremdClubRead.status, 403);
+
+    // TEAM_ADMIN ohne CLUB_ADMIN-Rolle darf keine Module für Verein/Team freischalten -> 403
+    const coachToggle = await fetch(
+      `${baseUrl}/api/v2/plugins/org-admin/clubs/${clubA.id}/toggle`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${loginCoachA.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          scopeTyp: 'team',
+          scopeId: teamA.id,
+          pluginId: 'attendance',
+          enabled: false,
+        }),
+      }
+    );
+    assert.equal(coachToggle.status, 403);
+  });
 });
+

@@ -328,6 +328,12 @@ export interface PluginNotificationScope {
 // Privilegierte Core-Admin-Scopes (ersetzen direkten Zugriff auf core.*)
 // ============================================================================
 
+export interface VerfuegbaresFachModulInfo {
+  pluginId: PluginId;
+  version: string;
+  manifest: PluginManifest;
+}
+
 export interface PluginCoreOrgScope {
   listClubs(): Promise<ClubKontext[]>;
   createClub(input: { slug: string; name: string; metadata?: Record<string, unknown> }): Promise<ClubKontext>;
@@ -372,6 +378,17 @@ export interface PluginCoreOrgScope {
   }): Promise<{ einladung: EinladungEintrag; token: string; pfad: string }>;
   listInvitations(clubId: string): Promise<EinladungEintrag[]>;
   revokeInvitation(invitationId: string): Promise<boolean>;
+  /** Liefert ausschließlich global aktivierte Fachmodule (`surface === 'app'`) für Vereinsadmins (#28). */
+  listAvailableModules(): Promise<VerfuegbaresFachModulInfo[]>;
+  /** Liest freigeschaltete Module für den eigenen Verein oder eigene Teams (#28). */
+  listScopeModules(scopeTyp: ScopeTyp, scopeId: string): Promise<PluginId[]>;
+  /** Schaltet ein global aktives Fachmodul für den eigenen Verein oder ein eigenes Team frei/aus (#28). */
+  setScopeModuleEnabled(
+    scopeTyp: ScopeTyp,
+    scopeId: string,
+    pluginId: PluginId,
+    enabled: boolean
+  ): Promise<void>;
 }
 
 export interface PluginCoreUsersScope {
