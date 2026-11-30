@@ -15,7 +15,7 @@ APP_DIR="${APP_DIR:-/opt/sidelineos-core}"
 APP_USER="${APP_USER:-sidelineos}"
 DB_NAME="${DB_NAME:-sidelineos}"
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/sidelineos}"
-ALLOW_PGLITE_LXC="${ALLOW_PGLITE_LXC:-false}"
+ALLOW_PGLITE_LXC="${ALLOW_PGLITE_LXC:-}"
 TARGET_REF="${1:-}"
 
 if [[ ! -f "${APP_DIR}/package.json" ]]; then
@@ -28,18 +28,59 @@ if [[ ! -f "${APP_DIR}/.env" ]]; then
   exit 1
 fi
 
-# DATABASE_URL aus .env auslesen (ohne Shell-Code auszuführen)
-ENV_DATABASE_URL="$(grep -E '^DATABASE_URL=' "${APP_DIR}/.env" | tail -n 1 | cut -d= -f2- | sed -E 's/^["'\'']//; s/["'\'']$//' || true)"
+# Werte aus .env sicher auslesen (ohne Shell-Code auszuführen)
+lese_env_wert() {
+  local key="$1"
+  local line
+  line="$(grep -E "^(export[[:space:]]+)?${key}=" "${APP_DIR}/.env" | tail -n 1 || true)"
+  if [[ -z "${line}" ]]; then
+    return 0
+  fi
+  local val="${line#*=}"
+  val="$(printf '%s' "${val}" | tr -d '\r' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/^["'\'']//; s/["'\'']$//')"
+  printf '%s' "${val}"
+}
+
+ENV_DATABASE_URL="$(lese_env_wert DATABASE_URL)"
+ENV_PGLITE_DATA_DIR="$(lese_env_wert PGLITE_DATA_DIR)"
+if [[ -z "${ALLOW_PGLITE_LXC}" ]]; then
+  ALLOW_PGLITE_LXC="$(lese_env_wert ALLOW_PGLITE_LXC)"
+fi
+ALLOW_PGLITE_LXC="${ALLOW_PGLITE_LXC:-false}"
+
+PGLITE_RAW_DIR="${ENV_PGLITE_DATA_DIR:-.sidelineos-data/pglite}"
+if [[ "${PGLITE_RAW_DIR}" == memory://* ]]; then
+  echo "Fehler: PGLITE_DATA_DIR='${PGLITE_RAW_DIR}' (RAM) ist im Produktivbetrieb nicht zulässig." >&2
+  exit 1
+fi
+if [[ "${PGLITE_RAW_DIR}" == /* ]]; then
+  PGLITE_DIR="${PGLITE_RAW_DIR}"
+else
+  PGLITE_DIR="${APP_DIR}/${PGLITE_RAW_DIR}"
+fi
+
 ERWARTETER_DIALEKT="postgres"
 
 if [[ -z "${ENV_DATABASE_URL}" ]]; then
-  if [[ "${ALLOW_PGLITE_LXC}" != "true" ]]; then
-    echo "Fehler: DATABASE_URL ist in ${APP_DIR}/.env leer oder fehlt!" >&2
-    echo "Abbruch, damit der Dienst nicht versehentlich auf eine lokale PGlite-Datenbank umschaltet." >&2
-    echo "Bitte DATABASE_URL in ${APP_DIR}/.env prüfen (oder explizit ALLOW_PGLITE_LXC=true setzen)." >&2
+  # Prüfen, ob lokal bereits eine befüllte PostgreSQL-Datenbank existiert, während PGlite noch leer ist
+  PG_HAT_BESTANDSDATEN="false"
+  if command -v psql >/dev/null 2>&1 && id -u postgres >/dev/null 2>&1 && systemctl is-active --quiet postgresql 2>/dev/null; then
+    PG_CORE_COUNT="$(su - postgres -c "psql -tAc \"SELECT count(*) FROM information_schema.tables WHERE table_schema = 'core'\" '${DB_NAME}' 2>/dev/null" | tr -d '[:space:]' || true)"
+    if [[ "${PG_CORE_COUNT}" =~ ^[1-9][0-9]*$ ]]; then
+      PG_HAT_BESTANDSDATEN="true"
+    fi
+  fi
+
+  if [[ "${PG_HAT_BESTANDSDATEN}" == "true" && ! -f "${PGLITE_DIR}/PG_VERSION" && "${ALLOW_PGLITE_LXC}" != "true" ]]; then
+    echo "Fehler: DATABASE_URL ist in ${APP_DIR}/.env leer, aber in PostgreSQL ('${DB_NAME}') existieren bereits SidelineOS-Tabellen!" >&2
+    echo "Abbruch, damit der Dienst nicht versehentlich von PostgreSQL auf ein leeres PGlite umschaltet." >&2
+    echo "Option 1 (PostgreSQL weiter nutzen): DATABASE_URL=\"postgresql://...\" in ${APP_DIR}/.env eintragen." >&2
+    echo "Option 2 (bewusst auf PGlite wechseln): ALLOW_PGLITE_LXC=true bash deploy/lxc/update-core.sh (oder ALLOW_PGLITE_LXC=\"true\" in .env)." >&2
     exit 1
   fi
+
   ERWARTETER_DIALEKT="pglite"
+  echo "Hinweis: DATABASE_URL ist leer – verwende persistentes PGlite unter ${PGLITE_DIR}."
 else
   # Echten Datenbanknamen aus DATABASE_URL ableiten, sofern vorhanden
   PARSED_DB_NAME="$(printf '%s' "${ENV_DATABASE_URL}" | sed -E 's|^[^/]+//[^/]+/([^?]+).*|\1|' || true)"
@@ -48,8 +89,8 @@ else
   fi
 fi
 
-mkdir -p "${APP_DIR}/.sidelineos-data/plugins" "${APP_DIR}/.sidelineos-data/pglite"
-chown -R "${APP_USER}:${APP_USER}" "${APP_DIR}/.sidelineos-data"
+mkdir -p "${APP_DIR}/.sidelineos-data/plugins" "${PGLITE_DIR}"
+chown -R "${APP_USER}:${APP_USER}" "${APP_DIR}/.sidelineos-data" "${PGLITE_DIR}"
 
 BACKUP_FILE=""
 echo "==> [1/5] Datenbank-Backup erstellen (${ERWARTETER_DIALEKT})..."
@@ -61,12 +102,17 @@ if [[ "${ERWARTETER_DIALEKT}" == "postgres" ]]; then
   chmod 600 "${BACKUP_FILE}"
   echo "    PostgreSQL-Backup gespeichert: ${BACKUP_FILE}"
 else
-  PGLITE_DIR="${APP_DIR}/.sidelineos-data/pglite"
   BACKUP_FILE="${BACKUP_DIR}/pglite_${STAMP}.tar.gz"
-  if [[ -d "${PGLITE_DIR}" ]]; then
-    tar -czf "${BACKUP_FILE}" -C "${APP_DIR}/.sidelineos-data" pglite
+  if [[ -d "${PGLITE_DIR}" && -n "$(ls -A "${PGLITE_DIR}" 2>/dev/null)" ]]; then
+    TAR_RC=0
+    tar -czf "${BACKUP_FILE}" -C "$(dirname "${PGLITE_DIR}")" "$(basename "${PGLITE_DIR}")" || TAR_RC=$?
+    if [[ "${TAR_RC}" -gt 1 ]]; then
+      exit "${TAR_RC}"
+    fi
     chmod 600 "${BACKUP_FILE}"
     echo "    PGlite-Backup gespeichert: ${BACKUP_FILE}"
+  else
+    echo "    Noch keine PGlite-Daten in ${PGLITE_DIR} vorhanden – initiales Backup übersprungen."
   fi
 fi
 
