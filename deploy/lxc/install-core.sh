@@ -54,7 +54,7 @@ if [[ ! -f "${APP_DIR}/package.json" ]]; then
   fi
 fi
 
-mkdir -p "${APP_DIR}/.sidelineos-data/plugins"
+mkdir -p "${APP_DIR}/.sidelineos-data/plugins" "${APP_DIR}/.sidelineos-data/pglite"
 
 echo "==> [4/7] Lokalen PostgreSQL-Dienst & Datenbank '${DB_NAME}' einrichten..."
 systemctl enable --now postgresql

@@ -15,6 +15,8 @@ export const PACKAGE_CORE_VERSION = (() => {
   }
 })();
 
+export const DEFAULT_PGLITE_DATA_DIR = '.sidelineos-data/pglite';
+
 export interface CoreServerConfig {
   nodeEnv: string;
   port: number;
@@ -23,7 +25,7 @@ export interface CoreServerConfig {
   coreName: string;
   defaultLocale: UnterstuetzteSprache;
   databaseUrl?: string;
-  pgliteDataDir?: string;
+  pgliteDataDir: string;
   sessionSecret: string;
   sessionTtlStunden: number;
   initialSysadmin?: {
@@ -68,7 +70,7 @@ export function loadCoreConfig(
   const brandKonfig = holeAktuelleBrandKonfig(env.APP_BRAND_NAME);
   const defaultLocale = normalisiereSprache(env.DEFAULT_LOCALE, 'de');
   const databaseUrl = env.DATABASE_URL?.trim() || undefined;
-  const pgliteDataDir = env.PGLITE_DATA_DIR?.trim() || undefined;
+  const pgliteDataDir = env.PGLITE_DATA_DIR?.trim() || DEFAULT_PGLITE_DATA_DIR;
 
   const rawSecret = env.SESSION_SECRET?.trim();
   const sessionSecret =

@@ -64,8 +64,9 @@ describe('Abstrakter StorageBroker (#21, #22, #24), Archiv-ReadOnly (#25) & Capa
 
   before(async () => {
     const config = loadCoreConfig({
+      NODE_ENV: 'test',
       DATABASE_URL: '',
-      PGLITE_DATA_DIR: '',
+      PGLITE_DATA_DIR: 'memory://',
       SESSION_SECRET: 'storage-test-secret-mindestens-32-zeichen-lang',
     });
     db = await erstelleDatenbankClient(config);

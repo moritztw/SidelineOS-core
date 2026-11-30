@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
 import { Pool } from 'pg';
-import type { CoreServerConfig } from '../config.ts';
+import { DEFAULT_PGLITE_DATA_DIR, type CoreServerConfig } from '../config.ts';
 
 export interface SqlQueryResult<T = Record<string, unknown>> {
   rows: T[];
@@ -32,11 +34,12 @@ export function pluginSchemaName(pluginId: string): string {
 }
 
 /**
- * Erstellt entweder einen produktiven `pg.Pool` (bei gesetzter `DATABASE_URL`)
- * oder fällt im Dev-/Testbetrieb automatisch auf eingebettetes `PGlite` zurück.
+ * Erstellt entweder einen produktiven `pg.Pool` (bei gesetzter `DATABASE_URL` – hat immer Vorrang)
+ * oder öffnet eine persistente `PGlite`-Datenbank unter `PGLITE_DATA_DIR` (Standard: `.sidelineos-data/pglite`).
+ * Eine flüchtige RAM-Datenbank (`memory://`) ist ausschließlich in automatisierten Tests (`NODE_ENV=test`) erlaubt.
  */
 export async function erstelleDatenbankClient(
-  config: Pick<CoreServerConfig, 'databaseUrl' | 'pgliteDataDir'>
+  config: Pick<CoreServerConfig, 'databaseUrl' | 'pgliteDataDir'> & { nodeEnv?: string }
 ): Promise<CoreDatabaseClient> {
   if (config.databaseUrl) {
     const pool = new Pool({ connectionString: config.databaseUrl });
@@ -81,9 +84,20 @@ export async function erstelleDatenbankClient(
     };
   }
 
-  const pglite = config.pgliteDataDir
-    ? new PGlite(config.pgliteDataDir)
-    : new PGlite();
+  const ziel = config.pgliteDataDir?.trim() || DEFAULT_PGLITE_DATA_DIR;
+  let pglite: PGlite;
+  if (ziel === 'memory://') {
+    if (config.nodeEnv !== 'test') {
+      throw new Error(
+        'In-Memory-PGlite ("memory://") ist außerhalb von Tests deaktiviert, um Datenverlust bei Neustarts zu verhindern. Bitte DATABASE_URL oder ein persistentes PGLITE_DATA_DIR setzen.'
+      );
+    }
+    pglite = new PGlite();
+  } else {
+    const absolutPfad = path.resolve(ziel);
+    fs.mkdirSync(absolutPfad, { recursive: true });
+    pglite = new PGlite(absolutPfad);
+  }
   await pglite.waitReady;
 
   return {

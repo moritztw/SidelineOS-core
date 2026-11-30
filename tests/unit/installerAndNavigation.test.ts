@@ -53,8 +53,9 @@ describe('MinimalArchiveInstaller, Notification-Channels & 4-Ebenen-Navigation',
   before(async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sideline-v2-test-'));
     const config = loadCoreConfig({
+      NODE_ENV: 'test',
       DATABASE_URL: '',
-      PGLITE_DATA_DIR: '',
+      PGLITE_DATA_DIR: 'memory://',
       PLUGIN_DATA_DIR: path.join(tempDir, 'plugins'),
       SESSION_SECRET: 'installer-test-secret-mindestens-32-zeichen',
     });
