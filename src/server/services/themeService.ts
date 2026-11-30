@@ -9,6 +9,7 @@ import type { CoreRepository } from '../db/coreRepository.ts';
 export interface PublicThemePluginInfo {
   pluginId: string;
   pluginName: string;
+  pluginVersion: string;
   themes: PluginThemePreset[];
 }
 
@@ -25,6 +26,7 @@ export async function listeOeffentlichePluginThemes(
     ergebnis.push({
       pluginId: eintrag.pluginId,
       pluginName: eintrag.manifest.name,
+      pluginVersion: eintrag.version,
       themes: bereinigt,
     });
   }

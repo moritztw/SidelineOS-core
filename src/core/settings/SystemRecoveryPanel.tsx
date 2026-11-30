@@ -15,9 +15,13 @@ import {
   type SystemStatusDTO,
 } from '../apiClient.ts';
 import { formatiereBytes } from '../layout/SystemBanner.tsx';
+import { ThemeGallery } from '../theme/ThemeGallery.tsx';
 
 interface SystemRecoveryPanelProps {
   verfuegbareThemes: VerfuegbaresThemeEintrag[];
+  teamAkzentFarbe?: string | null;
+  previewThemeRef?: string | null;
+  onPreviewThemeWechseln?: (themeRef: string | null) => void;
   onSystemGeaendert: () => Promise<void>;
 }
 
@@ -28,9 +32,13 @@ interface SystemRecoveryPanelProps {
  */
 export function SystemRecoveryPanel({
   verfuegbareThemes,
+  teamAkzentFarbe,
+  previewThemeRef,
+  onPreviewThemeWechseln,
   onSystemGeaendert,
 }: SystemRecoveryPanelProps) {
   const [status, setStatus] = useState<SystemStatusDTO | null>(null);
+  const [auswahlInstanzTheme, setAuswahlInstanzTheme] = useState<string>(STANDARD_THEME_REF);
   const [plugins, setPlugins] = useState<InstalliertesPluginDTO[]>([]);
   const [clubsSpeicher, setClubsSpeicher] = useState<
     Array<{ id: string; slug: string; name: string; speicher: ClubSpeicherStatus }>
@@ -53,6 +61,7 @@ export function SystemRecoveryPanel({
         coreApi.listeClubsSpeicher(),
       ]);
       setStatus(statusRes);
+      setAuswahlInstanzTheme(statusRes.instanzTheme || STANDARD_THEME_REF);
       setPlugins(pluginsRes.plugins);
       setClubsSpeicher(clubsRes.clubs);
       setDefaultQuota(clubsRes.defaultQuota ?? null);
@@ -170,14 +179,36 @@ export function SystemRecoveryPanel({
     }
   };
 
-  const aendereInstanzTheme = async (theme: string) => {
+  const waehleInstanzThemeVorschau = (theme: string) => {
+    setAuswahlInstanzTheme(theme);
+    setMeldung(null);
     setFehler(null);
+    if (!onPreviewThemeWechseln) return;
+    if (status && theme === status.instanzTheme) {
+      onPreviewThemeWechseln(null);
+      return;
+    }
+    onPreviewThemeWechseln(theme);
+  };
+
+  const verwerfeInstanzThemeVorschau = () => {
+    setAuswahlInstanzTheme(status?.instanzTheme || STANDARD_THEME_REF);
+    onPreviewThemeWechseln?.(null);
+  };
+
+  const speichereInstanzTheme = async () => {
+    setAktionLaeuft(true);
+    setFehler(null);
+    setMeldung(null);
     try {
-      await coreApi.setzeInstanzTheme(theme);
+      await coreApi.setzeInstanzTheme(auswahlInstanzTheme);
+      setMeldung('Instanz-Standard-Theme wurde gespeichert.');
       await ladeDaten();
       await onSystemGeaendert();
     } catch (err) {
       setFehler(err instanceof CoreApiError ? err.message : 'Theme-Update fehlgeschlagen.');
+    } finally {
+      setAktionLaeuft(false);
     }
   };
 
@@ -217,19 +248,19 @@ export function SystemRecoveryPanel({
       {/* Status-Kennzahlen */}
       {status && (
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-          <div className="rounded-lg border border-sl-border bg-sl-surface p-4">
+          <div className="sl-card">
             <div className="text-[11px] text-sl-subtle">Core / SDK</div>
             <div className="mt-1.5 font-mono text-sm font-semibold text-sl-heading tabular-nums">
               v{status.coreVersion} / SDK {status.sdkVersion}
             </div>
           </div>
-          <div className="rounded-lg border border-sl-border bg-sl-surface p-4">
+          <div className="sl-card">
             <div className="text-[11px] text-sl-subtle">Datenbank</div>
             <div className="mt-1.5 font-mono text-sm font-semibold text-sl-heading">
               {status.dbDialekt}
             </div>
           </div>
-          <div className="rounded-lg border border-sl-border bg-sl-surface p-4">
+          <div className="sl-card">
             <div className="text-[11px] text-sl-subtle">Storage-Provider</div>
             <div className="mt-1.5 truncate font-mono text-sm font-semibold text-sl-heading">
               {status.storageProvider.konfiguriert
@@ -237,7 +268,7 @@ export function SystemRecoveryPanel({
                 : 'Nicht installiert'}
             </div>
           </div>
-          <div className="rounded-lg border border-sl-border bg-sl-surface p-4">
+          <div className="sl-card">
             <div className="text-[11px] text-sl-subtle">Plugins aktiv</div>
             <div className="mt-1.5 font-mono text-sm font-semibold text-sl-heading tabular-nums">
               {status.pluginsAktiv} / {status.pluginsGesamt}
@@ -247,7 +278,7 @@ export function SystemRecoveryPanel({
       )}
 
       {/* Minimaler .tar.gz Archiv-Installer */}
-      <div className="rounded-lg border border-sl-border bg-sl-surface p-5 space-y-4">
+      <div className="sl-panel space-y-4">
         <div className="flex items-center gap-2">
           <PackagePlus className="h-4 w-4 text-sl-accent" aria-hidden="true" />
           <h2 className="text-sm font-semibold text-sl-heading">
@@ -261,12 +292,12 @@ export function SystemRecoveryPanel({
             value={archiveUrl}
             onChange={(e) => setArchiveUrl(e.target.value)}
             placeholder="https://github.com/.../releases/download/.../plugin.tar.gz"
-            className="flex-1 rounded-md border border-sl-border bg-sl-canvas px-3 py-2 text-xs text-sl-heading placeholder-sl-subtle focus:border-sl-accent focus:outline-none"
+            className="sl-input flex-1 px-3 py-2 text-xs"
           />
           <button
             type="submit"
             disabled={aktionLaeuft || !archiveUrl.trim()}
-            className="rounded-md bg-sl-accent px-4 py-2 text-xs font-semibold text-sl-accent-contrast hover:bg-sl-accent-hover disabled:opacity-50 whitespace-nowrap"
+            className="sl-btn-primary text-xs disabled:opacity-50 whitespace-nowrap"
           >
             Von URL installieren
           </button>
@@ -274,7 +305,7 @@ export function SystemRecoveryPanel({
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-sl-border pt-3 text-xs">
           <label className="inline-flex cursor-pointer items-center gap-2 text-sl-primary hover:text-sl-heading">
-            <span className="rounded-md border border-sl-border bg-sl-canvas px-3 py-1.5 font-medium">
+            <span className="sl-btn-secondary py-1.5 text-xs">
               Lokale `.tar.gz` hochladen
             </span>
             <input
@@ -299,7 +330,7 @@ export function SystemRecoveryPanel({
       </div>
 
       {/* Installierte Plugins & Privilegierte Capabilities */}
-      <div className="rounded-lg border border-sl-border bg-sl-surface p-5 space-y-4">
+      <div className="sl-panel space-y-4">
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-semibold text-sl-heading">Installierte Plugins</h2>
           <span className="font-mono text-xs text-sl-subtle tabular-nums">
@@ -412,31 +443,53 @@ export function SystemRecoveryPanel({
 
       {/* Instanz-Standard-Theme */}
       {status && (
-        <div className="rounded-lg border border-sl-border bg-sl-surface p-5 flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="text-sm font-semibold text-sl-heading">Instanz-Standard-Theme</h2>
-            <p className="mt-0.5 text-xs text-sl-muted">
-              Wird verwendet, solange ein Benutzer kein eigenes Theme gewählt hat.
-            </p>
+        <div className="sl-panel space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-sl-heading">Instanz-Standard-Theme</h2>
+              <p className="mt-0.5 text-xs text-sl-muted">
+                Wird verwendet, solange ein Benutzer kein eigenes Theme gewählt hat. Klicke auf eine
+                Kachel für die Live-Vorschau.
+              </p>
+            </div>
+            {auswahlInstanzTheme !== status.instanzTheme && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={aktionLaeuft}
+                  onClick={speichereInstanzTheme}
+                  className="sl-btn-primary text-xs disabled:opacity-50 whitespace-nowrap"
+                >
+                  Als Instanz-Standard speichern
+                </button>
+                <button
+                  type="button"
+                  disabled={aktionLaeuft}
+                  onClick={verwerfeInstanzThemeVorschau}
+                  className="sl-btn-secondary text-xs whitespace-nowrap"
+                >
+                  Verwerfen
+                </button>
+              </div>
+            )}
           </div>
-          <select
-            value={status.instanzTheme}
-            onChange={(e) => aendereInstanzTheme(e.target.value)}
-            className="rounded-md border border-sl-border bg-sl-canvas px-3 py-2 text-xs text-sl-heading focus:border-sl-accent focus:outline-none"
-          >
-            <option value={STANDARD_THEME_REF}>SidelineOS Standard (Dark)</option>
-            {verfuegbareThemes.map((t) => (
-              <option key={t.themeRef} value={t.themeRef}>
-                {t.preset.name} ({t.pluginName})
-              </option>
-            ))}
-          </select>
+
+          <ThemeGallery
+            ausgewaehltRef={auswahlInstanzTheme}
+            instanzThemeRef={status.instanzTheme}
+            teamAkzentFarbe={teamAkzentFarbe}
+            verfuegbareThemes={verfuegbareThemes}
+            previewThemeRef={previewThemeRef}
+            disabled={aktionLaeuft}
+            onAuswaehlen={waehleInstanzThemeVorschau}
+            onVorschauVerwerfen={verwerfeInstanzThemeVorschau}
+          />
         </div>
       )}
 
       {/* Reine Speicher-Metadaten pro Verein (#21, #22, #24 — ohne Vereinsinhalte #23) */}
       {clubsSpeicher.length > 0 && (
-        <div className="rounded-lg border border-sl-border bg-sl-surface p-5 space-y-3">
+        <div className="sl-panel space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <HardDrive className="h-4 w-4 text-sl-accent" aria-hidden="true" />
@@ -455,16 +508,16 @@ export function SystemRecoveryPanel({
             )}
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
+            <table className="sl-table text-xs">
               <thead>
-                <tr className="border-b border-sl-border text-sl-subtle">
+                <tr>
                   <th className="py-2 pr-4 font-medium">Verein</th>
                   <th className="py-2 pr-4 font-medium">Node</th>
                   <th className="py-2 pr-4 font-medium">Belegt</th>
                   <th className="py-2 font-medium">Limit</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-sl-border">
+              <tbody>
                 {clubsSpeicher.map((c) => (
                   <tr key={c.id}>
                     <td className="py-2.5 pr-4 font-medium text-sl-heading">{c.name}</td>

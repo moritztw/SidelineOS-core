@@ -5,12 +5,10 @@ import type {
   SidelinePlugin,
 } from './sdk/plugin.ts';
 import {
-  SIDELINE_STANDARD_THEME_TOKENS,
-  ermittleTeamAkzentTokens,
   loeseAktivesThemeAuf,
   sammleVerfuegbareThemes,
-  type SidelineCssToken,
 } from './shared/theme.ts';
+import { wendeThemeAufDokumentAn } from './core/theme/themeApplier.ts';
 import type {
   AppRouteModus,
   CoreBereich,
@@ -77,6 +75,7 @@ export default function App() {
   const [publicPlugins, setPublicPlugins] = useState<SidelinePlugin[]>([]);
   const [notifications, setNotifications] = useState<NotificationEintrag[]>([]);
   const [ungeleseneNotifications, setUngeleseneNotifications] = useState(0);
+  const [previewThemeRef, setPreviewThemeRef] = useState<string | null>(null);
 
   const navigiere = useCallback(
     (zielModus: AppRouteModus, zielAnsicht?: AppAnsichtZiel, replace = false) => {
@@ -198,34 +197,30 @@ export default function App() {
     const quellen = (session?.pluginThemes ?? bootstrap?.pluginThemes ?? []).map((p) => ({
       pluginId: p.pluginId,
       pluginName: p.pluginName,
+      pluginVersion: p.pluginVersion,
       themes: p.themes,
     }));
     return sammleVerfuegbareThemes(quellen);
   }, [session?.pluginThemes, bootstrap?.pluginThemes]);
 
-  // Aktives Theme + Team-Akzentfarbe auf :root anwenden
+  // Live-Vorschau beim Verlassen von Konto-/System-Einstellungen sauber zurücksetzen
   useEffect(() => {
-    if (typeof document === 'undefined') return;
+    if (ansicht.bereich !== 'account' && ansicht.bereich !== 'system-admin') {
+      setPreviewThemeRef(null);
+    }
+  }, [ansicht.bereich]);
+
+  // Aktives Theme + Stil-Varianten + lokale Plugin-Fonts + Team-Akzent auf :root anwenden
+  useEffect(() => {
     const aufgeloest = loeseAktivesThemeAuf({
+      previewThemeRef,
       userPreferredTheme: session?.user.preferredTheme,
       instanceDefaultTheme: session?.instanzTheme ?? bootstrap?.instanzTheme,
       verfuegbareThemes,
     });
-
-    const tokens: Record<SidelineCssToken, string> = {
-      ...SIDELINE_STANDARD_THEME_TOKENS,
-      ...aufgeloest.preset.tokens,
-    };
-    if (!aufgeloest.preset.overrideTeamAccent && aktivesTeam?.akzentFarbe) {
-      const akzent = ermittleTeamAkzentTokens(aktivesTeam.akzentFarbe);
-      if (akzent) Object.assign(tokens, akzent);
-    }
-
-    const root = document.documentElement;
-    for (const [key, wert] of Object.entries(tokens)) {
-      root.style.setProperty(key, wert);
-    }
+    wendeThemeAufDokumentAn(aufgeloest, aktivesTeam?.akzentFarbe);
   }, [
+    previewThemeRef,
     session?.user.preferredTheme,
     session?.instanzTheme,
     bootstrap?.instanzTheme,
@@ -667,8 +662,15 @@ export default function App() {
         <AccountPanel
           subRoute={ansicht.subRoute || 'profile'}
           user={session.user}
+          instanzThemeRef={session.instanzTheme}
+          teamAkzentFarbe={aktivesTeam?.akzentFarbe}
           verfuegbareThemes={verfuegbareThemes}
-          onProfilAktualisiert={(user) => setSession((prev) => (prev ? { ...prev, user } : prev))}
+          previewThemeRef={previewThemeRef}
+          onPreviewThemeWechseln={setPreviewThemeRef}
+          onProfilAktualisiert={(user) => {
+            setPreviewThemeRef(null);
+            setSession((prev) => (prev ? { ...prev, user } : prev));
+          }}
         />
       );
     }
@@ -676,7 +678,7 @@ export default function App() {
     if (ansicht.bereich === 'club-admin') {
       if (!darfClubAdmin) {
         return (
-          <div className="rounded-lg border border-sl-border bg-sl-surface p-6 text-xs text-sl-danger-text">
+          <div className="sl-panel text-xs text-sl-danger-text">
             Keine Berechtigung für die Vereins-Administration.
           </div>
         );
@@ -698,7 +700,7 @@ export default function App() {
     if (ansicht.bereich === 'system-admin') {
       if (!session.user.istSysadmin) {
         return (
-          <div className="rounded-lg border border-sl-border bg-sl-surface p-6 text-xs text-sl-danger-text">
+          <div className="sl-panel text-xs text-sl-danger-text">
             System-Administration ist ausschließlich für Sysadmins freigegeben.
           </div>
         );
@@ -708,7 +710,11 @@ export default function App() {
       return (
         <SystemRecoveryPanel
           verfuegbareThemes={verfuegbareThemes}
+          teamAkzentFarbe={aktivesTeam?.akzentFarbe}
+          previewThemeRef={previewThemeRef}
+          onPreviewThemeWechseln={setPreviewThemeRef}
           onSystemGeaendert={async () => {
+            setPreviewThemeRef(null);
             await ladeSessionUndPlugins();
           }}
         />
@@ -751,7 +757,7 @@ export default function App() {
     }
 
     return (
-      <div className="rounded-lg border border-sl-border bg-sl-surface p-6 text-xs text-sl-muted">
+      <div className="sl-panel text-xs text-sl-muted">
         Das angeforderte Modul ist in diesem Kontext nicht verfügbar.{' '}
         <button
           type="button"
@@ -765,7 +771,7 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-sl-canvas text-sl-primary">
+    <div className="sl-canvas-stage min-h-screen">
       <CoreTopBar
         bereich={ansicht.bereich}
         aktivesModulName={aktivesModulPlugin?.manifest.name ?? null}

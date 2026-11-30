@@ -20,7 +20,7 @@ export function ClubAdminHost({
 }: ClubAdminHostProps) {
   if (!club) {
     return (
-      <div className="rounded-lg border border-sl-border bg-sl-surface p-6 text-xs text-sl-muted">
+      <div className="sl-panel text-xs text-sl-muted">
         Kein aktiver Verein im aktuellen Benutzerkontext ausgewählt.
       </div>
     );
@@ -34,14 +34,14 @@ export function ClubAdminHost({
   return (
     <section className="max-w-4xl space-y-6">
       <header className="border-b border-sl-border pb-4">
-        <h1 className="font-display text-lg font-semibold text-sl-heading">{club.name}</h1>
+        <h1 className="font-display text-lg text-sl-heading">{club.name}</h1>
         <p className="mt-1 text-xs text-sl-muted">
           Vereinsübersicht · Rolle: <span className="font-mono text-sl-primary">{club.clubRolle}</span>
         </p>
       </header>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-        <div className="rounded-lg border border-sl-border bg-sl-surface p-4">
+        <div className="sl-card">
           <div className="flex items-center gap-2 text-xs text-sl-muted">
             <Users className="h-3.5 w-3.5 text-sl-accent" aria-hidden="true" />
             <span>Aktive Teams</span>
@@ -51,7 +51,7 @@ export function ClubAdminHost({
           </div>
         </div>
 
-        <div className="rounded-lg border border-sl-border bg-sl-surface p-4">
+        <div className="sl-card">
           <div className="flex items-center gap-2 text-xs text-sl-muted">
             <Archive className="h-3.5 w-3.5 text-sl-subtle" aria-hidden="true" />
             <span>Archivierte Teams</span>
@@ -61,7 +61,7 @@ export function ClubAdminHost({
           </div>
         </div>
 
-        <div className="rounded-lg border border-sl-border bg-sl-surface p-4">
+        <div className="sl-card">
           <div className="flex items-center gap-2 text-xs text-sl-muted">
             <HardDrive className="h-3.5 w-3.5 text-sl-accent" aria-hidden="true" />
             <span>Storage-Node</span>
@@ -73,7 +73,7 @@ export function ClubAdminHost({
       </div>
 
       {/* Gemeinsamer Vereins-Speicherpool (#24) */}
-      <div className="rounded-lg border border-sl-border bg-sl-surface p-5 space-y-3">
+      <div className="sl-panel space-y-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h2 className="text-sm font-semibold text-sl-heading">Vereins-Speicherpool</h2>
           <span className="font-mono text-xs text-sl-primary tabular-nums">
@@ -84,7 +84,7 @@ export function ClubAdminHost({
         </div>
 
         {speicher.quotaBytes !== null && (
-          <div className="h-2 w-full overflow-hidden rounded-sm bg-sl-canvas">
+          <div className="h-2 w-full overflow-hidden rounded-sl-sm bg-sl-canvas">
             <div
               className={`h-full transition-all ${
                 speicher.hardLimitErreicht
@@ -106,7 +106,7 @@ export function ClubAdminHost({
       </div>
 
       {!hatClubAdminPlugins && (
-        <div className="rounded-lg border border-sl-border bg-sl-surface p-5 text-xs leading-relaxed text-sl-muted">
+        <div className="sl-panel text-xs leading-relaxed text-sl-muted">
           Für die vollständige Verwaltung von Teams, Vereinsmitgliedern, Rollen, Gruppen und
           Einladungslinks installiere das System-Plugin{' '}
           <span className="font-mono text-sl-primary">SidelineOS-org-admin</span>.

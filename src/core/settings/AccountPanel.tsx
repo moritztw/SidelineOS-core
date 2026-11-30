@@ -3,22 +3,31 @@ import { STANDARD_THEME_REF, type VerfuegbaresThemeEintrag } from '../../shared/
 import type { BenutzerKonto } from '../../shared/types.ts';
 import { CoreApiError, coreApi } from '../apiClient.ts';
 import { useI18n } from '../i18n/I18nContext.tsx';
+import { ThemeGallery } from '../theme/ThemeGallery.tsx';
 
 interface AccountPanelProps {
   subRoute: string;
   user: BenutzerKonto;
+  instanzThemeRef?: string;
+  teamAkzentFarbe?: string | null;
   verfuegbareThemes: VerfuegbaresThemeEintrag[];
+  previewThemeRef?: string | null;
+  onPreviewThemeWechseln?: (themeRef: string | null) => void;
   onProfilAktualisiert: (user: BenutzerKonto) => void;
 }
 
 /**
  * Persönliches Konto (`/settings/account/profile` & `/settings/account/security`):
- * Schlanke Core-Basis ohne Team- oder Systemverwaltung (#23).
+ * Schlanke Core-Basis mit visueller Theme-Galerie und Live-Vorschau (#23).
  */
 export function AccountPanel({
   subRoute,
   user,
+  instanzThemeRef = STANDARD_THEME_REF,
+  teamAkzentFarbe,
   verfuegbareThemes,
+  previewThemeRef,
+  onPreviewThemeWechseln,
   onProfilAktualisiert,
 }: AccountPanelProps) {
   const { setLocale } = useI18n();
@@ -36,6 +45,23 @@ export function AccountPanel({
   const [passwortMeldung, setPasswortMeldung] = useState<string | null>(null);
   const [passwortFehler, setPasswortFehler] = useState<string | null>(null);
 
+  const waehleThemeVorschau = (nextRef: string) => {
+    setThemeRef(nextRef);
+    setProfilMeldung(null);
+    if (!onPreviewThemeWechseln) return;
+    const gespeicherteRef = user.preferredTheme ?? '';
+    if (nextRef === gespeicherteRef) {
+      onPreviewThemeWechseln(null);
+      return;
+    }
+    onPreviewThemeWechseln(nextRef || instanzThemeRef);
+  };
+
+  const verwerfeVorschau = () => {
+    setThemeRef(user.preferredTheme ?? '');
+    onPreviewThemeWechseln?.(null);
+  };
+
   const speichereProfil = async (e: FormEvent) => {
     e.preventDefault();
     setProfilMeldung(null);
@@ -50,7 +76,7 @@ export function AccountPanel({
       });
       setLocale(res.user.preferredLocale);
       onProfilAktualisiert(res.user);
-      setProfilMeldung('Profil wurde gespeichert.');
+      setProfilMeldung('Profil und Darstellung wurden gespeichert.');
     } catch (err) {
       setProfilFehler(err instanceof CoreApiError ? err.message : 'Speichern fehlgeschlagen.');
     } finally {
@@ -79,16 +105,13 @@ export function AccountPanel({
     return (
       <section className="max-w-xl space-y-6">
         <header className="border-b border-sl-border pb-4">
-          <h1 className="font-display text-lg font-semibold text-sl-heading">Passwort & Sicherheit</h1>
+          <h1 className="font-display text-lg text-sl-heading">Passwort & Sicherheit</h1>
           <p className="mt-1 text-xs text-sl-muted">
             Ändere dein persönliches Anmeldepasswort für @{user.benutzername}.
           </p>
         </header>
 
-        <form
-          onSubmit={aenderePasswort}
-          className="space-y-4 rounded-lg border border-sl-border bg-sl-surface p-6"
-        >
+        <form onSubmit={aenderePasswort} className="sl-panel space-y-4">
           <label className="block space-y-1 text-xs text-sl-muted">
             <span>Aktuelles Passwort</span>
             <input
@@ -97,7 +120,7 @@ export function AccountPanel({
               autoComplete="current-password"
               value={altesPasswort}
               onChange={(e) => setAltesPasswort(e.target.value)}
-              className="w-full rounded-md border border-sl-border bg-sl-canvas px-3 py-2 text-xs text-sl-heading focus:border-sl-accent focus:outline-none"
+              className="sl-input w-full px-3 py-2 text-xs"
             />
           </label>
 
@@ -110,7 +133,7 @@ export function AccountPanel({
               autoComplete="new-password"
               value={neuesPasswort}
               onChange={(e) => setNeuesPasswort(e.target.value)}
-              className="w-full rounded-md border border-sl-border bg-sl-canvas px-3 py-2 text-xs text-sl-heading focus:border-sl-accent focus:outline-none"
+              className="sl-input w-full px-3 py-2 text-xs"
             />
           </label>
 
@@ -120,7 +143,7 @@ export function AccountPanel({
           <button
             type="submit"
             disabled={speichertPasswort}
-            className="rounded-md bg-sl-accent px-4 py-2 text-xs font-semibold text-sl-accent-contrast hover:bg-sl-accent-hover disabled:opacity-60"
+            className="sl-btn-primary text-xs disabled:opacity-60"
           >
             {speichertPasswort ? 'Aktualisiere…' : 'Passwort ändern'}
           </button>
@@ -130,81 +153,96 @@ export function AccountPanel({
   }
 
   return (
-    <section className="max-w-xl space-y-6">
+    <section className="max-w-3xl space-y-6">
       <header className="border-b border-sl-border pb-4">
-        <h1 className="font-display text-lg font-semibold text-sl-heading">Profil & Darstellung</h1>
+        <h1 className="font-display text-lg text-sl-heading">Profil & Darstellung</h1>
         <p className="mt-1 text-xs text-sl-muted">
-          Persönliche Kontodaten, Sprache und Farbschema.
+          Persönliche Kontodaten, Sprache und visuelles Theme mit Live-Vorschau.
         </p>
       </header>
 
-      <form
-        onSubmit={speichereProfil}
-        className="space-y-4 rounded-lg border border-sl-border bg-sl-surface p-6"
-      >
-        <label className="block space-y-1 text-xs text-sl-muted">
-          <span>Vollständiger Name</span>
-          <input
-            type="text"
-            required
-            value={vollerName}
-            onChange={(e) => setVollerName(e.target.value)}
-            className="w-full rounded-md border border-sl-border bg-sl-canvas px-3 py-2 text-xs text-sl-heading focus:border-sl-accent focus:outline-none"
-          />
-        </label>
+      <form onSubmit={speichereProfil} className="space-y-6">
+        <div className="sl-panel space-y-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <label className="block space-y-1 text-xs text-sl-muted">
+              <span>Vollständiger Name</span>
+              <input
+                type="text"
+                required
+                value={vollerName}
+                onChange={(e) => setVollerName(e.target.value)}
+                className="sl-input w-full px-3 py-2 text-xs"
+              />
+            </label>
 
-        <label className="block space-y-1 text-xs text-sl-muted">
-          <span>E-Mail-Adresse</span>
-          <input
-            type="email"
-            required
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            className="w-full rounded-md border border-sl-border bg-sl-canvas px-3 py-2 text-xs text-sl-heading focus:border-sl-accent focus:outline-none"
-          />
-        </label>
+            <label className="block space-y-1 text-xs text-sl-muted">
+              <span>E-Mail-Adresse</span>
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                className="sl-input w-full px-3 py-2 text-xs"
+              />
+            </label>
+          </div>
 
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <label className="block space-y-1 text-xs text-sl-muted">
+          <label className="block max-w-xs space-y-1 text-xs text-sl-muted">
             <span>Sprache</span>
             <select
               value={sprache}
               onChange={(e) => setSprache(e.target.value === 'en' ? 'en' : 'de')}
-              className="w-full rounded-md border border-sl-border bg-sl-canvas px-3 py-2 text-xs text-sl-heading focus:border-sl-accent focus:outline-none"
+              className="sl-input w-full px-3 py-2 text-xs"
             >
               <option value="de">Deutsch</option>
               <option value="en">English</option>
             </select>
           </label>
+        </div>
 
-          <label className="block space-y-1 text-xs text-sl-muted">
-            <span>Theme</span>
-            <select
-              value={themeRef}
-              onChange={(e) => setThemeRef(e.target.value)}
-              className="w-full rounded-md border border-sl-border bg-sl-canvas px-3 py-2 text-xs text-sl-heading focus:border-sl-accent focus:outline-none"
-            >
-              <option value="">Instanz-Standard verwenden</option>
-              <option value={STANDARD_THEME_REF}>SidelineOS Standard (Dark)</option>
-              {verfuegbareThemes.map((t) => (
-                <option key={t.themeRef} value={t.themeRef}>
-                  {t.preset.name} ({t.pluginName})
-                </option>
-              ))}
-            </select>
-          </label>
+        <div className="sl-panel space-y-4">
+          <div>
+            <h2 className="font-display text-sm text-sl-heading">Theme & Erscheinungsbild</h2>
+            <p className="mt-0.5 text-xs text-sl-muted">
+              Wähle ein Theme zur sofortigen Live-Vorschau. Erst beim Speichern wird es dauerhaft
+              für dein Konto übernommen.
+            </p>
+          </div>
+
+          <ThemeGallery
+            ausgewaehltRef={themeRef}
+            zeigeInstanzOption
+            instanzThemeRef={instanzThemeRef}
+            teamAkzentFarbe={teamAkzentFarbe}
+            verfuegbareThemes={verfuegbareThemes}
+            previewThemeRef={previewThemeRef}
+            disabled={speichertProfil}
+            onAuswaehlen={waehleThemeVorschau}
+            onVorschauVerwerfen={verwerfeVorschau}
+          />
         </div>
 
         {profilFehler && <p className="text-xs text-sl-danger-text">{profilFehler}</p>}
         {profilMeldung && <p className="text-xs text-sl-success-text">{profilMeldung}</p>}
 
-        <button
-          type="submit"
-          disabled={speichertProfil}
-          className="rounded-md bg-sl-accent px-4 py-2 text-xs font-semibold text-sl-accent-contrast hover:bg-sl-accent-hover disabled:opacity-60"
-        >
-          {speichertProfil ? 'Speichere…' : 'Änderungen speichern'}
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="submit"
+            disabled={speichertProfil}
+            className="sl-btn-primary text-xs disabled:opacity-60"
+          >
+            {speichertProfil ? 'Speichere…' : 'Änderungen speichern'}
+          </button>
+          {previewThemeRef && (
+            <button
+              type="button"
+              onClick={verwerfeVorschau}
+              className="sl-btn-secondary text-xs"
+            >
+              Vorschau zurücksetzen
+            </button>
+          )}
+        </div>
       </form>
     </section>
   );

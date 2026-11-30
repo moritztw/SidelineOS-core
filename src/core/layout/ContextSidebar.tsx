@@ -94,11 +94,8 @@ export function ContextSidebar({
                       onMobilSchliessen();
                     }}
                     aria-current={aktiv ? 'page' : undefined}
-                    className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium transition-colors whitespace-nowrap ${
-                      aktiv
-                        ? 'bg-sl-elevated text-sl-heading'
-                        : 'text-sl-muted hover:bg-sl-canvas/60 hover:text-sl-primary'
-                    }`}
+                    data-active={aktiv}
+                    className="sl-nav-item flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-xs font-medium whitespace-nowrap"
                   >
                     <span className="truncate">{item.label}</span>
                     {item.badge !== undefined && item.badge > 0 && (
@@ -118,9 +115,9 @@ export function ContextSidebar({
 
   return (
     <>
-      {/* Desktop (>= lg): Feste 248px Kontext-Sidebar (nur wenn aktiver Bereich Gruppen hat) */}
+      {/* Desktop (>= lg): Feste 248px Kontext-Sidebar (reagiert auf data-sl-sidebar) */}
       {hatKontextSidebar && (
-        <aside className="hidden lg:sticky lg:top-20 lg:block lg:w-[248px] lg:shrink-0 rounded-lg border border-sl-border bg-sl-surface p-4">
+        <aside className="sl-sidebar hidden lg:sticky lg:top-20 lg:block lg:w-[248px] lg:shrink-0">
           <div className="flex flex-col justify-between gap-6">
             <div className="space-y-5">
               <div className="border-b border-sl-border pb-3">
@@ -138,7 +135,7 @@ export function ContextSidebar({
               <button
                 type="button"
                 onClick={onZurueckZumHub}
-                className="inline-flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-xs font-medium text-sl-muted transition-colors hover:bg-sl-canvas hover:text-sl-heading"
+                className="sl-btn-ghost w-full justify-start px-2.5 py-2 text-xs font-medium"
               >
                 <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Zum Start-Hub</span>

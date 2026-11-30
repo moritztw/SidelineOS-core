@@ -17,7 +17,28 @@ import type {
   TeamStatus,
 } from '../shared/types.ts';
 
-export type { PluginThemePreset } from '../shared/theme.ts';
+export {
+  ERLAUBTE_CORE_FONT_PRESETS,
+  SIDELINE_CSS_TOKENS,
+  STANDARD_THEME_STYLE_CONFIG,
+} from '../shared/theme.ts';
+export type {
+  CoreFontPresetId,
+  PluginThemeBackdropConfig,
+  PluginThemeFontDeclaration,
+  PluginThemePreset,
+  PluginThemeStyleConfig,
+  PluginThemeTypographyConfig,
+  SidelineCssToken,
+  ThemeBackdropType,
+  ThemeButtonStyle,
+  ThemeCardStyle,
+  ThemeDensity,
+  ThemeMotionPreset,
+  ThemeNavStyle,
+  ThemeShadowPreset,
+  ThemeSidebarStyle,
+} from '../shared/theme.ts';
 export type {
   BenutzerKonto,
   ClubKontext,

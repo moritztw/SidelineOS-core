@@ -20,6 +20,7 @@ import type {
 export interface PublicThemePluginDTO {
   pluginId: string;
   pluginName: string;
+  pluginVersion?: string;
   themes: PluginThemePreset[];
 }
 

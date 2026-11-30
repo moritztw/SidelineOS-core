@@ -229,11 +229,16 @@ export function erstellePluginRuntimeRouter(
         return;
       }
 
+      const ext = path.extname(vollPfad).toLowerCase();
       let inhalt: Buffer;
       try {
         const stat = await fs.stat(vollPfad);
         if (!stat.isFile()) {
           res.status(404).json({ fehler: 'Bundle-Datei nicht gefunden.' });
+          return;
+        }
+        if (ext === '.woff2' && stat.size > 512 * 1024) {
+          res.status(413).json({ fehler: 'Plugin-Font überschreitet das Limit von 512 KiB.' });
           return;
         }
         inhalt = await fs.readFile(vollPfad);
@@ -242,10 +247,14 @@ export function erstellePluginRuntimeRouter(
         return;
       }
 
-      const ext = path.extname(vollPfad).toLowerCase();
       res.setHeader('Content-Type', MIME_TYPEN[ext] ?? 'application/octet-stream');
       res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'private, no-cache, must-revalidate');
+      res.setHeader(
+        'Cache-Control',
+        ext === '.woff2'
+          ? 'public, max-age=31536000, immutable'
+          : 'private, no-cache, must-revalidate'
+      );
       res.status(200).send(inhalt);
     } catch (err) {
       next(err);

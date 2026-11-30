@@ -82,8 +82,8 @@ export function SidelineHubView({
       </div>
 
       {appPlugins.length === 0 ? (
-        <div className="rounded-lg border border-sl-border bg-sl-surface p-8 text-center">
-          <div className="mx-auto inline-flex h-10 w-10 items-center justify-center rounded-lg border border-sl-border bg-sl-canvas text-sl-muted">
+        <div className="sl-panel p-8 text-center">
+          <div className="mx-auto inline-flex h-10 w-10 items-center justify-center rounded-sl-md border border-sl-border bg-sl-canvas text-sl-muted">
             <Puzzle className="h-5 w-5" aria-hidden="true" />
           </div>
           <h2 className="mt-4 text-sm font-semibold text-sl-heading">
@@ -101,7 +101,7 @@ export function SidelineHubView({
               <button
                 type="button"
                 onClick={onClubModuleOeffnen}
-                className="inline-flex items-center gap-2 rounded-md bg-sl-accent px-4 py-2 text-xs font-semibold text-sl-accent-contrast transition-colors hover:bg-sl-accent-hover"
+                className="sl-btn-primary text-xs"
               >
                 <span>Module im Verein verwalten</span>
                 <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -111,7 +111,7 @@ export function SidelineHubView({
               <button
                 type="button"
                 onClick={onSystemOeffnen}
-                className="inline-flex items-center gap-2 rounded-md border border-sl-border bg-sl-canvas px-4 py-2 text-xs font-semibold text-sl-primary transition-colors hover:border-sl-accent hover:text-sl-heading"
+                className="sl-btn-secondary text-xs"
               >
                 <span>System-Administration öffnen</span>
                 <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -130,11 +130,11 @@ export function SidelineHubView({
                 key={manifest.id}
                 type="button"
                 onClick={() => onModulOeffnen(manifest.id)}
-                className="group flex min-h-[172px] flex-col justify-between rounded-lg border border-sl-border bg-sl-surface p-6 text-left transition-colors hover:border-sl-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sl-accent"
+                className="sl-card sl-card-interactive group flex min-h-[172px] flex-col justify-between text-left"
               >
                 <div>
                   <div className="flex items-center justify-between gap-3">
-                    <div className="rounded-md border border-sl-border bg-sl-canvas p-2.5 text-sl-accent">
+                    <div className="rounded-sl-md border border-sl-border bg-sl-canvas p-2.5 text-sl-accent">
                       <Icon className="h-5 w-5" aria-hidden="true" />
                     </div>
                     <span className="font-mono text-[11px] text-sl-subtle tabular-nums">
@@ -142,7 +142,7 @@ export function SidelineHubView({
                     </span>
                   </div>
 
-                  <h2 className="mt-4 font-display text-base font-semibold text-sl-heading group-hover:text-sl-accent">
+                  <h2 className="mt-4 font-display text-base text-sl-heading group-hover:text-sl-accent">
                     {manifest.name}
                   </h2>
                   <p className="mt-1.5 text-xs leading-relaxed text-sl-muted">
