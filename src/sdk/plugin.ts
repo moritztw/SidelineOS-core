@@ -69,6 +69,7 @@ export type StandardPluginPermission =
  */
 export type PrivilegiertePluginPermission =
   | 'storage:provider'
+  | 'storage:driver'
   | 'core:org-manage'
   | 'core:users-manage'
   | 'core:plugins-manage'
@@ -80,6 +81,7 @@ export type PluginPermission = StandardPluginPermission | PrivilegiertePluginPer
 
 export const PRIVILEGIERTE_CAPABILITIES: readonly PrivilegiertePluginPermission[] = [
   'storage:provider',
+  'storage:driver',
   'core:org-manage',
   'core:users-manage',
   'core:plugins-manage',
@@ -87,6 +89,44 @@ export const PRIVILEGIERTE_CAPABILITIES: readonly PrivilegiertePluginPermission[
   'core:storage-nodes-manage',
   'dev:git-install',
 ];
+
+export const PRIVILEGIERTE_CAPABILITY_BESCHREIBUNGEN: Record<
+  PrivilegiertePluginPermission,
+  { de: string; en: string }
+> = {
+  'storage:provider': {
+    de: 'Zentraler Storage-Provider & Orchestrierung registrierter Storage-Driver',
+    en: 'Central storage provider & orchestration of registered storage drivers',
+  },
+  'storage:driver': {
+    de: 'Backend-spezifischer Storage-Driver (z. B. S3/R2/Garage) im Multi-Driver-Pool',
+    en: 'Backend-specific storage driver (e.g. S3/R2/Garage) in the multi-driver pool',
+  },
+  'core:org-manage': {
+    de: 'Verwaltung von Vereinen, Teams, Mitgliedschaften, Einladungen & Scope-Modulen',
+    en: 'Management of clubs, teams, memberships, invitations & scope modules',
+  },
+  'core:users-manage': {
+    de: 'Globale Benutzerverwaltung (Sysadmin-Kontext)',
+    en: 'Global user account management (sysadmin context)',
+  },
+  'core:plugins-manage': {
+    de: 'Globale Plugin-Installation, Aktivierung & Deinstallation',
+    en: 'Global plugin installation, activation & uninstallation',
+  },
+  'core:storage-quota-manage': {
+    de: 'Verwaltung von Vereins-Speicherquoten, Verbrauchsabgleich & globaler Standard-Quota',
+    en: 'Management of club storage quotas, usage reconciliation & global default quota',
+  },
+  'core:storage-nodes-manage': {
+    de: 'Zuweisung von Storage-Nodes an Vereine',
+    en: 'Assignment of storage nodes to clubs',
+  },
+  'dev:git-install': {
+    de: 'Entwicklungs-Installationen aus Git-Repositories (nur bei ALLOW_DEV_PLUGINS=true)',
+    en: 'Development installations from Git repositories (requires ALLOW_DEV_PLUGINS=true)',
+  },
+};
 
 export function istPrivilegierteCapability(
   permission: PluginPermission
@@ -250,6 +290,130 @@ export interface StorageProviderAdapter {
   }): Promise<void>;
   deleteObject(params: { nodeId: string; key: string }): Promise<void>;
   healthCheck?(nodeId?: string): Promise<{ ok: boolean; nachricht: string }>;
+  /**
+   * Optionaler Core-Lifecycle-Hook: wird bei Registrierung eines freigegebenen `storage:provider`
+   * unmittelbar aufgerufen, damit die Driver-Registry (und optional der eigene DB-Scope) bereits
+   * vor dem ersten HTTP-Request an das Provider-Plugin verfügbar ist (vermeidet Cold-Start-Fehler).
+   */
+  attachStorageDrivers?(storageDrivers: PluginCoreStorageDriversScope, db?: PluginDbScope): void;
+}
+
+export type StorageDriverNodeStatus = 'ACTIVE' | 'DRAINING' | 'READONLY';
+
+export interface StorageDriverCapabilities {
+  /** Unterstützt direkte signierte Upload-/Download-URLs (z. B. S3/R2/MinIO/Garage). */
+  directPresignedUrls: boolean;
+  /** Unterstützt mehrteilige Uploads über Presigned Part-URLs. */
+  multipartUpload: boolean;
+}
+
+export interface StorageDriverNodeDescriptor {
+  driverId: string;
+  nodeId: string;
+  qualifiedNodeId: string;
+  label: string;
+  status: StorageDriverNodeStatus;
+  isDefault: boolean;
+  endpoint?: string;
+  region?: string;
+  bucket?: string;
+}
+
+export interface StorageDriverObjectMeta {
+  key: string;
+  size: number;
+  etag?: string;
+  contentType?: string;
+  lastModified?: string;
+}
+
+export interface StorageDriverListObjectsResult {
+  objects: StorageDriverObjectMeta[];
+  nextCursor?: string;
+  isTruncated: boolean;
+}
+
+/**
+ * Verbindlicher Vertrag für ein `storage:driver`-Plugin (z. B. `SidelineOS-storage-s3`).
+ * Wird durch das Basis-Provider-Plugin (`SidelineOS-storage`) über `ctx.coreAdmin.storageDrivers` orchestriert.
+ */
+export interface StorageDriverAdapter {
+  readonly driverId: string;
+  readonly label: string;
+  readonly capabilities: StorageDriverCapabilities;
+
+  // ---- Pflicht-Datenhandling (für alle Backends) ----
+  listNodes(): Promise<StorageDriverNodeDescriptor[]>;
+  healthCheck(nodeId?: string): Promise<{ ok: boolean; nachricht: string; latencyMs?: number }>;
+  statObject(params: { nodeId: string; key: string }): Promise<StorageDriverObjectMeta | null>;
+  listObjects(params: {
+    nodeId: string;
+    prefix: string;
+    cursor?: string;
+    limit?: number;
+  }): Promise<StorageDriverListObjectsResult>;
+  readObjectStream(params: {
+    nodeId: string;
+    key: string;
+  }): Promise<{ body: Uint8Array; contentType?: string; size: number; etag?: string }>;
+  writeObjectStream(params: {
+    nodeId: string;
+    key: string;
+    body: Uint8Array;
+    contentType?: string;
+  }): Promise<{ key: string; size: number; etag?: string }>;
+  deleteObject(params: { nodeId: string; key: string }): Promise<void>;
+
+  // ---- Optionale Direkt-Transfer-Operationen (Presigned URLs & Multipart) ----
+  presignUpload?(params: {
+    nodeId: string;
+    key: string;
+    contentType?: string;
+    expiresInSeconds: number;
+  }): Promise<{ url: string; key: string; expiresIn: number }>;
+  presignDownload?(params: {
+    nodeId: string;
+    key: string;
+    expiresInSeconds: number;
+  }): Promise<{ url: string; key: string; expiresIn: number }>;
+  initiateMultipartUpload?(params: {
+    nodeId: string;
+    key: string;
+    contentType?: string;
+  }): Promise<{ uploadId: string; key: string }>;
+  presignMultipartPart?(params: {
+    nodeId: string;
+    key: string;
+    uploadId: string;
+    partNumber: number;
+    expiresInSeconds: number;
+  }): Promise<{ url: string; key: string; partNumber: number; expiresIn: number }>;
+  completeMultipartUpload?(params: {
+    nodeId: string;
+    key: string;
+    uploadId: string;
+    parts: StorageMultipartPartRef[];
+  }): Promise<{ key: string; etag?: string; location?: string }>;
+  abortMultipartUpload?(params: {
+    nodeId: string;
+    key: string;
+    uploadId: string;
+  }): Promise<void>;
+}
+
+/**
+ * Zerlegt eine qualifizierte Storage-Node-ID (`<driverId>:<nodeId>`) oder Legacy-Node-ID (`default`, `garage-eu-1`).
+ */
+export function parseQualifiedNodeId(rawNodeId: string): { driverId: string | null; nodeId: string } {
+  const bereinigt = rawNodeId.trim();
+  const trenner = bereinigt.indexOf(':');
+  if (trenner <= 0 || trenner === bereinigt.length - 1) {
+    return { driverId: null, nodeId: bereinigt };
+  }
+  return {
+    driverId: bereinigt.slice(0, trenner),
+    nodeId: bereinigt.slice(trenner + 1),
+  };
 }
 
 // ============================================================================
@@ -427,6 +591,15 @@ export interface PluginCorePluginsScope {
   uninstall(pluginId: PluginId): Promise<boolean>;
 }
 
+export interface CoreStorageDefaultQuota {
+  /** Standard-Limit für neu angelegte Vereine in Bytes (`null` = kein automatisches Limit). */
+  defaultQuotaBytes: number | null;
+  /** Standard-Soft-Limit in Prozent (50..99, Default 90). */
+  defaultSoftLimitPercent: number;
+  /** Optionaler Standard-Node für neue Vereine (z. B. `default` oder `s3:garage-eu-1`). */
+  defaultNodeId?: string;
+}
+
 export interface PluginCoreStorageQuotaScope {
   getClubStorage(clubId: string): Promise<ClubSpeicherStatus | null>;
   setClubQuota(
@@ -434,11 +607,29 @@ export interface PluginCoreStorageQuotaScope {
     params: { quotaBytes: number | null; softLimitPercent?: number }
   ): Promise<ClubSpeicherStatus | null>;
   reconcileClubUsage(clubId: string, exactUsedBytes: number): Promise<ClubSpeicherStatus | null>;
+  getDefaultQuota(): Promise<CoreStorageDefaultQuota>;
+  setDefaultQuota(params: CoreStorageDefaultQuota): Promise<CoreStorageDefaultQuota>;
 }
 
 export interface PluginCoreStorageNodesScope {
   getClubNode(clubId: string): Promise<string | null>;
   assignClubNode(clubId: string, nodeId: string): Promise<ClubSpeicherStatus | null>;
+}
+
+export interface RegisteredStorageDriverInfo {
+  pluginId: string;
+  driverId: string;
+  label: string;
+  capabilities: StorageDriverCapabilities;
+}
+
+export interface PluginCoreStorageDriversScope {
+  /** Listet alle aktiv registrierten und freigegebenen Storage-Driver-Plugins. */
+  listDrivers(): RegisteredStorageDriverInfo[];
+  /** Gibt den Adapter eines bestimmten Drivers zurück (oder `null`). */
+  getDriver(driverId: string): StorageDriverAdapter | null;
+  /** Aggregiert `listNodes()` über alle registrierten Driver. */
+  listAllNodes(): Promise<StorageDriverNodeDescriptor[]>;
 }
 
 export interface PluginCoreAdminScope {
@@ -447,6 +638,7 @@ export interface PluginCoreAdminScope {
   plugins?: PluginCorePluginsScope;
   storageQuota?: PluginCoreStorageQuotaScope;
   storageNodes?: PluginCoreStorageNodesScope;
+  storageDrivers?: PluginCoreStorageDriversScope;
 }
 
 // ============================================================================
@@ -546,8 +738,10 @@ export interface PluginPublicKontext {
 
 export interface SidelineBackendPlugin {
   manifest: PluginManifest;
-  migrations?: PluginSqlMigration[];
+  migrations?: readonly PluginSqlMigration[];
   storageProvider?: StorageProviderAdapter;
+  /** Optionaler backend-spezifischer Storage-Driver (Capability `storage:driver`). */
+  storageDriver?: StorageDriverAdapter;
   notificationChannels?: PluginNotificationChannelDef[];
   deliverNotification?: (
     event: NotificationDispatchEvent,

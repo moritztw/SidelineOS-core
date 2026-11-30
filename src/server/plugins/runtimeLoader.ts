@@ -48,6 +48,7 @@ function istGueltigesPluginBackendObjekt(
     typeof obj.handlePublicRequest === 'function' ||
     typeof obj.deliverNotification === 'function' ||
     Boolean(obj.storageProvider) ||
+    Boolean(obj.storageDriver) ||
     Array.isArray(obj.migrations)
   );
 }

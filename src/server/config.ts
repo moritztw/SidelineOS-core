@@ -36,6 +36,7 @@ export interface CoreServerConfig {
   pluginDataDir: string;
   coreBootstrapPlugins: string[];
   maxUploadBytes: number;
+  defaultClubStorageQuotaBytes?: number;
   allowDevPlugins: boolean;
 }
 
@@ -94,6 +95,13 @@ export function loadCoreConfig(
   const rawMaxUpload = Number(env.MAX_UPLOAD_BYTES);
   const defaultMaxUploadBytes = 5 * 1024 * 1024 * 1024; // 5 GiB
 
+  const rawDefaultClubQuota = env.DEFAULT_CLUB_STORAGE_QUOTA_BYTES?.trim();
+  const parsedDefaultClubQuota = rawDefaultClubQuota ? Number(rawDefaultClubQuota) : NaN;
+  const defaultClubStorageQuotaBytes =
+    Number.isSafeInteger(parsedDefaultClubQuota) && parsedDefaultClubQuota >= 1_048_576
+      ? parsedDefaultClubQuota
+      : undefined;
+
   return {
     nodeEnv,
     port,
@@ -114,6 +122,7 @@ export function loadCoreConfig(
       rawMaxUpload > 0 && Number.isFinite(rawMaxUpload)
         ? Math.floor(rawMaxUpload)
         : defaultMaxUploadBytes,
+    ...(defaultClubStorageQuotaBytes !== undefined ? { defaultClubStorageQuotaBytes } : {}),
     allowDevPlugins: parseBool(env.ALLOW_DEV_PLUGINS, false),
   };
 }

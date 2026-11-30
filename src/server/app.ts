@@ -37,7 +37,7 @@ export function erstelleCoreApp(params: {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '55mb' }));
 
-  const repo = new CoreRepository(db);
+  const repo = new CoreRepository(db, config.defaultClubStorageQuotaBytes);
   const storageBroker = new StorageBroker(repo, config);
   const pluginHost = new PluginBackendHost(db, repo, storageBroker);
   const notificationService = new NotificationService(repo, config, pluginHost);

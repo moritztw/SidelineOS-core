@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import { HardDrive, PackagePlus, ShieldAlert, Trash2 } from 'lucide-react';
 import {
+  PRIVILEGIERTE_CAPABILITY_BESCHREIBUNGEN,
   istPrivilegierteCapability,
+  type CoreStorageDefaultQuota,
   type PrivilegiertePluginPermission,
 } from '../../sdk/plugin.ts';
 import { STANDARD_THEME_REF, type VerfuegbaresThemeEintrag } from '../../shared/theme.ts';
@@ -33,6 +35,7 @@ export function SystemRecoveryPanel({
   const [clubsSpeicher, setClubsSpeicher] = useState<
     Array<{ id: string; slug: string; name: string; speicher: ClubSpeicherStatus }>
   >([]);
+  const [defaultQuota, setDefaultQuota] = useState<CoreStorageDefaultQuota | null>(null);
   const [archiveUrl, setArchiveUrl] = useState('');
   const [autoEnable, setAutoEnable] = useState(true);
   const [laedt, setLaedt] = useState(true);
@@ -52,6 +55,7 @@ export function SystemRecoveryPanel({
       setStatus(statusRes);
       setPlugins(pluginsRes.plugins);
       setClubsSpeicher(clubsRes.clubs);
+      setDefaultQuota(clubsRes.defaultQuota ?? null);
     } catch (err) {
       setFehler(err instanceof CoreApiError ? err.message : 'Systemdaten nicht ladbar.');
     } finally {
@@ -369,22 +373,30 @@ export function SystemRecoveryPanel({
                         <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>Privilegierte Capabilities (explizite Freigabe erforderlich)</span>
                       </div>
-                      <div className="flex flex-wrap gap-3">
+                      <div className="flex flex-col gap-2">
                         {angefordertePrivilegien.map((cap) => {
                           const freigegeben = plugin.approvedCapabilities.includes(cap);
+                          const beschreibung = PRIVILEGIERTE_CAPABILITY_BESCHREIBUNGEN[cap]?.de;
                           return (
                             <label
                               key={cap}
-                              className="inline-flex cursor-pointer items-center gap-1.5 font-mono text-[11px] text-sl-primary"
+                              className="inline-flex cursor-pointer items-start gap-2 text-[11px] text-sl-primary"
                             >
                               <input
                                 type="checkbox"
                                 checked={freigegeben}
                                 disabled={aktionLaeuft}
                                 onChange={() => toggleCapability(plugin, cap)}
-                                className="accent-sl-accent"
+                                className="mt-0.5 accent-sl-accent"
                               />
-                              <span>{cap}</span>
+                              <span>
+                                <span className="font-mono font-semibold text-sl-heading">
+                                  {cap}
+                                </span>
+                                {beschreibung && (
+                                  <span className="ml-1.5 text-sl-muted">— {beschreibung}</span>
+                                )}
+                              </span>
                             </label>
                           );
                         })}
@@ -425,11 +437,22 @@ export function SystemRecoveryPanel({
       {/* Reine Speicher-Metadaten pro Verein (#21, #22, #24 — ohne Vereinsinhalte #23) */}
       {clubsSpeicher.length > 0 && (
         <div className="rounded-lg border border-sl-border bg-sl-surface p-5 space-y-3">
-          <div className="flex items-center gap-2">
-            <HardDrive className="h-4 w-4 text-sl-accent" aria-hidden="true" />
-            <h2 className="text-sm font-semibold text-sl-heading">
-              Vereins-Speicherkontingente (Metadaten)
-            </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <HardDrive className="h-4 w-4 text-sl-accent" aria-hidden="true" />
+              <h2 className="text-sm font-semibold text-sl-heading">
+                Vereins-Speicherkontingente (Metadaten)
+              </h2>
+            </div>
+            {defaultQuota && (
+              <span className="font-mono text-[11px] text-sl-subtle">
+                Standard für neue Vereine:{' '}
+                {defaultQuota.defaultQuotaBytes !== null
+                  ? formatiereBytes(defaultQuota.defaultQuotaBytes)
+                  : 'Unbegrenzt'}{' '}
+                ({defaultQuota.defaultSoftLimitPercent} % Warnung)
+              </span>
+            )}
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">

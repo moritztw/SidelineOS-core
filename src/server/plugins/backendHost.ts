@@ -3,6 +3,7 @@ import type {
   NotificationPayload,
   PluginBackendKontext,
   PluginCoreAdminScope,
+  PluginCoreStorageDriversScope,
   PluginDbScope,
   PluginNotificationChannelInfo,
   PluginPermission,
@@ -66,11 +67,23 @@ export class PluginBackendHost {
     this.archiveInstaller = installer;
   }
 
+  private erstelleStorageDriversScope(): PluginCoreStorageDriversScope {
+    return {
+      listDrivers: () => this.storageBroker.listeDriver(),
+      getDriver: (driverId) => this.storageBroker.holeDriver(driverId),
+      listAllNodes: () => this.storageBroker.listeAlleDriverNodes(),
+    };
+  }
+
   async registriereBackendPlugin(
     plugin: SidelineBackendPlugin,
     approvedCapabilities: PrivilegiertePluginPermission[] = []
   ): Promise<void> {
     const id = plugin.manifest.id;
+    // Vorherige Provider-/Driver-Registrierungen dieses Plugins bereinigen (wichtig bei Capability-Entzug)
+    this.storageBroker.entferneProviderFuerPlugin(id);
+    this.storageBroker.entferneDriverFuerPlugin(id);
+
     if (plugin.migrations && plugin.migrations.length > 0) {
       for (const migration of plugin.migrations) {
         await fuehrePluginMigrationAus(this.db, id, migration.name, migration.sql);
@@ -83,12 +96,27 @@ export class PluginBackendHost {
       plugin.manifest.permissions.includes('storage:provider') &&
       approvedCapabilities.includes('storage:provider')
     ) {
+      if (typeof plugin.storageProvider.attachStorageDrivers === 'function') {
+        plugin.storageProvider.attachStorageDrivers(
+          this.erstelleStorageDriversScope(),
+          this.erstelleDbScope(id)
+        );
+      }
       this.storageBroker.registriereProvider(id, plugin.storageProvider);
+    }
+
+    if (
+      plugin.storageDriver &&
+      plugin.manifest.permissions.includes('storage:driver') &&
+      approvedCapabilities.includes('storage:driver')
+    ) {
+      this.storageBroker.registriereDriver(id, plugin.storageDriver);
     }
   }
 
   entferneBackendPlugin(pluginId: PluginId): boolean {
-    this.storageBroker.entferneProviderFallsVon(pluginId);
+    this.storageBroker.entferneProviderFuerPlugin(pluginId);
+    this.storageBroker.entferneDriverFuerPlugin(pluginId);
     return this.plugins.delete(pluginId);
   }
 
@@ -432,28 +460,50 @@ export class PluginBackendHost {
       scope.storageQuota = {
         getClubStorage: async (clubId) => {
           if (!istSysadmin && params.club?.id !== clubId) {
-            throw new Error('Kein Zugriff auf Speicherdaten eines fremden Vereins.');
+            throw erstelleStatusFehler(403, 'Kein Zugriff auf Speicherdaten eines fremden Vereins.');
           }
           return (await this.repo.findeClubNachId(clubId))?.speicher ?? null;
         },
         setClubQuota: (clubId, q) => {
-          if (!istSysadmin) throw new Error('Nur Sysadmins/System-Plugins dürfen Quotas ändern.');
+          if (!istSysadmin) {
+            throw erstelleStatusFehler(403, 'Nur Sysadmins/System-Plugins dürfen Quotas ändern.');
+          }
           return this.repo.setzeClubSpeicherQuota(clubId, q);
         },
         reconcileClubUsage: (clubId, exactUsedBytes) => {
-          if (!istSysadmin) throw new Error('Nur Sysadmins/Storage-Provider dürfen den Verbrauch abgleichen.');
+          if (!istSysadmin) {
+            throw erstelleStatusFehler(
+              403,
+              'Nur Sysadmins/Storage-Provider dürfen den Verbrauch abgleichen.'
+            );
+          }
           return this.repo.setzeExaktenClubSpeicherVerbrauch(clubId, exactUsedBytes);
+        },
+        getDefaultQuota: () => this.repo.holeStandardSpeicherQuota(),
+        setDefaultQuota: (defaultCfg) => {
+          if (!istSysadmin) {
+            throw erstelleStatusFehler(
+              403,
+              'Nur Sysadmins dürfen die globale Standard-Speicherquota ändern.'
+            );
+          }
+          return this.repo.speichereStandardSpeicherQuota(defaultCfg);
         },
       };
     }
 
-    // #22: Multi-Node-Storage-Zuweisung für storage-s3
+    // #22: Multi-Node-Storage-Zuweisung für Storage-Orchestrierung
     if (params.hasApproved('core:storage-nodes-manage') && istSysadmin) {
       scope.storageNodes = {
         getClubNode: async (clubId) =>
           (await this.repo.findeClubNachId(clubId))?.speicher.nodeId ?? null,
         assignClubNode: (clubId, nodeId) => this.repo.setzeClubStorageNode(clubId, nodeId),
       };
+    }
+
+    // Multi-Driver-Registry ausschließlich für freigegebene `storage:provider`-Plugins
+    if (params.hasApproved('storage:provider')) {
+      scope.storageDrivers = this.erstelleStorageDriversScope();
     }
 
     return scope;

@@ -4,13 +4,18 @@ import { after, before, describe, it } from 'node:test';
 import {
   SIDELINE_SDK_VERSION,
   definiereBackendPlugin,
+  parseQualifiedNodeId,
+  type PluginCoreStorageDriversScope,
   type PluginManifest,
+  type StorageDriverAdapter,
+  type StorageDriverNodeDescriptor,
   type StorageProviderAdapter,
 } from '../../src/sdk/plugin.ts';
 import { erstelleCoreApp } from '../../src/server/app.ts';
 import { bootstrapCoreInstance } from '../../src/server/bootstrap.ts';
 import { loadCoreConfig } from '../../src/server/config.ts';
 import { erstelleDatenbankClient, type CoreDatabaseClient } from '../../src/server/db/client.ts';
+import { DEFAULT_STORAGE_QUOTA_CONFIG } from '../../src/server/db/coreRepository.ts';
 import {
   StoragePolicyError,
   normalisiereUndPruefeStorageKey,
@@ -571,6 +576,368 @@ describe('Abstrakter StorageBroker (#21, #22, #24), Archiv-ReadOnly (#25) & Capa
       }
     );
     assert.equal(coachToggle.status, 403);
+  });
+
+  it('vergibt für neue Vereine automatisch Standard-Quota (25 GiB) und übernimmt storage.defaults (Handshake 01 / #1)', async () => {
+    const clubDefault = await appBundle.repo.erstelleClub({
+      slug: 'sv-default-quota',
+      name: 'SV Default Quota',
+    });
+    assert.equal(clubDefault.speicher.quotaBytes, DEFAULT_STORAGE_QUOTA_CONFIG.defaultQuotaBytes);
+    assert.equal(clubDefault.speicher.quotaBytes, 25 * 1024 * 1024 * 1024);
+    assert.equal(clubDefault.speicher.softLimitPercent, 90);
+    assert.equal(clubDefault.speicher.nodeId, 'default');
+
+    // Ungültige Werte werden sauber abgelehnt (400)
+    await assert.rejects(
+      () =>
+        appBundle.repo.speichereStandardSpeicherQuota({
+          defaultQuotaBytes: 512,
+          defaultSoftLimitPercent: 90,
+        }),
+      (err: unknown) =>
+        err instanceof Error && (err as { status?: number }).status === 400
+    );
+    await assert.rejects(
+      () =>
+        appBundle.repo.speichereStandardSpeicherQuota({
+          defaultQuotaBytes: 10 * 1024 * 1024,
+          defaultSoftLimitPercent: 40,
+        }),
+      (err: unknown) =>
+        err instanceof Error && (err as { status?: number }).status === 400
+    );
+
+    // Neue globale Standard-Quota setzen (10 GiB, 85 %, qualifizierte Node-ID)
+    const zehnGiB = 10 * 1024 * 1024 * 1024;
+    const gespeichert = await appBundle.repo.speichereStandardSpeicherQuota({
+      defaultQuotaBytes: zehnGiB,
+      defaultSoftLimitPercent: 85,
+      defaultNodeId: 's3:garage-eu-1',
+    });
+    assert.equal(gespeichert.defaultQuotaBytes, zehnGiB);
+    assert.equal(gespeichert.defaultSoftLimitPercent, 85);
+    assert.equal(gespeichert.defaultNodeId, 's3:garage-eu-1');
+
+    const clubNeu = await appBundle.repo.erstelleClub({
+      slug: 'sv-custom-default',
+      name: 'SV Custom Default',
+    });
+    assert.equal(clubNeu.speicher.quotaBytes, zehnGiB);
+    assert.equal(clubNeu.speicher.softLimitPercent, 85);
+    assert.equal(clubNeu.speicher.nodeId, 's3:garage-eu-1');
+
+    // Bestehender Verein bleibt unberührt; explizites null bleibt ebenfalls erlaubt
+    const clubUnbegrenzt = await appBundle.repo.erstelleClub({
+      slug: 'sv-explizit-unbegrenzt',
+      name: 'SV Unbegrenzt',
+      storageQuotaBytes: null,
+    });
+    assert.equal(clubUnbegrenzt.speicher.quotaBytes, null);
+
+    // Qualifizierte Node-IDs in setzeClubStorageNode & parseQualifiedNodeId
+    const aktualisiert = await appBundle.repo.setzeClubStorageNode(
+      clubDefault.id,
+      's3:garage-eu-1'
+    );
+    assert.equal(aktualisiert?.nodeId, 's3:garage-eu-1');
+    assert.deepEqual(parseQualifiedNodeId('s3:garage-eu-1'), {
+      driverId: 's3',
+      nodeId: 'garage-eu-1',
+    });
+    assert.deepEqual(parseQualifiedNodeId('default'), {
+      driverId: null,
+      nodeId: 'default',
+    });
+
+    // Standard-Setting für nachfolgende Tests zurück auf Default setzen
+    await appBundle.repo.speichereStandardSpeicherQuota(DEFAULT_STORAGE_QUOTA_CONFIG);
+  });
+
+  it('erzwingt Multi-Driver-Registry, Capability-Schutz (storage:driver) und Cold-Start-Hook (Handshake 01 / #2)', async () => {
+    const erstelleMockDriver = (
+      driverId: string,
+      nodes: StorageDriverNodeDescriptor[],
+      sollWerfen = false
+    ): StorageDriverAdapter => ({
+      driverId,
+      label: `Driver ${driverId}`,
+      capabilities: { directPresignedUrls: true, multipartUpload: true },
+      async listNodes() {
+        if (sollWerfen) throw new Error('Backend temporär nicht erreichbar');
+        return nodes;
+      },
+      async healthCheck() {
+        return { ok: !sollWerfen, nachricht: sollWerfen ? 'Fehler' : 'OK', latencyMs: 5 };
+      },
+      async statObject() {
+        return null;
+      },
+      async listObjects() {
+        return { objects: [], isTruncated: false };
+      },
+      async readObjectStream() {
+        return { body: new Uint8Array(), size: 0 };
+      },
+      async writeObjectStream({ key, body }) {
+        return { key, size: body.byteLength };
+      },
+      async deleteObject() {},
+    });
+
+    const s3DriverPlugin = definiereBackendPlugin({
+      manifest: {
+        id: 'storage-driver-s3',
+        name: 'S3 Driver',
+        kurzbeschreibung: 'S3/R2/Garage Driver',
+        version: '2.0.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        minCoreVersion: '0.2.0',
+        icon: 'hard-drive',
+        permissions: ['storage:driver'],
+        navigation: { surface: 'headless', scopes: ['global'] },
+      },
+      storageDriver: erstelleMockDriver('s3', [
+        {
+          driverId: 's3',
+          nodeId: 'garage-eu-1',
+          qualifiedNodeId: 's3:garage-eu-1',
+          label: 'Garage EU 1',
+          status: 'ACTIVE',
+          isDefault: true,
+        },
+      ]),
+    });
+
+    const mockBDriverPlugin = definiereBackendPlugin({
+      manifest: {
+        id: 'storage-driver-b',
+        name: 'Driver B',
+        kurzbeschreibung: 'Zweiter Driver',
+        version: '1.0.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        minCoreVersion: '0.2.0',
+        icon: 'hard-drive',
+        permissions: ['storage:driver'],
+        navigation: { surface: 'headless', scopes: ['global'] },
+      },
+      storageDriver: erstelleMockDriver('mock-b', [
+        {
+          driverId: 'mock-b',
+          nodeId: 'local-1',
+          qualifiedNodeId: 'mock-b:local-1',
+          label: 'Local 1',
+          status: 'ACTIVE',
+          isDefault: false,
+        },
+      ]),
+    });
+
+    const kollisionsDriverPlugin = definiereBackendPlugin({
+      manifest: {
+        id: 'storage-driver-s3-dupe',
+        name: 'Duplikat S3',
+        kurzbeschreibung: 'Kollidiert mit s3',
+        version: '1.0.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        minCoreVersion: '0.2.0',
+        icon: 'hard-drive',
+        permissions: ['storage:driver'],
+        navigation: { surface: 'headless', scopes: ['global'] },
+      },
+      storageDriver: erstelleMockDriver('s3', []),
+    });
+
+    const defekterDriverPlugin = definiereBackendPlugin({
+      manifest: {
+        id: 'storage-driver-broken',
+        name: 'Defekter Driver',
+        kurzbeschreibung: 'Wirft bei listNodes()',
+        version: '1.0.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        minCoreVersion: '0.2.0',
+        icon: 'hard-drive',
+        permissions: ['storage:driver'],
+        navigation: { surface: 'headless', scopes: ['global'] },
+      },
+      storageDriver: erstelleMockDriver('broken-drv', [], true),
+    });
+
+    // 1) Ohne Freigabe von storage:driver darf der Driver NICHT registriert werden
+    await appBundle.pluginHost.registriereBackendPlugin(s3DriverPlugin, []);
+    assert.equal(appBundle.storageBroker.listeDriver().length, 0);
+    assert.equal(appBundle.storageBroker.holeDriver('s3'), null);
+
+    // 2) Mit Freigabe werden s3 und mock-b parallel registriert; Kollision wird abgelehnt
+    await appBundle.pluginHost.registriereBackendPlugin(s3DriverPlugin, ['storage:driver']);
+    await appBundle.pluginHost.registriereBackendPlugin(mockBDriverPlugin, ['storage:driver']);
+    await appBundle.pluginHost.registriereBackendPlugin(defekterDriverPlugin, ['storage:driver']);
+
+    await assert.rejects(
+      () => appBundle.pluginHost.registriereBackendPlugin(kollisionsDriverPlugin, ['storage:driver']),
+      /Namenskollision/
+    );
+
+    const drivers = appBundle.storageBroker.listeDriver();
+    assert.equal(drivers.length, 3);
+    assert.ok(appBundle.storageBroker.holeDriver('s3'));
+    assert.ok(appBundle.storageBroker.holeDriver('mock-b'));
+
+    // listAllNodes aggregiert beide intakten Driver und fängt Fehler des defekten Drivers ab
+    const alleNodes = await appBundle.storageBroker.listeAlleDriverNodes();
+    assert.deepEqual(
+      alleNodes.map((n) => n.qualifiedNodeId).sort(),
+      ['mock-b:local-1', 's3:garage-eu-1']
+    );
+
+    // 3) Zentrales storage:provider-Plugin erhält Cold-Start-Hook UND ctx.coreAdmin.storageDrivers
+    let attachedDriversScope: PluginCoreStorageDriversScope | null = null;
+    const baseProvider = erstelleMockStorageAdapter(providerAufrufe);
+    const orchestratorPlugin = definiereBackendPlugin({
+      manifest: {
+        id: 'storage',
+        name: 'Storage Core',
+        kurzbeschreibung: 'Zentraler Storage-Orchestrator',
+        version: '1.0.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        minCoreVersion: '0.2.0',
+        icon: 'hard-drive',
+        permissions: [
+          'storage:provider',
+          'core:storage-quota-manage',
+          'core:storage-nodes-manage',
+        ],
+        navigation: { surface: 'system', scopes: ['global'] },
+      },
+      storageProvider: {
+        ...baseProvider,
+        providerId: 'storage',
+        attachStorageDrivers(scope) {
+          attachedDriversScope = scope;
+        },
+      },
+      async handleRequest(req, ctx) {
+        if (req.path === '/drivers') {
+          const list = ctx.coreAdmin?.storageDrivers?.listDrivers() ?? [];
+          const nodes = (await ctx.coreAdmin?.storageDrivers?.listAllNodes()) ?? [];
+          return { status: 200, body: { drivers: list.map((d) => d.driverId), nodes } };
+        }
+        if (req.method === 'PUT' && req.path === '/default-quota') {
+          const updated = await ctx.coreAdmin!.storageQuota!.setDefaultQuota(
+            req.body as {
+              defaultQuotaBytes: number | null;
+              defaultSoftLimitPercent: number;
+              defaultNodeId?: string;
+            }
+          );
+          return { status: 200, body: updated };
+        }
+        return { status: 404, body: { fehler: 'Unbekannt' } };
+      },
+    });
+
+    await appBundle.repo.speichereInstalliertesPlugin({
+      manifest: orchestratorPlugin.manifest,
+      enabledGlobally: true,
+      approvedCapabilities: [
+        'storage:provider',
+        'core:storage-quota-manage',
+        'core:storage-nodes-manage',
+      ],
+    });
+    await appBundle.pluginHost.registriereBackendPlugin(orchestratorPlugin, [
+      'storage:provider',
+      'core:storage-quota-manage',
+      'core:storage-nodes-manage',
+    ]);
+
+    // Cold-Start-Hook wurde sofort bei Registrierung aufgerufen
+    assert.ok(attachedDriversScope);
+    assert.ok((attachedDriversScope as PluginCoreStorageDriversScope).getDriver('s3'));
+
+    // 4) Fachplugin ohne storage:provider erhält niemals ctx.coreAdmin.storageDrivers
+    const videoAppPlugin = definiereBackendPlugin({
+      manifest: {
+        id: 'video-check',
+        name: 'Video Check',
+        kurzbeschreibung: 'Test-Fachplugin',
+        version: '1.0.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        minCoreVersion: '0.2.0',
+        icon: 'film',
+        permissions: ['storage:team-rw'],
+        navigation: { surface: 'app', scopes: ['team'] },
+      },
+      async handleRequest(_req, ctx) {
+        return {
+          status: 200,
+          body: { hasStorageDrivers: ctx.coreAdmin?.storageDrivers !== undefined },
+        };
+      },
+    });
+
+    const sysadmin = await appBundle.repo.erstelleBenutzer(
+      {
+        benutzername: 'sys_storage',
+        vollerName: 'Sys Storage',
+        email: 'sys-storage@test.de',
+        istSysadmin: true,
+      },
+      hashPasswort('Geheim1234!')
+    );
+    const sysCtx = appBundle.pluginHost.erstelleKontext({
+      plugin: videoAppPlugin,
+      approvedCapabilities: [],
+      user: sysadmin,
+      club: null,
+      team: null,
+      clubRolle: null,
+      effektiveTeamRolle: null,
+      userGroups: [],
+    });
+    assert.equal(sysCtx.coreAdmin?.storageDrivers, undefined);
+
+    // HTTP-Verifikation über System-Gateway & GET /api/v2/admin/system/clubs-storage
+    const sysLogin = await fetch(`${baseUrl}/api/v2/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kennung: 'sys_storage', passwort: 'Geheim1234!' }),
+    }).then((r) => r.json());
+
+    const drvRes = await fetch(`${baseUrl}/api/v2/plugins/storage/system/drivers`, {
+      headers: { Authorization: `Bearer ${sysLogin.token}` },
+    });
+    assert.equal(drvRes.status, 200);
+    const drvBody = (await drvRes.json()) as {
+      drivers: string[];
+      nodes: StorageDriverNodeDescriptor[];
+    };
+    assert.ok(drvBody.drivers.includes('s3'));
+    assert.ok(drvBody.drivers.includes('mock-b'));
+    assert.equal(drvBody.nodes.length, 2);
+
+    const clubsStorageRes = await fetch(`${baseUrl}/api/v2/admin/system/clubs-storage`, {
+      headers: { Authorization: `Bearer ${sysLogin.token}` },
+    });
+    assert.equal(clubsStorageRes.status, 200);
+    const clubsStorageBody = (await clubsStorageRes.json()) as {
+      defaultQuota: { defaultQuotaBytes: number | null; defaultSoftLimitPercent: number };
+      clubs: unknown[];
+    };
+    assert.equal(
+      clubsStorageBody.defaultQuota.defaultQuotaBytes,
+      DEFAULT_STORAGE_QUOTA_CONFIG.defaultQuotaBytes
+    );
+    assert.ok(Array.isArray(clubsStorageBody.clubs));
+
+    // Entzug von storage:driver entfernt den Driver sofort aus dem StorageBroker
+    await appBundle.pluginHost.registriereBackendPlugin(mockBDriverPlugin, []);
+    assert.equal(appBundle.storageBroker.holeDriver('mock-b'), null);
+
+    // Cleanup der Test-Driver
+    appBundle.pluginHost.entferneBackendPlugin('storage-driver-s3');
+    appBundle.pluginHost.entferneBackendPlugin('storage-driver-b');
+    appBundle.pluginHost.entferneBackendPlugin('storage-driver-broken');
   });
 });
 

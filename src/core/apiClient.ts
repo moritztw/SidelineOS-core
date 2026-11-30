@@ -1,6 +1,8 @@
 import type {
+  CoreStorageDefaultQuota,
   PluginManifest,
   PrivilegiertePluginPermission,
+  RegisteredStorageDriverInfo,
 } from '../sdk/plugin.ts';
 import type { PluginThemePreset } from '../shared/theme.ts';
 import type {
@@ -92,6 +94,7 @@ export interface SystemStatusDTO {
     providerId?: string;
     label?: string;
   };
+  storageDrivers?: RegisteredStorageDriverInfo[];
   pluginsGesamt: number;
   pluginsAktiv: number;
   instanzTheme: string;
@@ -259,6 +262,7 @@ export const coreApi = {
     }),
   listeClubsSpeicher: () =>
     apiJson<{
+      defaultQuota?: CoreStorageDefaultQuota;
       clubs: Array<{ id: string; slug: string; name: string; speicher: ClubSpeicherStatus }>;
     }>('/api/v2/admin/system/clubs-storage'),
 };

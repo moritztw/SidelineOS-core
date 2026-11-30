@@ -1,12 +1,20 @@
-import type {
-  PluginManifest,
-  PluginStorageScope,
-  StorageMultipartPartRef,
-  StorageProviderAdapter,
+import {
+  parseQualifiedNodeId,
+  type PluginManifest,
+  type PluginStorageScope,
+  type RegisteredStorageDriverInfo,
+  type StorageDriverAdapter,
+  type StorageDriverNodeDescriptor,
+  type StorageMultipartPartRef,
+  type StorageProviderAdapter,
 } from '../../sdk/plugin.ts';
 import type { ClubKontext, TeamKontext } from '../../shared/types.ts';
 import type { CoreServerConfig } from '../config.ts';
 import type { CoreRepository } from '../db/coreRepository.ts';
+
+export { parseQualifiedNodeId };
+
+const GUELTIGE_DRIVER_ID = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
 export class StoragePolicyError extends Error {
   constructor(
@@ -142,6 +150,7 @@ function clampAblaufzeit(raw: number | undefined, fallback = 900): number {
  */
 export class StorageBroker {
   private activeProvider: { pluginId: string; adapter: StorageProviderAdapter } | null = null;
+  private readonly drivers = new Map<string, { pluginId: string; adapter: StorageDriverAdapter }>();
 
   constructor(
     private readonly repo: CoreRepository,
@@ -156,6 +165,69 @@ export class StorageBroker {
     if (this.activeProvider?.pluginId === pluginId) {
       this.activeProvider = null;
     }
+  }
+
+  entferneProviderFuerPlugin(pluginId: string): void {
+    this.entferneProviderFallsVon(pluginId);
+  }
+
+  registriereDriver(pluginId: string, adapter: StorageDriverAdapter): void {
+    const driverId = typeof adapter?.driverId === 'string' ? adapter.driverId.trim() : '';
+    if (!GUELTIGE_DRIVER_ID.test(driverId)) {
+      const msg = `Ungültige Storage-Driver-ID "${driverId}" von Plugin "${pluginId}" (erlaubt: a-z, 0-9, Bindestrich, max. 32 Zeichen).`;
+      console.error(`[StorageBroker] ${msg}`);
+      throw new Error(msg);
+    }
+
+    const vorhanden = this.drivers.get(driverId);
+    if (vorhanden && vorhanden.pluginId !== pluginId) {
+      const msg = `Storage-Driver-Namenskollision: driverId "${driverId}" ist bereits durch Plugin "${vorhanden.pluginId}" registriert (Konflikt mit "${pluginId}").`;
+      console.error(`[StorageBroker] ${msg}`);
+      throw new Error(msg);
+    }
+
+    this.drivers.set(driverId, { pluginId, adapter });
+  }
+
+  entferneDriverFuerPlugin(pluginId: string): void {
+    for (const [driverId, eintrag] of this.drivers.entries()) {
+      if (eintrag.pluginId === pluginId) {
+        this.drivers.delete(driverId);
+      }
+    }
+  }
+
+  listeDriver(): RegisteredStorageDriverInfo[] {
+    return Array.from(this.drivers.values()).map(({ pluginId, adapter }) => ({
+      pluginId,
+      driverId: adapter.driverId,
+      label: adapter.label,
+      capabilities: { ...adapter.capabilities },
+    }));
+  }
+
+  holeDriver(driverId: string): StorageDriverAdapter | null {
+    const clean = driverId.trim();
+    if (!clean) return null;
+    return this.drivers.get(clean)?.adapter ?? null;
+  }
+
+  async listeAlleDriverNodes(): Promise<StorageDriverNodeDescriptor[]> {
+    const ergebnis: StorageDriverNodeDescriptor[] = [];
+    for (const { pluginId, adapter } of this.drivers.values()) {
+      try {
+        const nodes = await adapter.listNodes();
+        if (Array.isArray(nodes)) {
+          ergebnis.push(...nodes);
+        }
+      } catch (err) {
+        console.warn(
+          `[StorageBroker] listNodes() für Storage-Driver "${adapter.driverId}" (${pluginId}) fehlgeschlagen:`,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
+    return ergebnis;
   }
 
   holeProviderInfo(): { konfiguriert: boolean; pluginId?: string; providerId?: string; label?: string } {

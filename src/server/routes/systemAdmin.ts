@@ -46,6 +46,7 @@ export function erstelleSystemAdminRouter(params: {
         dbDialekt: db.dialekt,
         allowDevPlugins: config.allowDevPlugins,
         storageProvider: storageBroker.holeProviderInfo(),
+        storageDrivers: storageBroker.listeDriver(),
         pluginsGesamt: plugins.length,
         pluginsAktiv: plugins.filter((p) => p.enabledGlobally).length,
         instanzTheme: appearance?.defaultTheme?.trim() || STANDARD_THEME_REF,
@@ -196,8 +197,12 @@ export function erstelleSystemAdminRouter(params: {
   // Metadaten-only Speicher-Kontingente & Storage-Node-Zuordnung pro Club (#21, #22, #24)
   router.get('/clubs-storage', async (_req, res, next) => {
     try {
-      const clubs = await repo.listeClubs();
+      const [clubs, defaultQuota] = await Promise.all([
+        repo.listeClubs(),
+        repo.holeStandardSpeicherQuota(),
+      ]);
       res.json({
+        defaultQuota,
         clubs: clubs.map((c) => ({
           id: c.id,
           slug: c.slug,

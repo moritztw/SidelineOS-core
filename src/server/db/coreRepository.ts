@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type {
+  CoreStorageDefaultQuota,
   PluginManifest,
   PrivilegiertePluginPermission,
 } from '../../sdk/plugin.ts';
@@ -26,6 +27,44 @@ import {
   type TeamStatus,
 } from '../../shared/types.ts';
 import type { CoreDatabaseClient } from './client.ts';
+
+export const STORAGE_DEFAULTS_SETTING_KEY = 'storage.defaults';
+
+export const DEFAULT_STORAGE_QUOTA_CONFIG: CoreStorageDefaultQuota = {
+  defaultQuotaBytes: 25 * 1024 * 1024 * 1024, // 25 GiB
+  defaultSoftLimitPercent: 90,
+  defaultNodeId: 'default',
+};
+
+const MIN_STORAGE_QUOTA_BYTES = 1_048_576; // 1 MiB
+const QUALIFIZIERTE_NODE_ID_REGEX = /^[a-z0-9][a-z0-9._:-]{0,127}$/i;
+const DRIVER_ID_PREFIX_REGEX = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+function erstelleValidierungsFehler(message: string): Error & { status: number } {
+  const err = new Error(message) as Error & { status: number };
+  err.status = 400;
+  return err;
+}
+
+export function validiereQualifizierteStorageNodeId(rawNodeId: string): string {
+  const clean = rawNodeId.trim();
+  if (!QUALIFIZIERTE_NODE_ID_REGEX.test(clean)) {
+    throw erstelleValidierungsFehler(
+      'Ungültige Storage-Node-ID (erlaubt: a-z, 0-9, ., _, :, -, max. 128 Zeichen).'
+    );
+  }
+  const trenner = clean.indexOf(':');
+  if (trenner !== -1) {
+    const driverId = clean.slice(0, trenner);
+    const nodeTeil = clean.slice(trenner + 1);
+    if (!DRIVER_ID_PREFIX_REGEX.test(driverId) || !nodeTeil || nodeTeil.includes(':')) {
+      throw erstelleValidierungsFehler(
+        'Ungültige qualifizierte Storage-Node-ID (erwartet: "<driverId>:<nodeId>").'
+      );
+    }
+  }
+  return clean;
+}
 
 export interface BenutzerMitHash {
   konto: BenutzerKonto;
@@ -232,7 +271,10 @@ export function hashEinladungsToken(token: string): string {
  * Schlankes Micro-Kernel-Repository für das v0.2.0-Schema `core`.
  */
 export class CoreRepository {
-  constructor(private readonly db: CoreDatabaseClient) {}
+  constructor(
+    private readonly db: CoreDatabaseClient,
+    private readonly envDefaultClubQuotaBytes?: number
+  ) {}
 
   // ---- Benutzer & Sessions ----
 
@@ -395,6 +437,113 @@ export class CoreRepository {
     return res.rows[0] ? mapClubRow(res.rows[0]) : null;
   }
 
+  private holeEnvFallbackStandardQuota(): CoreStorageDefaultQuota {
+    let fallbackBytes = DEFAULT_STORAGE_QUOTA_CONFIG.defaultQuotaBytes;
+    const kandidat =
+      this.envDefaultClubQuotaBytes ??
+      (process.env.DEFAULT_CLUB_STORAGE_QUOTA_BYTES?.trim()
+        ? Number(process.env.DEFAULT_CLUB_STORAGE_QUOTA_BYTES.trim())
+        : NaN);
+    if (Number.isSafeInteger(kandidat) && kandidat >= MIN_STORAGE_QUOTA_BYTES) {
+      fallbackBytes = kandidat;
+    }
+    return {
+      defaultQuotaBytes: fallbackBytes,
+      defaultSoftLimitPercent: DEFAULT_STORAGE_QUOTA_CONFIG.defaultSoftLimitPercent,
+      defaultNodeId: DEFAULT_STORAGE_QUOTA_CONFIG.defaultNodeId,
+    };
+  }
+
+  async holeStandardSpeicherQuota(): Promise<CoreStorageDefaultQuota> {
+    const fallback = this.holeEnvFallbackStandardQuota();
+    const gespeichert = await this.holeSystemSetting<Partial<CoreStorageDefaultQuota>>(
+      STORAGE_DEFAULTS_SETTING_KEY
+    );
+    if (!gespeichert || typeof gespeichert !== 'object') {
+      return fallback;
+    }
+
+    const defaultQuotaBytes =
+      gespeichert.defaultQuotaBytes === null
+        ? null
+        : typeof gespeichert.defaultQuotaBytes === 'number' &&
+            Number.isSafeInteger(gespeichert.defaultQuotaBytes) &&
+            gespeichert.defaultQuotaBytes >= MIN_STORAGE_QUOTA_BYTES
+          ? gespeichert.defaultQuotaBytes
+          : fallback.defaultQuotaBytes;
+
+    const defaultSoftLimitPercent =
+      typeof gespeichert.defaultSoftLimitPercent === 'number' &&
+      Number.isInteger(gespeichert.defaultSoftLimitPercent) &&
+      gespeichert.defaultSoftLimitPercent >= 50 &&
+      gespeichert.defaultSoftLimitPercent <= 99
+        ? gespeichert.defaultSoftLimitPercent
+        : fallback.defaultSoftLimitPercent;
+
+    let defaultNodeId = fallback.defaultNodeId ?? 'default';
+    if (typeof gespeichert.defaultNodeId === 'string' && gespeichert.defaultNodeId.trim()) {
+      try {
+        defaultNodeId = validiereQualifizierteStorageNodeId(gespeichert.defaultNodeId);
+      } catch {
+        defaultNodeId = fallback.defaultNodeId ?? 'default';
+      }
+    }
+
+    return {
+      defaultQuotaBytes,
+      defaultSoftLimitPercent,
+      defaultNodeId,
+    };
+  }
+
+  async speichereStandardSpeicherQuota(
+    config: CoreStorageDefaultQuota
+  ): Promise<CoreStorageDefaultQuota> {
+    if (!config || typeof config !== 'object') {
+      throw erstelleValidierungsFehler('Ungültige Standard-Speicherkonfiguration.');
+    }
+
+    let defaultQuotaBytes: number | null;
+    if (config.defaultQuotaBytes === null) {
+      defaultQuotaBytes = null;
+    } else if (
+      typeof config.defaultQuotaBytes === 'number' &&
+      Number.isSafeInteger(config.defaultQuotaBytes) &&
+      config.defaultQuotaBytes >= MIN_STORAGE_QUOTA_BYTES &&
+      config.defaultQuotaBytes <= Number.MAX_SAFE_INTEGER
+    ) {
+      defaultQuotaBytes = config.defaultQuotaBytes;
+    } else {
+      throw erstelleValidierungsFehler(
+        `defaultQuotaBytes muss null oder eine Ganzzahl >= ${MIN_STORAGE_QUOTA_BYTES} (1 MiB) sein.`
+      );
+    }
+
+    if (
+      typeof config.defaultSoftLimitPercent !== 'number' ||
+      !Number.isInteger(config.defaultSoftLimitPercent) ||
+      config.defaultSoftLimitPercent < 50 ||
+      config.defaultSoftLimitPercent > 99
+    ) {
+      throw erstelleValidierungsFehler(
+        'defaultSoftLimitPercent muss eine Ganzzahl zwischen 50 und 99 sein.'
+      );
+    }
+
+    const defaultNodeId =
+      config.defaultNodeId !== undefined && config.defaultNodeId.trim().length > 0
+        ? validiereQualifizierteStorageNodeId(config.defaultNodeId)
+        : 'default';
+
+    const validiert: CoreStorageDefaultQuota = {
+      defaultQuotaBytes,
+      defaultSoftLimitPercent: config.defaultSoftLimitPercent,
+      defaultNodeId,
+    };
+    await this.speichereSystemSetting(STORAGE_DEFAULTS_SETTING_KEY, validiert);
+    return validiert;
+  }
+
   async erstelleClub(input: {
     id?: string;
     slug: string;
@@ -405,6 +554,24 @@ export class CoreRepository {
     metadata?: Record<string, unknown>;
   }): Promise<ClubKontext> {
     const id = input.id ?? `club-${crypto.randomUUID()}`;
+    const brauchtDefaults =
+      input.storageQuotaBytes === undefined ||
+      input.storageSoftLimitPercent === undefined ||
+      !input.storageNodeId?.trim();
+    const defaults = brauchtDefaults ? await this.holeStandardSpeicherQuota() : null;
+
+    const storageNodeId = input.storageNodeId?.trim()
+      ? validiereQualifizierteStorageNodeId(input.storageNodeId)
+      : (defaults?.defaultNodeId ?? 'default');
+    const storageQuotaBytes =
+      input.storageQuotaBytes !== undefined
+        ? input.storageQuotaBytes
+        : (defaults?.defaultQuotaBytes ?? DEFAULT_STORAGE_QUOTA_CONFIG.defaultQuotaBytes);
+    const storageSoftLimitPercent =
+      input.storageSoftLimitPercent !== undefined
+        ? Math.max(50, Math.min(99, Math.floor(input.storageSoftLimitPercent)))
+        : (defaults?.defaultSoftLimitPercent ?? DEFAULT_STORAGE_QUOTA_CONFIG.defaultSoftLimitPercent);
+
     const res = await this.db.query(
       `INSERT INTO core.clubs (
          id, slug, name, storage_node_id, storage_quota_bytes,
@@ -415,9 +582,9 @@ export class CoreRepository {
         id,
         input.slug.trim().toLowerCase(),
         input.name.trim(),
-        input.storageNodeId?.trim() || 'default',
-        input.storageQuotaBytes ?? null,
-        input.storageSoftLimitPercent ?? 90,
+        storageNodeId,
+        storageQuotaBytes,
+        storageSoftLimitPercent,
         JSON.stringify(input.metadata ?? {}),
       ]
     );
@@ -463,10 +630,7 @@ export class CoreRepository {
   }
 
   async setzeClubStorageNode(clubId: string, nodeId: string): Promise<ClubSpeicherStatus | null> {
-    const clean = nodeId.trim();
-    if (!/^[a-z0-9][a-z0-9_-]{0,62}$/i.test(clean)) {
-      throw new Error('Ungültige Storage-Node-ID.');
-    }
+    const clean = validiereQualifizierteStorageNodeId(nodeId);
     const res = await this.db.query(
       `UPDATE core.clubs SET storage_node_id = $2 WHERE id = $1 RETURNING *`,
       [clubId, clean]
