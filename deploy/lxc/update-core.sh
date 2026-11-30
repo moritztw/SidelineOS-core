@@ -84,7 +84,7 @@ systemctl restart sidelineos-core
 
 echo "==> [5/5] Healthcheck prüfen..."
 for i in $(seq 1 15); do
-  if curl -fsS http://127.0.0.1:3000/api/v1/health; then
+  if curl -fsS http://127.0.0.1:3000/api/health; then
     echo ""
     echo "Update erfolgreich abgeschlossen."
     exit 0

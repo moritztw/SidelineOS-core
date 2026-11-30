@@ -131,7 +131,7 @@ systemctl enable --now sidelineos-core
 echo "==> [7/7] Healthcheck prüfen..."
 HEALTH_OK=false
 for _ in $(seq 1 15); do
-  if curl -fsS http://127.0.0.1:3000/api/v1/health >/dev/null 2>&1; then
+  if curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
     HEALTH_OK=true
     break
   fi

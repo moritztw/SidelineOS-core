@@ -37,7 +37,7 @@ Das Skript richtet idempotent ein:
 3. Unprivilegierten Systembenutzer `sidelineos`
 4. Sichere `.env` (`chmod 600`, zufälliges `SESSION_SECRET`, `NODE_ENV="production"`, `DEV_ALLOW_GIT_INSTALL="false"`)
 5. Production-Build (`npm ci && npm run build && npm run build:sdk`)
-6. `systemd`-Service `sidelineos-core` inkl. Healthcheck auf `http://127.0.0.1:3000/api/v1/health`
+6. `systemd`-Service `sidelineos-core` inkl. Healthcheck auf `http://127.0.0.1:3000/api/health`
 
 ---
 
@@ -159,7 +159,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 
 Nach dem ersten Start im Proxmox-LXC der Reihe nach prüfen:
 
-1. **Health & TLS:** `https://sideline.deine-domain.tld/api/v1/health` liefert `{"status":"ok","db":"postgres"}`.
+1. **Health & TLS:** `https://sideline.deine-domain.tld/api/health` liefert `{"ok":true,...,"dbDialekt":"postgres"}`.
 2. **Sysadmin-Login:** Anmeldung mit `INITIAL_SYSADMIN_*` aus `.env`; Reload behält Session (`Secure`-Cookie hinter Proxy aktiv).
 3. **Cloudflare R2:** Unter *Einstellungen → Sysadmin → S3 Object Storage* Verbindung testen (`HeadBucket` erfolgreich).
 4. **SMTP (optional):** Unter *Sysadmin → E-Mail / SMTP* Testmail versenden (oder ohne SMTP Offline-Einladungslink prüfen).
