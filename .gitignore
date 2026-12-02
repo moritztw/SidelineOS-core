@@ -8,4 +8,5 @@ coverage/
 !.env.example
 .sidelineos-data/
 packages/plugin-sdk/dist/
+.aistudio/
 

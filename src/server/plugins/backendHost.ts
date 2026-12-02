@@ -2,15 +2,19 @@ import type {
   NotificationDispatchErgebnis,
   NotificationPayload,
   PluginBackendKontext,
+  PluginCoreAdminScope,
+  PluginCoreStorageDriversScope,
   PluginDbScope,
   PluginNotificationChannelInfo,
   PluginPermission,
+  PrivilegiertePluginPermission,
   SidelineBackendPlugin,
 } from '../../sdk/plugin.ts';
 import type {
   BenutzerKonto,
+  ClubKontext,
+  ClubRolle,
   PluginId,
-  SpielerUnit,
   TeamKontext,
   TeamRolle,
 } from '../../shared/types.ts';
@@ -19,46 +23,100 @@ import {
   fuehrePluginMigrationAus,
   type CoreDatabaseClient,
 } from '../db/client.ts';
-import type { S3BrokerService } from '../services/s3Broker.ts';
-import type { S3CleanupService } from '../services/s3CleanupService.ts';
+import type { CoreRepository } from '../db/coreRepository.ts';
+import type { StorageBroker } from '../gateway/storageBroker.ts';
+import type { MinimalArchiveInstaller } from '../runtime/archiveInstaller.ts';
+import { hashPasswort } from '../security.ts';
 
 export interface NotificationDispatcherBridge {
-  dispatchFuerPlugin(params: {
+  dispatch(params: {
     sourcePluginId: string;
-    team: TeamKontext;
+    clubId?: string;
+    teamId?: string;
     payload: NotificationPayload;
   }): Promise<NotificationDispatchErgebnis>;
-  listeKanaeleFuerTeam(teamId?: string): Promise<PluginNotificationChannelInfo[]>;
+  listeKanaele(kontext?: { clubId?: string; teamId?: string }): Promise<PluginNotificationChannelInfo[]>;
+}
+
+function erstelleStatusFehler(status: number, message: string): Error & { status: number } {
+  const err = new Error(message) as Error & { status: number };
+  err.status = status;
+  return err;
 }
 
 /**
- * Verwaltet registrierte Plugin-Backends und erzwingt isolierte Datenbank-, S3- und Notification-Scopes.
+ * Verwaltet registrierte Plugin-Backends (SDK v2.0) und erzwingt isolierte DB-, Storage-,
+ * Notification- und privilegierte Core-Admin-Scopes (ohne direkten SQL-Zugriff auf `core.*`).
  */
 export class PluginBackendHost {
   private readonly plugins = new Map<PluginId, SidelineBackendPlugin>();
   private notificationBridge?: NotificationDispatcherBridge;
+  private archiveInstaller?: MinimalArchiveInstaller;
 
   constructor(
     private readonly db: CoreDatabaseClient,
-    private readonly s3Broker?: S3BrokerService,
-    private readonly s3Cleanup?: S3CleanupService
+    private readonly repo: CoreRepository,
+    private readonly storageBroker: StorageBroker
   ) {}
 
   setzeNotificationBridge(bridge: NotificationDispatcherBridge): void {
     this.notificationBridge = bridge;
   }
 
-  async registriereBackendPlugin(plugin: SidelineBackendPlugin): Promise<void> {
+  setzeArchiveInstaller(installer: MinimalArchiveInstaller): void {
+    this.archiveInstaller = installer;
+  }
+
+  private erstelleStorageDriversScope(): PluginCoreStorageDriversScope {
+    return {
+      listDrivers: () => this.storageBroker.listeDriver(),
+      getDriver: (driverId) => this.storageBroker.holeDriver(driverId),
+      listAllNodes: () => this.storageBroker.listeAlleDriverNodes(),
+    };
+  }
+
+  async registriereBackendPlugin(
+    plugin: SidelineBackendPlugin,
+    approvedCapabilities: PrivilegiertePluginPermission[] = []
+  ): Promise<void> {
     const id = plugin.manifest.id;
+    // Vorherige Provider-/Driver-Registrierungen dieses Plugins bereinigen (wichtig bei Capability-Entzug)
+    this.storageBroker.entferneProviderFuerPlugin(id);
+    this.storageBroker.entferneDriverFuerPlugin(id);
+
     if (plugin.migrations && plugin.migrations.length > 0) {
       for (const migration of plugin.migrations) {
         await fuehrePluginMigrationAus(this.db, id, migration.name, migration.sql);
       }
     }
     this.plugins.set(id, plugin);
+
+    if (
+      plugin.storageProvider &&
+      plugin.manifest.permissions.includes('storage:provider') &&
+      approvedCapabilities.includes('storage:provider')
+    ) {
+      if (typeof plugin.storageProvider.attachStorageDrivers === 'function') {
+        plugin.storageProvider.attachStorageDrivers(
+          this.erstelleStorageDriversScope(),
+          this.erstelleDbScope(id)
+        );
+      }
+      this.storageBroker.registriereProvider(id, plugin.storageProvider);
+    }
+
+    if (
+      plugin.storageDriver &&
+      plugin.manifest.permissions.includes('storage:driver') &&
+      approvedCapabilities.includes('storage:driver')
+    ) {
+      this.storageBroker.registriereDriver(id, plugin.storageDriver);
+    }
   }
 
   entferneBackendPlugin(pluginId: PluginId): boolean {
+    this.storageBroker.entferneProviderFuerPlugin(pluginId);
+    this.storageBroker.entferneDriverFuerPlugin(pluginId);
     return this.plugins.delete(pluginId);
   }
 
@@ -90,48 +148,364 @@ export class PluginBackendHost {
 
   erstelleKontext(params: {
     plugin: SidelineBackendPlugin;
+    approvedCapabilities: PrivilegiertePluginPermission[];
     user: BenutzerKonto;
-    team: TeamKontext;
-    teamRolle: TeamRolle;
-    userUnits?: SpielerUnit[];
+    club: ClubKontext | null;
+    team: TeamKontext | null;
+    clubRolle: ClubRolle | null;
+    effektiveTeamRolle: TeamRolle | null;
+    userGroups: string[];
   }): PluginBackendKontext {
     const permissions = new Set<PluginPermission>(params.plugin.manifest.permissions);
-    const s3 =
-      this.s3Broker && permissions.has('s3:team-rw')
-        ? this.s3Broker.erstellePluginScope(params.team.id, params.plugin.manifest)
+    const approved = new Set<PrivilegiertePluginPermission>(params.approvedCapabilities);
+
+    const hasApproved = (cap: PrivilegiertePluginPermission): boolean =>
+      permissions.has(cap) && approved.has(cap);
+
+    const storage =
+      params.club &&
+      ((params.team && permissions.has('storage:team-rw')) || permissions.has('storage:club-rw'))
+        ? this.storageBroker.erstellePluginScope({
+            club: params.club,
+            team: params.team,
+            manifest: params.plugin.manifest,
+          })
         : undefined;
-    const cleanupQueue =
-      this.s3Cleanup && permissions.has('s3:cleanup-queue')
-        ? this.s3Cleanup.erstellePluginScope(params.team.id, params.plugin.manifest)
-        : undefined;
+
     const notifications =
       this.notificationBridge && permissions.has('notifications:send')
         ? {
             send: (payload: NotificationPayload) =>
-              this.notificationBridge!.dispatchFuerPlugin({
+              this.notificationBridge!.dispatch({
                 sourcePluginId: params.plugin.manifest.id,
-                team: params.team,
+                clubId: params.club?.id,
+                teamId: params.team?.id,
                 payload,
               }),
-            listChannels: () => this.notificationBridge!.listeKanaeleFuerTeam(params.team.id),
+            listChannels: () =>
+              this.notificationBridge!.listeKanaele({
+                clubId: params.club?.id,
+                teamId: params.team?.id,
+              }),
           }
         : undefined;
+
+    const coreAdmin = this.erstelleCoreAdminScope({
+      user: params.user,
+      club: params.club,
+      team: params.team,
+      clubRolle: params.clubRolle,
+      effektiveTeamRolle: params.effektiveTeamRolle,
+      hasApproved,
+    });
 
     return {
       pluginId: params.plugin.manifest.id,
       manifest: params.plugin.manifest,
       db: this.erstelleDbScope(params.plugin.manifest.id),
-      ...(s3 ? { s3 } : {}),
-      ...(cleanupQueue ? { cleanupQueue } : {}),
+      ...(storage ? { storage } : {}),
       ...(notifications ? { notifications } : {}),
+      ...(Object.keys(coreAdmin).length > 0 ? { coreAdmin } : {}),
       user: params.user,
       locale: params.user.preferredLocale ?? 'de',
+      club: params.club,
       team: params.team,
-      teamRolle: params.teamRolle,
-      userUnits: params.userUnits ? [...params.userUnits] : [],
+      isReadOnly: params.team?.status === 'ARCHIVED',
+      clubRolle: params.clubRolle,
+      effektiveTeamRolle: params.effektiveTeamRolle,
+      userGroups: [...params.userGroups],
       hasPermission(permission: PluginPermission): boolean {
         return permissions.has(permission);
       },
+      hasApprovedCapability: hasApproved,
     };
+  }
+
+  private erstelleCoreAdminScope(params: {
+    user: BenutzerKonto;
+    club: ClubKontext | null;
+    team: TeamKontext | null;
+    clubRolle: ClubRolle | null;
+    effektiveTeamRolle: TeamRolle | null;
+    hasApproved: (cap: PrivilegiertePluginPermission) => boolean;
+  }): PluginCoreAdminScope {
+    const scope: PluginCoreAdminScope = {};
+    const istSysadmin = params.user.istSysadmin;
+    const istClubAdmin = params.clubRolle === 'CLUB_ADMIN';
+    const istTeamAdmin = params.effektiveTeamRolle === 'TEAM_ADMIN';
+
+    if (params.hasApproved('core:org-manage') && (istSysadmin || istClubAdmin || istTeamAdmin)) {
+      scope.org = {
+        listClubs: () =>
+          istSysadmin
+            ? this.repo.listeClubs()
+            : params.club
+              ? Promise.resolve([params.club])
+              : Promise.resolve([]),
+        createClub: (input) => {
+          if (!istSysadmin) throw new Error('Nur Sysadmins dürfen neue Vereine anlegen.');
+          return this.repo.erstelleClub(input);
+        },
+        updateClub: (clubId, patch) => {
+          if (!istSysadmin && !(istClubAdmin && params.club?.id === clubId)) {
+            throw new Error('Keine Berechtigung zur Bearbeitung dieses Vereins.');
+          }
+          return this.repo.aktualisiereClub(clubId, patch);
+        },
+        listTeams: (clubId, opt) => {
+          if (!istSysadmin && params.club?.id !== clubId) {
+            throw new Error('Kein Zugriff auf Teams eines fremden Vereins.');
+          }
+          return this.repo.listeTeamsNachClub(clubId, opt);
+        },
+        createTeam: (input) => {
+          if (!istSysadmin && !(istClubAdmin && params.club?.id === input.clubId)) {
+            throw new Error('Nur Vereinsadmins dürfen Teams anlegen.');
+          }
+          return this.repo.erstelleTeam(input);
+        },
+        updateTeam: async (teamId, patch) => {
+          const team = await this.repo.findeTeamNachId(teamId);
+          if (!team) return null;
+          if (!istSysadmin && !(istClubAdmin && params.club?.id === team.clubId) && !istTeamAdmin) {
+            throw new Error('Keine Berechtigung für dieses Team.');
+          }
+          return this.repo.aktualisiereTeam(teamId, patch);
+        },
+        setTeamStatus: async (teamId, status) => {
+          const team = await this.repo.findeTeamNachId(teamId);
+          if (!team) return null;
+          if (!istSysadmin && !(istClubAdmin && params.club?.id === team.clubId)) {
+            throw new Error('Nur Vereinsadmins dürfen Teams archivieren oder reaktivieren.');
+          }
+          return this.repo.setzeTeamStatus(teamId, status);
+        },
+        listClubMembers: (clubId) => {
+          if (!istSysadmin && !(istClubAdmin && params.club?.id === clubId)) {
+            throw new Error('Keine Berechtigung für die Vereins-Mitgliederliste.');
+          }
+          return this.repo.listeClubMitglieder(clubId);
+        },
+        upsertClubMembership: (input) => {
+          if (!istSysadmin && !(istClubAdmin && params.club?.id === input.clubId)) {
+            throw new Error('Nur Vereinsadmins dürfen Vereins-Mitgliedschaften ändern.');
+          }
+          return this.repo.speichereClubMitgliedschaft(input);
+        },
+        listTeamMembers: async (teamId) => {
+          const team = await this.repo.findeTeamNachId(teamId);
+          if (!team) return [];
+          if (!istSysadmin && params.club?.id !== team.clubId) {
+            throw new Error('Kein Zugriff auf dieses Team.');
+          }
+          return this.repo.listeTeamMitglieder(teamId);
+        },
+        upsertTeamMembership: async (input) => {
+          const team = await this.repo.findeTeamNachId(input.teamId);
+          if (!team) throw new Error('Team nicht gefunden.');
+          if (!istSysadmin && params.club?.id !== team.clubId) {
+            throw new Error('Kein Zugriff auf dieses Team.');
+          }
+          return this.repo.speichereTeamMitgliedschaft(input);
+        },
+        createInvitation: async (input) => {
+          if (!istSysadmin && params.club?.id !== input.clubId) {
+            throw new Error('Einladungen dürfen nur für den eigenen Verein erstellt werden.');
+          }
+          return this.repo.erstelleEinladung(input);
+        },
+        listInvitations: (clubId) => {
+          if (!istSysadmin && params.club?.id !== clubId) {
+            throw new Error('Kein Zugriff auf Einladungen dieses Vereins.');
+          }
+          return this.repo.listeEinladungenNachClub(clubId);
+        },
+        revokeInvitation: (invitationId) => this.repo.deaktiviereEinladung(invitationId),
+        listAvailableModules: async () =>
+          (await this.repo.listeInstalliertePlugins())
+            .filter(
+              (p) => p.enabledGlobally && p.manifest.navigation.surface === 'app'
+            )
+            .map((p) => ({
+              pluginId: p.pluginId,
+              version: p.version,
+              manifest: p.manifest,
+            })),
+        listScopeModules: async (scopeTyp, scopeId) => {
+          if (scopeTyp !== 'club' && scopeTyp !== 'team') {
+            throw erstelleStatusFehler(400, 'Ungültiger Scope-Typ (erlaubt: "club" oder "team").');
+          }
+          if (scopeTyp === 'club') {
+            if (!istSysadmin && !(istClubAdmin && params.club?.id === scopeId)) {
+              throw erstelleStatusFehler(403, 'Kein Zugriff auf Module dieses Vereins.');
+            }
+          } else {
+            const team = await this.repo.findeTeamNachId(scopeId);
+            const darfTeamSehen =
+              istSysadmin ||
+              (istClubAdmin && team !== null && params.club?.id === team.clubId) ||
+              (istTeamAdmin && team !== null && params.team?.id === team.id);
+            if (!team || !darfTeamSehen) {
+              throw erstelleStatusFehler(403, 'Kein Zugriff auf Module eines fremden Teams.');
+            }
+          }
+          return this.repo.listeAktiveScopeModule(scopeTyp, scopeId);
+        },
+        setScopeModuleEnabled: async (scopeTyp, scopeId, pluginId, enabled) => {
+          if (!istSysadmin && !istClubAdmin) {
+            throw erstelleStatusFehler(
+              403,
+              'Nur Vereinsadmins dürfen Module für Verein oder Teams freischalten.'
+            );
+          }
+          if (scopeTyp !== 'club' && scopeTyp !== 'team') {
+            throw erstelleStatusFehler(400, 'Ungültiger Scope-Typ (erlaubt: "club" oder "team").');
+          }
+          if (scopeTyp === 'club') {
+            if (!istSysadmin && params.club?.id !== scopeId) {
+              throw erstelleStatusFehler(403, 'Kein Zugriff auf Module eines fremden Vereins.');
+            }
+          } else {
+            const team = await this.repo.findeTeamNachId(scopeId);
+            if (!team || (!istSysadmin && params.club?.id !== team.clubId)) {
+              throw erstelleStatusFehler(403, 'Kein Zugriff auf Module eines fremden Teams.');
+            }
+          }
+
+          const plugin = await this.repo.findePlugin(pluginId);
+          if (!plugin || !plugin.enabledGlobally) {
+            throw erstelleStatusFehler(
+              400,
+              `Modul "${pluginId}" ist nicht installiert oder global deaktiviert.`
+            );
+          }
+          if (plugin.manifest.navigation.surface !== 'app') {
+            throw erstelleStatusFehler(
+              403,
+              `Nur Fachmodule (surface: "app") können pro Verein oder Team geschaltet werden.`
+            );
+          }
+          if (!plugin.manifest.navigation.scopes.includes(scopeTyp)) {
+            throw erstelleStatusFehler(
+              400,
+              `Modul "${pluginId}" unterstützt den Scope "${scopeTyp}" nicht.`
+            );
+          }
+
+          await this.repo.setzeScopeModulAktiv(scopeTyp, scopeId, pluginId, Boolean(enabled));
+        },
+      };
+    }
+
+    if (params.hasApproved('core:users-manage') && istSysadmin) {
+      scope.users = {
+        listUsers: () => this.repo.listeBenutzer(),
+        findUser: async (uuid) => (await this.repo.findeBenutzerNachUuid(uuid))?.konto ?? null,
+        createUser: (input) =>
+          this.repo.erstelleBenutzer(
+            {
+              benutzername: input.benutzername,
+              vollerName: input.vollerName,
+              email: input.email,
+              istSysadmin: input.istSysadmin,
+              metadata: input.metadata,
+            },
+            hashPasswort(input.passwort)
+          ),
+        updateUser: (uuid, patch) => this.repo.aktualisiereBenutzer(uuid, patch),
+      };
+    }
+
+    if (params.hasApproved('core:plugins-manage') && istSysadmin) {
+      scope.plugins = {
+        listInstalled: async () =>
+          (await this.repo.listeInstalliertePlugins()).map((p) => ({
+            pluginId: p.pluginId,
+            version: p.version,
+            enabledGlobally: p.enabledGlobally,
+            approvedCapabilities: p.approvedCapabilities,
+            manifest: p.manifest,
+            lastError: p.lastError,
+          })),
+        setEnabledGlobally: async (pluginId, enabled) => {
+          const upd = await this.repo.aktualisierePluginStatus(pluginId, { enabledGlobally: enabled });
+          return Boolean(upd);
+        },
+        setScopeModuleEnabled: (scopeTyp, scopeId, pluginId, enabled) =>
+          this.repo.setzeScopeModulAktiv(scopeTyp, scopeId, pluginId, enabled),
+        listScopeModules: (scopeTyp, scopeId) =>
+          this.repo.listeAktiveScopeModule(scopeTyp, scopeId),
+        installArchiveBuffer: async (archiveBuffer, sourceLabel) => {
+          if (!this.archiveInstaller) throw new Error('Archiv-Installer nicht initialisiert.');
+          const res = await this.archiveInstaller.installiereAusBuffer({
+            archiveBuffer: Buffer.from(archiveBuffer),
+            sourceUrl: sourceLabel ?? null,
+          });
+          return { pluginId: res.pluginId, version: res.version };
+        },
+        installArchiveUrl: async (archiveUrl) => {
+          if (!this.archiveInstaller) throw new Error('Archiv-Installer nicht initialisiert.');
+          const res = await this.archiveInstaller.installiereAusUrl(archiveUrl);
+          return { pluginId: res.pluginId, version: res.version };
+        },
+        uninstall: async (pluginId) => {
+          if (!this.archiveInstaller) throw new Error('Archiv-Installer nicht initialisiert.');
+          return this.archiveInstaller.deinstallierePlugin(pluginId);
+        },
+      };
+    }
+
+    // #21 & #24: Quota-API für Sysadmins sowie künftige Abrechnungs-/Billing-Plugins
+    if (params.hasApproved('core:storage-quota-manage') && (istSysadmin || istClubAdmin)) {
+      scope.storageQuota = {
+        getClubStorage: async (clubId) => {
+          if (!istSysadmin && params.club?.id !== clubId) {
+            throw erstelleStatusFehler(403, 'Kein Zugriff auf Speicherdaten eines fremden Vereins.');
+          }
+          return (await this.repo.findeClubNachId(clubId))?.speicher ?? null;
+        },
+        setClubQuota: (clubId, q) => {
+          if (!istSysadmin) {
+            throw erstelleStatusFehler(403, 'Nur Sysadmins/System-Plugins dürfen Quotas ändern.');
+          }
+          return this.repo.setzeClubSpeicherQuota(clubId, q);
+        },
+        reconcileClubUsage: (clubId, exactUsedBytes) => {
+          if (!istSysadmin) {
+            throw erstelleStatusFehler(
+              403,
+              'Nur Sysadmins/Storage-Provider dürfen den Verbrauch abgleichen.'
+            );
+          }
+          return this.repo.setzeExaktenClubSpeicherVerbrauch(clubId, exactUsedBytes);
+        },
+        getDefaultQuota: () => this.repo.holeStandardSpeicherQuota(),
+        setDefaultQuota: (defaultCfg) => {
+          if (!istSysadmin) {
+            throw erstelleStatusFehler(
+              403,
+              'Nur Sysadmins dürfen die globale Standard-Speicherquota ändern.'
+            );
+          }
+          return this.repo.speichereStandardSpeicherQuota(defaultCfg);
+        },
+      };
+    }
+
+    // #22: Multi-Node-Storage-Zuweisung für Storage-Orchestrierung
+    if (params.hasApproved('core:storage-nodes-manage') && istSysadmin) {
+      scope.storageNodes = {
+        getClubNode: async (clubId) =>
+          (await this.repo.findeClubNachId(clubId))?.speicher.nodeId ?? null,
+        assignClubNode: (clubId, nodeId) => this.repo.setzeClubStorageNode(clubId, nodeId),
+      };
+    }
+
+    // Multi-Driver-Registry ausschließlich für freigegebene `storage:provider`-Plugins
+    if (params.hasApproved('storage:provider')) {
+      scope.storageDrivers = this.erstelleStorageDriversScope();
+    }
+
+    return scope;
   }
 }

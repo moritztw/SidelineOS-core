@@ -1,114 +1,148 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import {
-  INITIALE_BENUTZER,
-  INITIALE_EINLADUNGEN,
-  INITIALE_MITGLIEDSCHAFTEN,
-  INITIALE_TEAMS,
-} from '../core/demoOrgData.ts';
-import { DEMO_STANDARD_PASSWORT } from '../core/authService.ts';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { CoreServerConfig } from './config.ts';
 import type { CoreDatabaseClient } from './db/client.ts';
 import { CoreRepository } from './db/coreRepository.ts';
+import {
+  istLegacyV1Schema,
+  migriereLegacyV1ZuV2,
+  type LegacyV1MigrationErgebnis,
+} from './db/legacyV1Migration.ts';
 import { hashPasswort } from './security.ts';
+
+export interface CoreMigrationDatei {
+  name: string;
+  sql: string;
+}
+
+export interface MigrationLaufErgebnis {
+  legacyV1Migriert: LegacyV1MigrationErgebnis | null;
+  ausgefuehrteMigrationen: string[];
+  uebersprungeneMigrationen: string[];
+}
 
 export interface BootstrapErgebnis {
   initialAdminErstellt: boolean;
-  demoDatenGesetzt: boolean;
   anzahlBenutzer: number;
+  migrationen: MigrationLaufErgebnis;
 }
 
-const CORE_MIGRATIONS: Array<{ name: string; sql: string }> = [
-  {
-    name: '001_core.sql',
-    sql: fs.readFileSync(new URL('./db/migrations/001_core.sql', import.meta.url), 'utf8'),
-  },
-  {
-    name: '002_system_settings.sql',
-    sql: fs.readFileSync(
-      new URL('./db/migrations/002_system_settings.sql', import.meta.url),
-      'utf8'
-    ),
-  },
-  {
-    name: '003_core_migrations_and_cleanup.sql',
-    sql: fs.readFileSync(
-      new URL('./db/migrations/003_core_migrations_and_cleanup.sql', import.meta.url),
-      'utf8'
-    ),
-  },
-  {
-    name: '004_user_locale.sql',
-    sql: fs.readFileSync(
-      new URL('./db/migrations/004_user_locale.sql', import.meta.url),
-      'utf8'
-    ),
-  },
-  {
-    name: '005_notifications.sql',
-    sql: fs.readFileSync(
-      new URL('./db/migrations/005_notifications.sql', import.meta.url),
-      'utf8'
-    ),
-  },
-  {
-    name: '006_user_theme.sql',
-    sql: fs.readFileSync(
-      new URL('./db/migrations/006_user_theme.sql', import.meta.url),
-      'utf8'
-    ),
-  },
-];
+const MIGRATIONS_DIR = fileURLToPath(new URL('./db/migrations/', import.meta.url));
 
-async function fuehreCoreMigrationenAus(db: CoreDatabaseClient): Promise<void> {
-  // 001..003 sind idempotent (IF NOT EXISTS) und legen `core.schema_migrations` an
-  for (const migration of CORE_MIGRATIONS) {
-    await db.exec(migration.sql);
-  }
+/**
+ * Lädt alle versionierten Core-SQL-Migrationen (`001_*.sql`, `002_*.sql`, …) in deterministischer Reihenfolge.
+ */
+export function ladeCoreMigrationen(verzeichnis = MIGRATIONS_DIR): CoreMigrationDatei[] {
+  const dateien = fs
+    .readdirSync(verzeichnis)
+    .filter((f) => f.endsWith('.sql'))
+    .sort((a, b) => a.localeCompare(b, 'en'));
 
-  for (const migration of CORE_MIGRATIONS) {
-    const checksum = crypto.createHash('sha256').update(migration.sql).digest('hex');
-    const vorhanden = await db.query<{ checksum: string }>(
-      `SELECT checksum FROM core.schema_migrations WHERE migration_name = $1 LIMIT 1`,
-      [migration.name]
-    );
-    if (vorhanden.rows.length === 0) {
-      await db.query(
-        `INSERT INTO core.schema_migrations (migration_name, checksum) VALUES ($1, $2)`,
-        [migration.name, checksum]
-      );
-    }
-  }
+  return dateien.map((name) => ({
+    name,
+    sql: fs.readFileSync(path.join(verzeichnis, name), 'utf8'),
+  }));
 }
 
 /**
- * Führt Core-Schema-Migrationen aus, registriert installierte Store-Plugins und
- * legt beim Erststart (ohne UI-Wizard) entweder den ENV-Sysadmin oder im lokalen
- * Entwicklungsmodus optional Demo-Daten an.
+ * Führt alle noch ausstehenden Core-Migrationen atomar in Transaktionen aus:
+ * 1. Erkennt ein bestehendes v0.1-Schema automatisch und migriert Bestandsdaten verlustfrei nach v0.2.
+ * 2. Überspringt bereits in `core.schema_migrations` verbuchte Migrationen (kein Blind-Re-Run).
+ * 3. Führt neue inkrementelle Migrationen (`002_*.sql`, …) transaktional für Release- & DEV-Updates aus.
+ */
+export async function fuehreCoreMigrationenAus(
+  db: CoreDatabaseClient,
+  config: Pick<CoreServerConfig, 'brandName' | 'defaultLocale' | 'defaultClubStorageQuotaBytes'>,
+  migrationen: readonly CoreMigrationDatei[] = ladeCoreMigrationen()
+): Promise<MigrationLaufErgebnis> {
+  let legacyV1Migriert: LegacyV1MigrationErgebnis | null = null;
+  const ausgefuehrteMigrationen: string[] = [];
+  const uebersprungeneMigrationen: string[] = [];
+
+  if (await istLegacyV1Schema(db)) {
+    const baseline = migrationen.find((m) => m.name === '001_core_v2.sql') ?? migrationen[0];
+    if (!baseline) {
+      throw new Error('Core-Baseline-Migration 001_core_v2.sql nicht gefunden.');
+    }
+    legacyV1Migriert = await migriereLegacyV1ZuV2({
+      db,
+      config,
+      v2BaselineSql: baseline.sql,
+      v2BaselineName: baseline.name,
+    });
+    ausgefuehrteMigrationen.push('000_migrate_v1_to_v2', baseline.name);
+    console.log(
+      `[SidelineOS-Core] v0.1 -> v0.2 Migration erfolgreich abgeschlossen ` +
+        `(Benutzer: ${legacyV1Migriert.benutzerMigriert}, Teams: ${legacyV1Migriert.teamsMigriert}, ` +
+        `Mitgliedschaften: ${legacyV1Migriert.mitgliedschaftenMigriert}, Plugins: ${legacyV1Migriert.pluginsMigriert}).`
+    );
+  }
+
+  await db.exec(`
+    CREATE SCHEMA IF NOT EXISTS core;
+    CREATE TABLE IF NOT EXISTS core.schema_migrations (
+      migration_name TEXT PRIMARY KEY,
+      checksum TEXT NOT NULL,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+
+  const bestehendeRes = await db.query<{ migration_name: string; checksum: string }>(
+    `SELECT migration_name, checksum FROM core.schema_migrations`
+  );
+  const bereitsAngewendet = new Map(
+    bestehendeRes.rows.map((r) => [r.migration_name, r.checksum])
+  );
+
+  for (const migration of migrationen) {
+    const checksum = crypto.createHash('sha256').update(migration.sql).digest('hex');
+    const bekannteChecksum = bereitsAngewendet.get(migration.name);
+    if (bekannteChecksum !== undefined) {
+      if (bekannteChecksum !== checksum) {
+        console.warn(
+          `[SidelineOS-Core] Hinweis: Migration "${migration.name}" wurde bereits angewendet (abweichende Prüfsumme ignoriert, kein destruktiver Neu-Lauf).`
+        );
+      }
+      uebersprungeneMigrationen.push(migration.name);
+      continue;
+    }
+
+    await db.transaction(async (tx) => {
+      await tx.exec(migration.sql);
+      await tx.query(
+        `INSERT INTO core.schema_migrations (migration_name, checksum)
+         VALUES ($1, $2)
+         ON CONFLICT (migration_name) DO NOTHING`,
+        [migration.name, checksum]
+      );
+    });
+    bereitsAngewendet.set(migration.name, checksum);
+    ausgefuehrteMigrationen.push(migration.name);
+  }
+
+  return {
+    legacyV1Migriert,
+    ausgefuehrteMigrationen,
+    uebersprungeneMigrationen,
+  };
+}
+
+/**
+ * Führt Core-Schema-Migrationen v0.2.0 aus und legt bei gesetzten ENV-Variablen
+ * den ersten Sysadmin an. Demo-Daten sind nicht mehr Teil des Cores (`npm run seed:dev`).
  */
 export async function bootstrapCoreInstance(
   db: CoreDatabaseClient,
-  config: CoreServerConfig,
-  optionen: { seedDemoWennLeer?: boolean } = {}
+  config: CoreServerConfig
 ): Promise<BootstrapErgebnis> {
-  await fuehreCoreMigrationenAus(db);
+  const migrationen = await fuehreCoreMigrationenAus(db, config);
 
-  const repo = new CoreRepository(db);
-
-  // Veraltete Katalog-Platzhalter aus früheren Alpha-Ständen bereinigen (echte Bundles bleiben unberührt)
-  await db.query(`DELETE FROM core.installed_plugins WHERE install_mode = 'CATALOG'`);
-
+  const repo = new CoreRepository(db, config.defaultClubStorageQuotaBytes);
   const vorhandeneBenutzer = await repo.zaehleBenutzer();
-  if (vorhandeneBenutzer > 0) {
-    return {
-      initialAdminErstellt: false,
-      demoDatenGesetzt: false,
-      anzahlBenutzer: vorhandeneBenutzer,
-    };
-  }
 
-  // Produktiver ENV-Bootstrap: erster Sysadmin ohne Browser-Wizard
-  if (config.initialSysadmin) {
+  if (vorhandeneBenutzer === 0 && config.initialSysadmin) {
     await repo.erstelleBenutzer(
       {
         uuid: 'usr-sysadmin-init',
@@ -116,49 +150,21 @@ export async function bootstrapCoreInstance(
         vollerName: 'System-Administrator',
         email: config.initialSysadmin.email,
         istSysadmin: true,
-        erstelltAm: new Date().toISOString().slice(0, 10),
         preferredLocale: config.defaultLocale,
-        customProfilWerte: {},
       },
       hashPasswort(config.initialSysadmin.password)
     );
 
     return {
       initialAdminErstellt: true,
-      demoDatenGesetzt: false,
       anzahlBenutzer: 1,
+      migrationen,
     };
-  }
-
-  // Entwicklungs-/Preview-Seed ausschließlich wenn explizit gewünscht und nicht Produktion
-  const darfDemoSeeden =
-    optionen.seedDemoWennLeer ?? config.nodeEnv !== 'production';
-
-  if (!darfDemoSeeden) {
-    return {
-      initialAdminErstellt: false,
-      demoDatenGesetzt: false,
-      anzahlBenutzer: 0,
-    };
-  }
-
-  const demoHash = hashPasswort(DEMO_STANDARD_PASSWORT);
-  for (const user of INITIALE_BENUTZER) {
-    await repo.erstelleBenutzer(user, demoHash);
-  }
-  for (const team of INITIALE_TEAMS) {
-    await repo.erstelleTeam(team);
-  }
-  for (const mitglied of INITIALE_MITGLIEDSCHAFTEN) {
-    await repo.speichereMitgliedschaft(mitglied);
-  }
-  for (const einladung of INITIALE_EINLADUNGEN) {
-    await repo.erstelleEinladung(einladung);
   }
 
   return {
     initialAdminErstellt: false,
-    demoDatenGesetzt: true,
-    anzahlBenutzer: INITIALE_BENUTZER.length,
+    anzahlBenutzer: vorhandeneBenutzer,
+    migrationen,
   };
 }
