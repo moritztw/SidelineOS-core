@@ -36,7 +36,10 @@ import { SystemBanner } from './core/layout/SystemBanner.tsx';
 import {
   baueAppAnsichtPfad,
   baueRoutePfad,
+  ermittleEffektivenSidebarZustand,
+  ermittlePluginSidebarHint,
   parseBrowserPfad,
+  speichereSidebarZustand,
   type AppAnsichtZiel,
 } from './core/navigation.ts';
 import { AccountPanel } from './core/settings/AccountPanel.tsx';
@@ -70,6 +73,9 @@ export default function App() {
   const [aktiveTeamId, setAktiveTeamId] = useState<string | null>(null);
   const [archivSichtbar, setArchivSichtbar] = useState(false);
   const [sidebarMobilOffen, setSidebarMobilOffen] = useState(false);
+  const [sidebarEingeklappt, setSidebarEingeklappt] = useState<boolean>(() =>
+    ermittleEffektivenSidebarZustand({ pluginId: null, pluginDefaultCollapsed: false })
+  );
 
   const [geladenePlugins, setGeladenePlugins] = useState<SidelinePlugin[]>([]);
   const [publicPlugins, setPublicPlugins] = useState<SidelinePlugin[]>([]);
@@ -438,6 +444,62 @@ export default function App() {
     return null;
   }, [session, ansicht, panelsFuerZiel, aktiverClub, aktivesTeam, aktivesModulPlugin]);
 
+  const pluginSidebarHintCollapsed =
+    ansicht.bereich === 'modul' && aktivesModulPlugin
+      ? ermittlePluginSidebarHint(aktivesModulPlugin.manifest.navigation)
+      : false;
+  const aktiveHintPluginId =
+    ansicht.bereich === 'modul' ? aktivesModulPlugin?.manifest.id ?? null : null;
+
+  // Sidebar-Zustand bei Wechsel zwischen Bereichen / Plugins mit SDK-Hint aus localStorage synchronisieren
+  useEffect(() => {
+    setSidebarEingeklappt(
+      ermittleEffektivenSidebarZustand({
+        pluginId: aktiveHintPluginId,
+        pluginDefaultCollapsed: pluginSidebarHintCollapsed,
+      })
+    );
+  }, [aktiveHintPluginId, pluginSidebarHintCollapsed]);
+
+  const handleSidebarToggle = useCallback(() => {
+    setSidebarEingeklappt((bisher) => {
+      const naechster = !bisher;
+      speichereSidebarZustand({
+        eingeklappt: naechster,
+        pluginId: aktiveHintPluginId,
+        pluginDefaultCollapsed: pluginSidebarHintCollapsed,
+      });
+      return naechster;
+    });
+  }, [aktiveHintPluginId, pluginSidebarHintCollapsed]);
+
+  // Tastaturkürzel Strg+B / Cmd+B für schnelles Ein-/Ausblenden der Menüleiste
+  useEffect(() => {
+    if (!sidebarKonfig) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== 'b') return;
+      const ziel = e.target as HTMLElement | null;
+      if (
+        ziel &&
+        (ziel.tagName === 'INPUT' ||
+          ziel.tagName === 'TEXTAREA' ||
+          ziel.tagName === 'SELECT' ||
+          ziel.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+        setSidebarMobilOffen((v) => !v);
+      } else {
+        handleSidebarToggle();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [sidebarKonfig, handleSidebarToggle]);
+
   const handleBereichWechseln = (bereich: CoreBereich) => {
     const standardSubRoute =
       bereich === 'account'
@@ -770,6 +832,11 @@ export default function App() {
     );
   };
 
+  const zeigeDesktopSidebar = Boolean(sidebarKonfig) && !sidebarEingeklappt;
+  const istBreitContainer =
+    ansicht.bereich === 'modul' &&
+    (!zeigeDesktopSidebar || aktivesModulPlugin?.manifest.navigation.layout === 'wide');
+
   return (
     <div className="sl-canvas-stage min-h-screen">
       <CoreTopBar
@@ -782,9 +849,15 @@ export default function App() {
         aktivesTeam={aktivesTeam}
         archivSichtbar={archivSichtbar}
         hatSidebar={Boolean(sidebarKonfig)}
+        sidebarEingeklappt={sidebarEingeklappt}
+        breitLayout={istBreitContainer}
+        subNavGruppen={sidebarKonfig?.gruppen}
+        aktivesSubSegment={sidebarKonfig?.aktivesSegment}
         ungeleseneNotifications={ungeleseneNotifications}
         notifications={notifications}
         onSidebarMobilOeffnen={() => setSidebarMobilOffen(true)}
+        onSidebarToggle={handleSidebarToggle}
+        onSubSegmentWaehlen={handleSidebarSegmentWaehlen}
         onArchivSichtbarWechseln={setArchivSichtbar}
         onKontextWechseln={(clubId, teamId) => {
           setAktiveClubId(clubId);
@@ -814,8 +887,20 @@ export default function App() {
         }
       />
 
-      <main className="mx-auto max-w-[1440px] px-4 py-6 sm:px-6">
-        <div className={sidebarKonfig ? 'flex items-start gap-6' : undefined}>
+      <main
+        className={
+          istBreitContainer
+            ? 'w-full min-w-0 px-3 py-4 sm:px-6'
+            : 'mx-auto w-full max-w-[1440px] min-w-0 px-4 py-6 sm:px-6'
+        }
+      >
+        <div
+          className={
+            zeigeDesktopSidebar
+              ? 'flex w-full min-w-0 items-start gap-6'
+              : 'w-full min-w-0'
+          }
+        >
           <ContextSidebar
             bereich={ansicht.bereich}
             darfClubAdmin={darfClubAdmin}
@@ -829,6 +914,7 @@ export default function App() {
             bereichUntertitel={sidebarKonfig?.untertitel}
             gruppen={sidebarKonfig?.gruppen ?? []}
             aktivesSegment={sidebarKonfig?.aktivesSegment ?? ''}
+            desktopEingeklappt={sidebarEingeklappt}
             mobilOffen={sidebarMobilOffen}
             onMobilSchliessen={() => setSidebarMobilOffen(false)}
             onArchivSichtbarWechseln={setArchivSichtbar}
@@ -840,7 +926,7 @@ export default function App() {
             onSegmentWaehlen={handleSidebarSegmentWaehlen}
             onZurueckZumHub={() => handleBereichWechseln('hub')}
           />
-          <div className={sidebarKonfig ? 'min-w-0 flex-1' : undefined}>{renderHauptInhalt()}</div>
+          <div className="min-w-0 flex-1 w-full">{renderHauptInhalt()}</div>
         </div>
       </main>
     </div>

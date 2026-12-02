@@ -1,8 +1,18 @@
 import { useState } from 'react';
-import { Bell, ChevronDown, LogOut, Menu, Settings, User } from 'lucide-react';
+import {
+  Bell,
+  ChevronDown,
+  LogOut,
+  Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Settings,
+  User,
+} from 'lucide-react';
 import type { SessionClubDTO, SessionTeamDTO } from '../apiClient.ts';
 import type { BenutzerKonto, CoreBereich, NotificationEintrag } from '../../shared/types.ts';
 import { BrandWortmarke } from '../i18n/I18nContext.tsx';
+import type { SidebarNavGruppe } from './ContextSidebar.tsx';
 
 interface CoreTopBarProps {
   bereich: CoreBereich;
@@ -14,9 +24,15 @@ interface CoreTopBarProps {
   aktivesTeam: SessionTeamDTO | null;
   archivSichtbar: boolean;
   hatSidebar: boolean;
+  sidebarEingeklappt: boolean;
+  breitLayout: boolean;
+  subNavGruppen?: SidebarNavGruppe[];
+  aktivesSubSegment?: string;
   ungeleseneNotifications: number;
   notifications: NotificationEintrag[];
   onSidebarMobilOeffnen: () => void;
+  onSidebarToggle: () => void;
+  onSubSegmentWaehlen?: (routeSegment: string) => void;
   onArchivSichtbarWechseln: (sichtbar: boolean) => void;
   onKontextWechseln: (clubId: string, teamId: string | null) => void;
   onBereichWechseln: (bereich: CoreBereich) => void;
@@ -42,9 +58,15 @@ export function CoreTopBar({
   aktivesTeam,
   archivSichtbar,
   hatSidebar,
+  sidebarEingeklappt,
+  breitLayout,
+  subNavGruppen = [],
+  aktivesSubSegment = '',
   ungeleseneNotifications,
   notifications,
   onSidebarMobilOeffnen,
+  onSidebarToggle,
+  onSubSegmentWaehlen,
   onArchivSichtbarWechseln,
   onKontextWechseln,
   onBereichWechseln,
@@ -84,10 +106,15 @@ export function CoreTopBar({
     }
   };
 
+  const aktiveSubGruppen = subNavGruppen.filter((g) => g.items.length > 0);
+  const containerBreiteKlasse = breitLayout ? 'w-full' : 'mx-auto max-w-[1440px]';
+
   return (
     <header className="sl-topbar sticky top-0 z-30">
-      <div className="mx-auto flex h-full min-h-[inherit] max-w-[1440px] items-center justify-between gap-2 px-3 sm:gap-4 sm:px-6 lg:gap-8">
-        {/* Zone 1: Burger-Menü (mobil immer, Tablet bei aktiver Sidebar) + Wortmarke */}
+      <div
+        className={`${containerBreiteKlasse} flex h-[var(--sl-topbar-height)] items-center justify-between gap-2 px-3 sm:gap-4 sm:px-6 lg:gap-8`}
+      >
+        {/* Zone 1: Burger-Menü (mobil/Tablet), Desktop-Sidebar-Toggle + Wortmarke */}
         <div className="flex min-w-0 items-center gap-2.5 shrink-0">
           <button
             type="button"
@@ -104,6 +131,32 @@ export function CoreTopBar({
           >
             <Menu className="h-4 w-4" aria-hidden="true" />
           </button>
+
+          {hatSidebar && (
+            <button
+              type="button"
+              onClick={() => {
+                setKontextOffen(false);
+                setGlockeOffen(false);
+                setKontoOffen(false);
+                onSidebarToggle();
+              }}
+              aria-label={sidebarEingeklappt ? 'Menüleiste einblenden' : 'Menüleiste ausblenden'}
+              aria-expanded={!sidebarEingeklappt}
+              title={
+                sidebarEingeklappt
+                  ? 'Menüleiste einblenden (Strg/Cmd+B)'
+                  : 'Menüleiste ausblenden (Strg/Cmd+B)'
+              }
+              className="hidden lg:inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-sl-sm border border-sl-border bg-sl-surface text-sl-muted hover:bg-sl-hover hover:text-sl-heading focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sl-ring"
+            >
+              {sidebarEingeklappt ? (
+                <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <PanelLeftClose className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
+          )}
 
           <button
             type="button"
@@ -360,6 +413,51 @@ export function CoreTopBar({
           </div>
         </div>
       </div>
+
+      {/* Kompakte horizontale Subnavigation-Tabs (bei ausgeblendeter Desktop-Sidebar sowie auf Tablets) */}
+      {hatSidebar && aktiveSubGruppen.length > 0 && onSubSegmentWaehlen && (
+        <div
+          className={`border-t border-sl-border/70 ${
+            sidebarEingeklappt ? 'hidden md:block' : 'hidden md:block lg:hidden'
+          }`}
+        >
+          <nav
+            aria-label="Modul- und Bereichsansichten"
+            className={`${containerBreiteKlasse} flex items-center gap-1 overflow-x-auto px-3 py-1.5 sm:px-6`}
+          >
+            {aktiveSubGruppen.map((gruppe, gIdx) => (
+              <div key={gruppe.id} className="flex items-center gap-1 shrink-0">
+                {gIdx > 0 && (
+                  <span
+                    aria-hidden="true"
+                    className="mx-1.5 h-3.5 w-px shrink-0 bg-sl-border-strong"
+                  />
+                )}
+                {gruppe.items.map((item) => {
+                  const aktiv = item.routeSegment === aktivesSubSegment;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      data-active={aktiv}
+                      aria-current={aktiv ? 'page' : undefined}
+                      onClick={() => onSubSegmentWaehlen(item.routeSegment)}
+                      className="sl-subnav-tab inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0"
+                    >
+                      <span>{item.label}</span>
+                      {item.badge !== undefined && item.badge > 0 && (
+                        <span className="font-mono text-[10px] text-sl-accent tabular-nums">
+                          {item.badge}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </nav>
+        </div>
+      )}
     </header>
   );
 }

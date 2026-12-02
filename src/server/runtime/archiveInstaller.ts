@@ -155,6 +155,17 @@ export function validierePluginManifestV2(raw: unknown): PluginManifest {
     throw new Error('Navigations-Vertrag verletzt: Maximal 3 Sidebar-Gruppen pro Plugin erlaubt.');
   }
 
+  if (
+    nav.defaultSidebarCollapsed !== undefined &&
+    typeof nav.defaultSidebarCollapsed !== 'boolean'
+  ) {
+    throw new Error('Manifest-Feld "navigation.defaultSidebarCollapsed" muss ein Boolean sein.');
+  }
+
+  if (nav.layout !== undefined && nav.layout !== 'standard' && nav.layout !== 'wide') {
+    throw new Error('Manifest-Feld "navigation.layout" erlaubt nur "standard" oder "wide".');
+  }
+
   return m as PluginManifest;
 }
 

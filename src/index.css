@@ -310,6 +310,37 @@
     color: var(--sl-text-heading);
   }
 
+  /* Kompakte horizontale Subnavigation-Tabs in der TopBar (bei ausgeblendeter Sidebar) */
+  .sl-subnav-tab {
+    position: relative;
+    border-radius: var(--sl-radius-sm);
+    color: var(--sl-text-muted);
+    transition:
+      color var(--sl-transition-duration) var(--sl-transition-easing),
+      background-color var(--sl-transition-duration) var(--sl-transition-easing);
+  }
+
+  .sl-subnav-tab:hover {
+    background-color: var(--sl-bg-hover);
+    color: var(--sl-text-primary);
+  }
+
+  .sl-subnav-tab:focus-visible {
+    outline: 2px solid var(--sl-ring-focus);
+    outline-offset: 2px;
+  }
+
+  .sl-subnav-tab[data-active="true"] {
+    background-color: var(--sl-bg-active);
+    color: var(--sl-text-heading);
+  }
+
+  [data-sl-nav="minimal"] .sl-subnav-tab[data-active="true"] {
+    background-color: transparent;
+    color: var(--sl-accent);
+    font-weight: 600;
+  }
+
   /* Eingabefelder & Selects */
   .sl-input {
     min-height: var(--sl-control-height);

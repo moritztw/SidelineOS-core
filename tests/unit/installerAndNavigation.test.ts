@@ -4,7 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import zlib from 'node:zlib';
-import { baueAppAnsichtPfad, parseBrowserPfad } from '../../src/core/navigation.ts';
+import {
+  baueAppAnsichtPfad,
+  ermittleEffektivenSidebarZustand,
+  ermittlePluginSidebarHint,
+  parseBrowserPfad,
+  speichereSidebarZustand,
+  type SidebarStorageLike,
+} from '../../src/core/navigation.ts';
 import { SIDELINE_SDK_VERSION, definiereBackendPlugin } from '../../src/sdk/plugin.ts';
 import { erstelleCoreApp } from '../../src/server/app.ts';
 import { bootstrapCoreInstance } from '../../src/server/bootstrap.ts';
@@ -220,5 +227,102 @@ describe('MinimalArchiveInstaller, Notification-Channels & 4-Ebenen-Navigation',
 
     const share = parseBrowserPfad('/share/vid-999');
     assert.deepEqual(share.routeModus, { art: 'share', token: 'vid-999' });
+  });
+
+  it('validiert optionale Sidebar-Layout-Hints (defaultSidebarCollapsed / layout) und persistiert den Zustand', () => {
+    // Abwärtskompatibles Manifest mit layout: 'wide' & defaultSidebarCollapsed
+    const okWide = validierePluginManifestV2({
+      id: 'playbook-editor',
+      name: 'Playbook Editor',
+      kurzbeschreibung: 'Taktik-Editor',
+      version: '1.0.0',
+      sdkVersion: SIDELINE_SDK_VERSION,
+      minCoreVersion: '0.2.0',
+      icon: 'book-open',
+      permissions: [],
+      navigation: {
+        surface: 'app',
+        scopes: ['team'],
+        layout: 'wide',
+        defaultSidebarCollapsed: true,
+      },
+    });
+    assert.equal(okWide.navigation.layout, 'wide');
+    assert.equal(okWide.navigation.defaultSidebarCollapsed, true);
+
+    // Ungültige Werte werden abgelehnt
+    assert.throws(() =>
+      validierePluginManifestV2({
+        id: 'bad-layout',
+        name: 'Bad Layout',
+        version: '1.0.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        permissions: [],
+        navigation: {
+          surface: 'app',
+          scopes: ['team'],
+          layout: 'ultra-wide' as 'wide',
+        },
+      })
+    );
+
+    assert.equal(ermittlePluginSidebarHint({ layout: 'wide' }), true);
+    assert.equal(ermittlePluginSidebarHint({ layout: 'wide', defaultSidebarCollapsed: false }), false);
+    assert.equal(ermittlePluginSidebarHint({ defaultSidebarCollapsed: true }), true);
+    assert.equal(ermittlePluginSidebarHint({}), false);
+
+    // In-Memory-Mock für localStorage (Reload-Verhalten)
+    const daten = new Map<string, string>();
+    const storage: SidebarStorageLike = {
+      getItem: (k) => daten.get(k) ?? null,
+      setItem: (k, v) => {
+        daten.set(k, v);
+      },
+    };
+
+    // Standard-Ansicht startet ausgeklappt, merkt sich aber Einklappen über Reloads
+    assert.equal(
+      ermittleEffektivenSidebarZustand({ pluginId: null, pluginDefaultCollapsed: false, storage }),
+      false
+    );
+    speichereSidebarZustand({
+      eingeklappt: true,
+      pluginId: null,
+      pluginDefaultCollapsed: false,
+      storage,
+    });
+    assert.equal(
+      ermittleEffektivenSidebarZustand({ pluginId: null, pluginDefaultCollapsed: false, storage }),
+      true
+    );
+
+    // Wide-Plugin startet eingeklappt, merkt sich aber individuelles Aufklappen separat
+    assert.equal(
+      ermittleEffektivenSidebarZustand({
+        pluginId: 'playbook-editor',
+        pluginDefaultCollapsed: true,
+        storage,
+      }),
+      true
+    );
+    speichereSidebarZustand({
+      eingeklappt: false,
+      pluginId: 'playbook-editor',
+      pluginDefaultCollapsed: true,
+      storage,
+    });
+    assert.equal(
+      ermittleEffektivenSidebarZustand({
+        pluginId: 'playbook-editor',
+        pluginDefaultCollapsed: true,
+        storage,
+      }),
+      false
+    );
+    // Globaler Zustand bleibt davon unberührt
+    assert.equal(
+      ermittleEffektivenSidebarZustand({ pluginId: null, pluginDefaultCollapsed: false, storage }),
+      true
+    );
   });
 });

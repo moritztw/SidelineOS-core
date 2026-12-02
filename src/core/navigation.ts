@@ -159,3 +159,115 @@ export function baueRoutePfad(routeModus: AppRouteModus, ansicht?: AppAnsichtZie
   if (routeModus.art === 'share') return `/share/${encodeURIComponent(routeModus.token)}`;
   return ansicht ? baueAppAnsichtPfad(ansicht) : '/';
 }
+
+export const SIDEBAR_COLLAPSED_STORAGE_KEY = 'sidelineos.sidebar.collapsed';
+export const SIDEBAR_OVERRIDES_STORAGE_KEY = 'sidelineos.sidebar.pluginOverrides';
+
+export interface SidebarStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+function holeStandardStorage(): SidebarStorageLike | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    // Zugriff im privaten Modus oder blockiertem Storage ignorieren
+  }
+  return null;
+}
+
+function lesePluginSidebarOverrides(storage: SidebarStorageLike): Record<string, boolean> {
+  try {
+    const roh = storage.getItem(SIDEBAR_OVERRIDES_STORAGE_KEY);
+    if (!roh) return {};
+    const parsed = JSON.parse(roh) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const bereinigt: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'boolean') bereinigt[k] = v;
+    }
+    return bereinigt;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Ermittelt anhand des Plugin-Manifests, ob ein Plugin standardmäßig mit eingeklappter
+ * Core-Menüleiste starten möchte (`defaultSidebarCollapsed: true` oder `layout: 'wide'`).
+ */
+export function ermittlePluginSidebarHint(nav?: {
+  defaultSidebarCollapsed?: boolean;
+  layout?: 'standard' | 'wide';
+}): boolean {
+  if (!nav) return false;
+  if (typeof nav.defaultSidebarCollapsed === 'boolean') {
+    return nav.defaultSidebarCollapsed;
+  }
+  return nav.layout === 'wide';
+}
+
+/**
+ * Bestimmt den effektiven Sidebar-Zustand aus localStorage + optionalem Plugin-SDK-Hint.
+ * Explizite Nutzerentscheidungen bleiben nach Reload immer erhalten.
+ */
+export function ermittleEffektivenSidebarZustand(optionen: {
+  pluginId?: string | null;
+  pluginDefaultCollapsed: boolean;
+  storage?: SidebarStorageLike | null;
+}): boolean {
+  const storage = optionen.storage !== undefined ? optionen.storage : holeStandardStorage();
+
+  if (optionen.pluginId && optionen.pluginDefaultCollapsed) {
+    if (storage) {
+      const overrides = lesePluginSidebarOverrides(storage);
+      if (typeof overrides[optionen.pluginId] === 'boolean') {
+        return overrides[optionen.pluginId];
+      }
+    }
+    return true;
+  }
+
+  if (storage) {
+    try {
+      const globalWert = storage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY);
+      if (globalWert === 'true') return true;
+      if (globalWert === 'false') return false;
+    } catch {
+      // Fallback auf ausgeklappt
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Persistiert die Nutzerentscheidung für die linke Menüleiste in localStorage.
+ * Bei Plugins mit `defaultSidebarCollapsed`/`layout: 'wide'` wird der Override pro Plugin
+ * gespeichert, damit normale Ansichten ihren Zustand separat behalten.
+ */
+export function speichereSidebarZustand(optionen: {
+  eingeklappt: boolean;
+  pluginId?: string | null;
+  pluginDefaultCollapsed: boolean;
+  storage?: SidebarStorageLike | null;
+}): void {
+  const storage = optionen.storage !== undefined ? optionen.storage : holeStandardStorage();
+  if (!storage) return;
+
+  try {
+    if (optionen.pluginId && optionen.pluginDefaultCollapsed) {
+      const overrides = lesePluginSidebarOverrides(storage);
+      overrides[optionen.pluginId] = optionen.eingeklappt;
+      storage.setItem(SIDEBAR_OVERRIDES_STORAGE_KEY, JSON.stringify(overrides));
+      return;
+    }
+    storage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, optionen.eingeklappt ? 'true' : 'false');
+  } catch {
+    // Storage-Fehler still ignorieren
+  }
+}
+

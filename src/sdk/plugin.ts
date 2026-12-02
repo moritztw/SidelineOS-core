@@ -191,6 +191,8 @@ export interface PluginSettingsPanelDef {
   requiredTeamRoles?: TeamRolle[];
 }
 
+export type PluginNavigationLayout = 'standard' | 'wide';
+
 export interface PluginNavigationManifest {
   /** 'app' = Kachel auf Start-Hub; 'headless'/'system' = kein Hub-Eintrag. */
   surface: PluginSurfaceTyp;
@@ -200,6 +202,10 @@ export interface PluginNavigationManifest {
   sidebarGroups?: PluginSidebarGroup[];
   /** Panels für Konto-, Vereins- oder System-Administration. */
   settingsPanels?: PluginSettingsPanelDef[];
+  /** Optional: startet standardmäßig mit ausgeblendeter linker Core-Menüleiste (z. B. für Editoren). */
+  defaultSidebarCollapsed?: boolean;
+  /** Optional: 'wide' nutzt die volle Viewport-Breite ohne max-w-Grenze und klappt die Sidebar standardmäßig ein. */
+  layout?: PluginNavigationLayout;
 }
 
 export interface PluginManifest {

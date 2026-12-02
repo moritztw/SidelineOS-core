@@ -29,6 +29,7 @@ interface ContextSidebarProps {
   bereichUntertitel?: string;
   gruppen: SidebarNavGruppe[];
   aktivesSegment: string;
+  desktopEingeklappt?: boolean;
   mobilOffen: boolean;
   onMobilSchliessen: () => void;
   onArchivSichtbarWechseln: (sichtbar: boolean) => void;
@@ -56,6 +57,7 @@ export function ContextSidebar({
   bereichUntertitel,
   gruppen,
   aktivesSegment,
+  desktopEingeklappt = false,
   mobilOffen,
   onMobilSchliessen,
   onArchivSichtbarWechseln,
@@ -115,8 +117,8 @@ export function ContextSidebar({
 
   return (
     <>
-      {/* Desktop (>= lg): Feste 248px Kontext-Sidebar (reagiert auf data-sl-sidebar) */}
-      {hatKontextSidebar && (
+      {/* Desktop (>= lg): Feste 248px Kontext-Sidebar (komplett ausblendbar für breite Ansichten) */}
+      {hatKontextSidebar && !desktopEingeklappt && (
         <aside className="sl-sidebar hidden lg:sticky lg:top-20 lg:block lg:w-[248px] lg:shrink-0">
           <div className="flex flex-col justify-between gap-6">
             <div className="space-y-5">
