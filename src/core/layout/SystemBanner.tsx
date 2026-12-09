@@ -1,10 +1,14 @@
-import { AlertTriangle, Archive } from 'lucide-react';
+import { AlertTriangle, Archive, Wrench } from 'lucide-react';
+import type { WartungsModusStatus } from '../../shared/types.ts';
 import type { SessionClubDTO, SessionTeamDTO } from '../apiClient.ts';
 
 interface SystemBannerProps {
   club: SessionClubDTO | null;
   team: SessionTeamDTO | null;
+  maintenance?: WartungsModusStatus | null;
+  istSysadmin?: boolean;
   onClubSpeicherOeffnen?: () => void;
+  onSystemOeffnen?: () => void;
 }
 
 export function formatiereBytes(bytes: number): string {
@@ -18,22 +22,58 @@ export function formatiereBytes(bytes: number): string {
 
 /**
  * Globaler Core-System-Banner unterhalb der TopBar:
+ * - #34: Aktiver Wartungsmodus-Hinweis für Sysadmins.
  * - #24: 90 %-Soft-Limit Warnung & 100 %-Hard-Limit Upload-Stopp für Club-/Team-Admins.
  * - #25: Hinweis auf aktiven Lesemodus bei archivierten Teams.
  */
-export function SystemBanner({ club, team, onClubSpeicherOeffnen }: SystemBannerProps) {
+export function SystemBanner({
+  club,
+  team,
+  maintenance,
+  istSysadmin = false,
+  onClubSpeicherOeffnen,
+  onSystemOeffnen,
+}: SystemBannerProps) {
   const istAdmin =
     club?.clubRolle === 'CLUB_ADMIN' || team?.effektiveTeamRolle === 'TEAM_ADMIN';
 
+  const zeigeWartungsHinweis = Boolean(istSysadmin && maintenance?.aktiv);
   const zeigeSpeicherWarnung =
     Boolean(istAdmin && club && (club.speicher.softLimitErreicht || club.speicher.hardLimitErreicht));
   const zeigeArchivHinweis = team?.status === 'ARCHIVED';
 
-  if (!zeigeSpeicherWarnung && !zeigeArchivHinweis) return null;
+  if (!zeigeWartungsHinweis && !zeigeSpeicherWarnung && !zeigeArchivHinweis) return null;
 
   return (
     <div className="border-b border-sl-border bg-sl-surface">
       <div className="mx-auto flex max-w-[1440px] flex-col divide-y divide-sl-border px-4 sm:px-6">
+        {zeigeWartungsHinweis && maintenance && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs"
+          >
+            <div className="flex items-center gap-2.5">
+              <Wrench className="h-4 w-4 shrink-0 text-sl-warning-text" aria-hidden="true" />
+              <span className="text-sl-primary">
+                <strong className="font-semibold text-sl-warning-text">
+                  Wartungsmodus aktiv:
+                </strong>{' '}
+                Reguläre Nutzer erhalten HTTP 503.{' '}
+                {maintenance.nachricht ? `Nachricht: „${maintenance.nachricht}“` : ''}
+              </span>
+            </div>
+            {onSystemOeffnen && (
+              <button
+                type="button"
+                onClick={onSystemOeffnen}
+                className="text-xs font-medium text-sl-accent hover:text-sl-accent-hover whitespace-nowrap"
+              >
+                Wartung verwalten
+              </button>
+            )}
+          </div>
+        )}
+
         {zeigeSpeicherWarnung && club && (
           <div
             role="status"

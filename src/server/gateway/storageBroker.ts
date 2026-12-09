@@ -8,7 +8,7 @@ import {
   type StorageMultipartPartRef,
   type StorageProviderAdapter,
 } from '../../sdk/plugin.ts';
-import type { ClubKontext, TeamKontext } from '../../shared/types.ts';
+import type { BenutzerKonto, ClubKontext, TeamKontext } from '../../shared/types.ts';
 import type { CoreServerConfig } from '../config.ts';
 import type { CoreRepository } from '../db/coreRepository.ts';
 
@@ -131,6 +131,57 @@ export function normalisiereUndPruefeStorageKey(params: {
       403,
       'INVALID_STORAGE_INPUT',
       'Zugriff außerhalb des Plugin-Präfixes verweigert.'
+    );
+  }
+  return { prefix, key };
+}
+
+export function ermittleUserStoragePrefix(params: {
+  userUuid: string;
+  pluginId: string;
+  storagePrefix?: string;
+}): string {
+  const user = params.userUuid.trim();
+  const plugin = params.pluginId.trim();
+  if (!/^[a-zA-Z0-9_-]+$/.test(user)) {
+    throw new StoragePolicyError(400, 'INVALID_STORAGE_INPUT', 'Ungültige Benutzer-ID.');
+  }
+  if (!/^[a-z0-9-]+$/.test(plugin)) {
+    throw new StoragePolicyError(400, 'INVALID_STORAGE_INPUT', 'Ungültige Plugin-ID.');
+  }
+  const rawPluginPrefix = (params.storagePrefix ?? `plugins/${plugin}`).replace(/^\/+|\/+$/g, '');
+  if (!rawPluginPrefix || rawPluginPrefix.includes('..') || rawPluginPrefix.includes('\\')) {
+    throw new StoragePolicyError(400, 'INVALID_STORAGE_INPUT', 'Ungültiges Plugin-Storage-Präfix.');
+  }
+  return `users/${user}/${rawPluginPrefix}/`;
+}
+
+export function normalisiereUndPruefeUserStorageKey(params: {
+  userUuid: string;
+  pluginId: string;
+  storagePrefix?: string;
+  objectPath: string;
+}): { prefix: string; key: string } {
+  const prefix = ermittleUserStoragePrefix(params);
+  const roh = params.objectPath.trim().replace(/^\/+/, '');
+  if (!roh || roh.includes('\\') || /[\u0000-\u001f]/.test(roh)) {
+    throw new StoragePolicyError(400, 'INVALID_STORAGE_INPUT', 'Ungültiger Objektpfad.');
+  }
+  const ohnePrefix = roh.startsWith(prefix) ? roh.slice(prefix.length) : roh;
+  const segmente = ohnePrefix.split('/').filter((s) => s.length > 0);
+  if (segmente.length === 0 || segmente.some((s) => s === '.' || s === '..')) {
+    throw new StoragePolicyError(
+      400,
+      'INVALID_STORAGE_INPUT',
+      'Objektpfad enthält ungültige Pfadsegmente.'
+    );
+  }
+  const key = `${prefix}${segmente.join('/')}`;
+  if (!key.startsWith(prefix)) {
+    throw new StoragePolicyError(
+      403,
+      'INVALID_STORAGE_INPUT',
+      'Zugriff außerhalb des Benutzer-Plugin-Präfixes verweigert.'
     );
   }
   return { prefix, key };
@@ -438,6 +489,179 @@ export class StorageBroker {
         });
         if (typeof estimatedBytes === 'number' && estimatedBytes > 0) {
           await this.repo.passeClubSpeicherVerbrauchAn(aktuellerClub.id, -Math.floor(estimatedBytes));
+        }
+      },
+    };
+  }
+
+  private async pruefeUserSchreibBerechtigung(params: {
+    userUuid: string;
+    additionalBytes?: number;
+  }): Promise<BenutzerKonto> {
+    const gefunden = await this.repo.findeBenutzerNachUuid(params.userUuid);
+    if (!gefunden || gefunden.konto.accountStatus !== 'ACTIVE') {
+      throw new StoragePolicyError(404, 'INVALID_STORAGE_INPUT', 'Benutzerkonto nicht gefunden oder gesperrt.');
+    }
+    const speicher = gefunden.konto.speicher;
+    const extra = Math.max(0, Math.floor(params.additionalBytes ?? 0));
+    if (speicher && speicher.quotaBytes !== null) {
+      if (speicher.quotaBytes === 0) {
+        throw new StoragePolicyError(
+          413,
+          'STORAGE_QUOTA_EXCEEDED',
+          'Persönlicher Datei-Speicher ist für dieses Konto nicht freigegeben (0 MB Kontingent).'
+        );
+      }
+      if (speicher.hardLimitErreicht || speicher.usedBytes + extra > speicher.quotaBytes) {
+        throw new StoragePolicyError(
+          413,
+          'STORAGE_QUOTA_EXCEEDED',
+          'Persönliches Speicherlimit erreicht (100 % Upload-Stopp). Lese- und Analysefunktionen bleiben verfügbar.'
+        );
+      }
+    }
+    return gefunden.konto;
+  }
+
+  /**
+   * Persönlicher Benutzer-Storage-Scope (`storage:user-rw`, #31) mit eigenem Quota- & Node-Enforcement.
+   */
+  erstelleUserPluginScope(params: {
+    user: BenutzerKonto;
+    manifest: PluginManifest;
+  }): PluginStorageScope {
+    const prefix = ermittleUserStoragePrefix({
+      userUuid: params.user.uuid,
+      pluginId: params.manifest.id,
+      storagePrefix: params.manifest.storagePrefix,
+    });
+
+    const resolveKey = (objectPath: string) =>
+      normalisiereUndPruefeUserStorageKey({
+        userUuid: params.user.uuid,
+        pluginId: params.manifest.id,
+        storagePrefix: params.manifest.storagePrefix,
+        objectPath,
+      }).key;
+
+    const holeUserNodeId = async (): Promise<string> => {
+      const aktuell = await this.repo.findeBenutzerNachUuid(params.user.uuid);
+      return aktuell?.konto.speicher?.nodeId ?? params.user.speicher?.nodeId ?? 'default';
+    };
+
+    return {
+      prefix,
+      getSignedUploadUrl: async ({ objectPath, contentType, fileSizeBytes, expiresInSeconds }) => {
+        const adapter = this.holeAktivenAdapter();
+        const meta = validiereUploadMetadaten({
+          contentType,
+          fileSizeBytes,
+          maxUploadBytes: this.config.maxUploadBytes,
+        });
+        const user = await this.pruefeUserSchreibBerechtigung({
+          userUuid: params.user.uuid,
+          additionalBytes: meta.fileSizeBytes,
+        });
+        const key = resolveKey(objectPath);
+        const ergebnis = await adapter.presignUpload({
+          nodeId: user.speicher?.nodeId ?? 'default',
+          key,
+          contentType: meta.contentType,
+          expiresInSeconds: clampAblaufzeit(expiresInSeconds),
+        });
+        if (meta.fileSizeBytes > 0) {
+          await this.repo.passeUserSpeicherVerbrauchAn(user.uuid, meta.fileSizeBytes);
+        }
+        return ergebnis;
+      },
+
+      getSignedDownloadUrl: async ({ objectPath, expiresInSeconds }) => {
+        const adapter = this.holeAktivenAdapter();
+        const nodeId = await holeUserNodeId();
+        const key = resolveKey(objectPath);
+        return adapter.presignDownload({
+          nodeId,
+          key,
+          expiresInSeconds: clampAblaufzeit(expiresInSeconds),
+        });
+      },
+
+      initiateMultipartUpload: async ({ objectPath, contentType, fileSizeBytes }) => {
+        const adapter = this.holeAktivenAdapter();
+        const meta = validiereUploadMetadaten({
+          contentType,
+          fileSizeBytes,
+          maxUploadBytes: this.config.maxUploadBytes,
+        });
+        const user = await this.pruefeUserSchreibBerechtigung({
+          userUuid: params.user.uuid,
+          additionalBytes: meta.fileSizeBytes,
+        });
+        const key = resolveKey(objectPath);
+        const init = await adapter.initiateMultipartUpload({
+          nodeId: user.speicher?.nodeId ?? 'default',
+          key,
+          contentType: meta.contentType,
+        });
+        if (meta.fileSizeBytes > 0) {
+          await this.repo.passeUserSpeicherVerbrauchAn(user.uuid, meta.fileSizeBytes);
+        }
+        return {
+          uploadId: init.uploadId,
+          key: init.key,
+          maxFileSizeBytes: this.config.maxUploadBytes,
+        };
+      },
+
+      getSignedMultipartPartUrl: async ({ objectPath, uploadId, partNumber, expiresInSeconds }) => {
+        const adapter = this.holeAktivenAdapter();
+        if (!uploadId?.trim() || !Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10_000) {
+          throw new StoragePolicyError(400, 'INVALID_STORAGE_INPUT', 'Ungültige Multipart-Parameter.');
+        }
+        const user = await this.pruefeUserSchreibBerechtigung({ userUuid: params.user.uuid });
+        const key = resolveKey(objectPath);
+        return adapter.presignMultipartPart({
+          nodeId: user.speicher?.nodeId ?? 'default',
+          key,
+          uploadId: uploadId.trim(),
+          partNumber,
+          expiresInSeconds: clampAblaufzeit(expiresInSeconds),
+        });
+      },
+
+      completeMultipartUpload: async ({ objectPath, uploadId, parts }) => {
+        const adapter = this.holeAktivenAdapter();
+        if (!uploadId?.trim() || !Array.isArray(parts) || parts.length === 0) {
+          throw new StoragePolicyError(400, 'INVALID_STORAGE_INPUT', 'Multipart-Parts fehlen.');
+        }
+        const user = await this.pruefeUserSchreibBerechtigung({ userUuid: params.user.uuid });
+        const key = resolveKey(objectPath);
+        return adapter.completeMultipartUpload({
+          nodeId: user.speicher?.nodeId ?? 'default',
+          key,
+          uploadId: uploadId.trim(),
+          parts: parts as StorageMultipartPartRef[],
+        });
+      },
+
+      abortMultipartUpload: async ({ objectPath, uploadId }) => {
+        const adapter = this.holeAktivenAdapter();
+        const nodeId = await holeUserNodeId();
+        const key = resolveKey(objectPath);
+        await adapter.abortMultipartUpload({
+          nodeId,
+          key,
+          uploadId: uploadId.trim(),
+        });
+      },
+
+      deleteObject: async (objectPath, estimatedBytes) => {
+        const adapter = this.holeAktivenAdapter();
+        const nodeId = await holeUserNodeId();
+        const key = resolveKey(objectPath);
+        await adapter.deleteObject({ nodeId, key });
+        if (typeof estimatedBytes === 'number' && estimatedBytes > 0) {
+          await this.repo.passeUserSpeicherVerbrauchAn(params.user.uuid, -Math.floor(estimatedBytes));
         }
       },
     };

@@ -1,13 +1,15 @@
 import { Router, type Request, type Response } from 'express';
 import type {
   PluginPublicKontext,
+  PluginStorageScope,
   StorageMultipartPartRef,
 } from '../../sdk/plugin.ts';
 import type { ClubKontext, TeamKontext } from '../../shared/types.ts';
 import type { CoreServerConfig } from '../config.ts';
 import type { CoreRepository } from '../db/coreRepository.ts';
 import { StoragePolicyError, type StorageBroker } from '../gateway/storageBroker.ts';
-import { requireAuth } from '../middleware/auth.ts';
+import { ermittleOptionalenBenutzer, requireAuth } from '../middleware/auth.ts';
+import { erstelleRateLimiter } from '../middleware/rateLimit.ts';
 import type { PluginBackendHost } from '../plugins/backendHost.ts';
 import type { NotificationService } from '../services/notificationService.ts';
 
@@ -72,6 +74,17 @@ export function erstellePluginGatewayRouter(params: {
     }
 
     const scope = storageBroker.erstellePluginScope({ club, team, manifest });
+    return fuehreStorageSubRouteAus({ req, res, subPfad, scope, darfSchreiben });
+  }
+
+  async function fuehreStorageSubRouteAus(params: {
+    req: Request;
+    res: Response;
+    subPfad: string;
+    scope: PluginStorageScope;
+    darfSchreiben: boolean;
+  }): Promise<boolean> {
+    const { req, res, subPfad, scope, darfSchreiben } = params;
     const body = (req.body ?? {}) as Record<string, unknown>;
     const objectPath = typeof body.objectPath === 'string' ? body.objectPath : '';
     const expiresInSeconds =
@@ -477,6 +490,109 @@ export function erstellePluginGatewayRouter(params: {
     res.status(ergebnis.status).json(ergebnis.body);
   };
 
+  // ---- 3b. Persönlicher User-Scope: /api/v2/plugins/:pluginId/me/* (und /users/:userId/*) (#31) ----
+  const handleUserScope = async (req: Request, res: Response) => {
+    const pluginId = String(req.params.pluginId ?? '').trim();
+    const paramUserId = typeof req.params.userId === 'string' ? req.params.userId.trim() : null;
+    const user = req.coreAuth!.user;
+
+    if (paramUserId && paramUserId !== user.uuid) {
+      res.status(403).json({ fehler: 'Zugriff auf den persönlichen Bereich eines anderen Benutzers ist verboten.' });
+      return;
+    }
+
+    const subPfad = normalisiereSubPfad(req.params[0]);
+    const status = await repo.findePlugin(pluginId);
+    if (!status || !status.enabledGlobally) {
+      res.status(status ? 403 : 404).json({ fehler: `Plugin "${pluginId}" ist nicht aktiv.` });
+      return;
+    }
+    if (!status.manifest.navigation.scopes.includes('user')) {
+      res.status(403).json({ fehler: `Plugin "${pluginId}" unterstützt den persönlichen Bereich ("user") nicht.` });
+      return;
+    }
+
+    const aktivFuerUser = await repo.istScopeModulAktiv('user', user.uuid, pluginId);
+    if (!aktivFuerUser) {
+      res.status(403).json({
+        fehler: `Modul "${pluginId}" ist in deinem persönlichen Bereich nicht aktiviert.`,
+      });
+      return;
+    }
+
+    if (subPfad.startsWith('/_storage/')) {
+      const plugin = pluginHost.holePlugin(pluginId);
+      const manifest = plugin?.manifest ?? status.manifest;
+      if (!manifest.permissions.includes('storage:user-rw')) {
+        res.status(403).json({ fehler: `Plugin "${pluginId}" besitzt keine Berechtigung ("storage:user-rw").` });
+        return;
+      }
+      const userScope = storageBroker.erstelleUserPluginScope({ user, manifest });
+      await fuehreStorageSubRouteAus({
+        req,
+        res,
+        subPfad,
+        scope: userScope,
+        darfSchreiben: true,
+      });
+      return;
+    }
+
+    if (
+      await handleNotificationSubRoute({
+        req,
+        res,
+        subPfad,
+        pluginId,
+      })
+    ) {
+      return;
+    }
+
+    const plugin = pluginHost.holePlugin(pluginId);
+    if (!plugin?.handleRequest) {
+      res.status(501).json({ fehler: 'Plugin stellt keinen Backend-Handler für den persönlichen Bereich bereit.' });
+      return;
+    }
+
+    const ctx = pluginHost.erstelleKontext({
+      plugin,
+      approvedCapabilities: status.approvedCapabilities,
+      user,
+      activeScope: { type: 'user', id: user.uuid },
+      club: null,
+      team: null,
+      clubRolle: null,
+      effektiveTeamRolle: null,
+      userGroups: [],
+    });
+
+    const ergebnis = await plugin.handleRequest(
+      {
+        method: req.method,
+        path: subPfad,
+        scope: 'user',
+        params: { pluginId, userUuid: user.uuid },
+        query: req.query as Record<string, unknown>,
+        body: req.body,
+      },
+      ctx
+    );
+    res.status(ergebnis.status).json(ergebnis.body);
+  };
+
+  protectedRouter.all('/:pluginId/me', auth, (req, res, next) => {
+    handleUserScope(req, res).catch(next);
+  });
+  protectedRouter.all('/:pluginId/me/*', auth, (req, res, next) => {
+    handleUserScope(req, res).catch(next);
+  });
+  protectedRouter.all('/:pluginId/users/:userId', auth, (req, res, next) => {
+    handleUserScope(req, res).catch(next);
+  });
+  protectedRouter.all('/:pluginId/users/:userId/*', auth, (req, res, next) => {
+    handleUserScope(req, res).catch(next);
+  });
   protectedRouter.all('/:pluginId/teams/:teamId', auth, (req, res, next) => {
     handleTeamScope(req, res).catch(next);
   });
@@ -496,7 +612,13 @@ export function erstellePluginGatewayRouter(params: {
     handleSystemScope(req, res).catch(next);
   });
 
-  // ---- 4. Öffentliche Share-Links: /api/v2/public/plugins/:pluginId/* ----
+  // ---- 4. Öffentliche Share-Links & Sysadmin-freigegebene öffentliche Plugin-Routen (#33) ----
+  const publicRateLimit = erstelleRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 120,
+    fehlerText: 'Zu viele öffentliche Anfragen. Bitte kurz warten.',
+  });
+
   const handlePublic = async (req: Request, res: Response) => {
     const pluginId = String(req.params.pluginId ?? '').trim();
     const subPfad = normalisiereSubPfad(req.params[0]);
@@ -507,22 +629,74 @@ export function erstellePluginGatewayRouter(params: {
       res.status(404).json({ fehler: `Plugin "${pluginId}" nicht gefunden.` });
       return;
     }
-    if (!status.enabledGlobally || !plugin.manifest.permissions.includes('share:public-links')) {
-      res.status(403).json({ fehler: 'Öffentliche Share-Links sind für dieses Plugin nicht erlaubt.' });
+
+    const hatShareLinks = plugin.manifest.permissions.includes('share:public-links');
+    const hatFreigegebenePublicRoutes =
+      plugin.manifest.permissions.includes('public:routes') &&
+      status.approvedCapabilities.includes('public:routes');
+
+    if (!status.enabledGlobally || (!hatShareLinks && !hatFreigegebenePublicRoutes)) {
+      res.status(403).json({
+        fehler: 'Öffentliche Endpunkte sind für dieses Plugin nicht freigegeben.',
+      });
       return;
     }
     if (!plugin.handlePublicRequest) {
-      res.status(501).json({ fehler: 'Plugin stellt keinen öffentlichen Share-Handler bereit.' });
+      res.status(501).json({ fehler: 'Plugin stellt keinen öffentlichen Handler bereit.' });
+      return;
+    }
+
+    const viewer = await ermittleOptionalenBenutzer(req, repo, config);
+
+    // Unauthentifizierte public:routes-Aufrufe sind strikt schreibgeschützt (Read-Only)
+    if (!hatShareLinks && istSchreibMethode(req.method) && !viewer) {
+      res.status(405).json({
+        fehler: 'Öffentliche Gast-Routen erlauben ohne Anmeldung ausschließlich Lesezugriffe.',
+      });
       return;
     }
 
     const dbScope = pluginHost.erstelleDbScope(pluginId);
-    const hatStorageLeserecht = plugin.manifest.permissions.includes('storage:team-rw');
+    const hatTeamStorage = plugin.manifest.permissions.includes('storage:team-rw');
+    const hatUserStorage = plugin.manifest.permissions.includes('storage:user-rw');
 
     const publicCtx: PluginPublicKontext = {
       pluginId,
       manifest: plugin.manifest,
-      ...(hatStorageLeserecht
+      isPublicRoute: hatFreigegebenePublicRoutes,
+      viewer,
+      ...(hatFreigegebenePublicRoutes
+        ? {
+            findUserByUsername: async (username: string) => {
+              const gefunden = await repo.findeBenutzerNachBenutzername(username);
+              if (!gefunden || gefunden.konto.accountStatus !== 'ACTIVE') return null;
+              const vis = gefunden.konto.profileVisibility ?? 'private';
+              const istEigenesProfil = viewer?.uuid === gefunden.konto.uuid;
+              if (vis === 'private' && !istEigenesProfil) return null;
+              if (vis === 'authenticated' && !viewer) return null;
+              return {
+                uuid: gefunden.konto.uuid,
+                benutzername: gefunden.konto.benutzername,
+                vollerName: gefunden.konto.vollerName,
+                profileVisibility: vis,
+                metadata: gefunden.konto.metadata,
+              };
+            },
+            listProfileTabs: async () => {
+              const alle = await repo.listeInstalliertePlugins();
+              const tabs: Array<{ pluginId: string; tab: NonNullable<typeof plugin.manifest.profileTabs>[number] }> = [];
+              for (const p of alle) {
+                if (!p.enabledGlobally) continue;
+                if (!p.manifest.permissions.includes('ui:profile-tab')) continue;
+                for (const tab of p.manifest.profileTabs ?? []) {
+                  tabs.push({ pluginId: p.pluginId, tab });
+                }
+              }
+              return tabs.sort((a, b) => (a.tab.order ?? 100) - (b.tab.order ?? 100));
+            },
+          }
+        : {}),
+      ...(hatTeamStorage
         ? {
             getSignedDownloadUrlForTeam: async ({ teamId, objectPath, expiresInSeconds }) => {
               const team = await repo.findeTeamNachId(teamId);
@@ -532,6 +706,21 @@ export function erstellePluginGatewayRouter(params: {
               const scope = storageBroker.erstellePluginScope({
                 club,
                 team,
+                manifest: plugin.manifest,
+              });
+              return scope.getSignedDownloadUrl({ objectPath, expiresInSeconds });
+            },
+          }
+        : {}),
+      ...(hatUserStorage
+        ? {
+            getSignedDownloadUrlForUser: async ({ userUuid, objectPath, expiresInSeconds }) => {
+              const gefunden = await repo.findeBenutzerNachUuid(userUuid);
+              if (!gefunden || gefunden.konto.accountStatus !== 'ACTIVE') {
+                throw new Error('Ziel-Benutzer nicht gefunden.');
+              }
+              const scope = storageBroker.erstelleUserPluginScope({
+                user: gefunden.konto,
                 manifest: plugin.manifest,
               });
               return scope.getSignedDownloadUrl({ objectPath, expiresInSeconds });
@@ -553,10 +742,10 @@ export function erstellePluginGatewayRouter(params: {
     res.status(ergebnis.status).json(ergebnis.body);
   };
 
-  publicRouter.all('/:pluginId', (req, res, next) => {
+  publicRouter.all('/:pluginId', publicRateLimit, (req, res, next) => {
     handlePublic(req, res).catch(next);
   });
-  publicRouter.all('/:pluginId/*', (req, res, next) => {
+  publicRouter.all('/:pluginId/*', publicRateLimit, (req, res, next) => {
     handlePublic(req, res).catch(next);
   });
 

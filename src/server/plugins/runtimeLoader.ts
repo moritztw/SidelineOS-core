@@ -167,7 +167,7 @@ export class PluginRuntimeLoader {
         continue;
       }
       try {
-        const ok = await this.ladeBackendPlugin(eintrag.pluginId, eintrag.version);
+        const ok = await this.ladeBackendPlugin(eintrag.pluginId, eintrag.activeInstallDir);
         if (ok) geladen.push(eintrag.pluginId);
         if (eintrag.lastError) {
           await this.repo.aktualisierePluginStatus(eintrag.pluginId, { lastError: null });
@@ -198,14 +198,21 @@ export class PluginRuntimeLoader {
     const bundles: RuntimePluginClientEintrag[] = [];
     for (const eintrag of installierte) {
       if (!eintrag.enabledGlobally) continue;
-      if (
-        optionen.nurPublicShare &&
-        !eintrag.manifest.permissions.includes('share:public-links')
-      ) {
-        continue;
+      if (optionen.nurPublicShare) {
+        const hatPublicShare = eintrag.manifest.permissions.includes('share:public-links');
+        const hatOeffentlicheRouten =
+          eintrag.manifest.permissions.includes('public:routes') &&
+          eintrag.approvedCapabilities.includes('public:routes');
+        const hatProfilTab =
+          eintrag.manifest.permissions.includes('ui:profile-tab') &&
+          Array.isArray(eintrag.manifest.profileTabs) &&
+          eintrag.manifest.profileTabs.length > 0;
+        if (!hatPublicShare && !hatOeffentlicheRouten && !hatProfilTab) {
+          continue;
+        }
       }
 
-      const info = await this.pruefeBundleDateien(eintrag.pluginId, eintrag.version);
+      const info = await this.pruefeBundleDateien(eintrag.pluginId, eintrag.activeInstallDir);
       if (!info?.clientEntryRel) continue;
 
       const baseUrl = `/api/v2/plugins/runtime/bundles/${encodeURIComponent(

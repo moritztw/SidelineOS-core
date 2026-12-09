@@ -3,7 +3,13 @@ set -euo pipefail
 
 # ==============================================================================
 # SidelineOS-Core Update-Skript für Proxmox-LXC / systemd (inkl. PostgreSQL-Backup)
-# Nutzung: sudo bash deploy/lxc/update-core.sh [optionaler-git-tag-oder-branch]
+# 2-Stufen-Bootstrap: Lädt vor dem eigentlichen Update zuerst die neue
+# `deploy/lxc/update-core.sh` aus dem Ziel-Ref, validiert sie mit `bash -n`
+# und führt anschließend die neue Skript-Version per `exec` aus.
+#
+# Nutzung:
+#   sudo bash deploy/lxc/update-core.sh [optionaler-git-tag-oder-branch]
+#   sudo bash deploy/lxc/update-core.sh --target-ref v0.3.0
 # ==============================================================================
 
 if [[ "${EUID}" -ne 0 ]]; then
@@ -16,7 +22,48 @@ APP_USER="${APP_USER:-sidelineos}"
 DB_NAME="${DB_NAME:-sidelineos}"
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/sidelineos}"
 ALLOW_PGLITE_LXC="${ALLOW_PGLITE_LXC:-}"
-TARGET_REF="${1:-}"
+
+REEXECED="false"
+CLEANUP_SCRIPT=""
+TARGET_REF=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --reexeced)
+      REEXECED="true"
+      shift
+      ;;
+    --cleanup-script)
+      CLEANUP_SCRIPT="${2:-}"
+      shift 2
+      ;;
+    --target-ref)
+      TARGET_REF="${2:-}"
+      shift 2
+      ;;
+    -*)
+      echo "Fehler: Unbekannte Option '$1'." >&2
+      exit 1
+      ;;
+    *)
+      if [[ -z "${TARGET_REF}" ]]; then
+        TARGET_REF="$1"
+      fi
+      shift
+      ;;
+  esac
+done
+
+if [[ -n "${CLEANUP_SCRIPT}" && -f "${CLEANUP_SCRIPT}" ]]; then
+  trap 'rm -f -- "${CLEANUP_SCRIPT}"' EXIT
+fi
+
+if [[ -n "${TARGET_REF}" ]]; then
+  if [[ ! "${TARGET_REF}" =~ ^(v?[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?|main|dev)$ ]]; then
+    echo "Fehler: Ungültige Ziel-Ref '${TARGET_REF}' (erlaubt: SemVer-Tags wie v0.3.0 sowie main oder dev)." >&2
+    exit 1
+  fi
+fi
 
 if [[ ! -f "${APP_DIR}/package.json" ]]; then
   echo "Fehler: ${APP_DIR}/package.json nicht gefunden." >&2
@@ -26,6 +73,52 @@ fi
 if [[ ! -f "${APP_DIR}/.env" ]]; then
   echo "Fehler: ${APP_DIR}/.env nicht gefunden. Abbruch zum Schutz bestehender Daten." >&2
   exit 1
+fi
+
+# ------------------------------------------------------------------------------
+# Stufe 1 (2-Stufen-Bootstrap): Zuerst die aktuelle update-core.sh aus dem Ziel-Ref
+# laden, per `bash -n` prüfen und via `exec` starten.
+# ------------------------------------------------------------------------------
+if [[ "${REEXECED}" != "true" && -d "${APP_DIR}/.git" ]]; then
+  echo "==> [0/5] 2-Stufen-Bootstrap: Lade neue update-core.sh aus Ziel-Ref..."
+  su -s /bin/bash "${APP_USER}" -c "cd '${APP_DIR}' && git fetch --tags --prune origin"
+
+  BOOTSTRAP_REF=""
+  if [[ -n "${TARGET_REF}" ]]; then
+    if su -s /bin/bash "${APP_USER}" -c "cd '${APP_DIR}' && git rev-parse --verify --quiet 'refs/remotes/origin/${TARGET_REF}' >/dev/null"; then
+      BOOTSTRAP_REF="origin/${TARGET_REF}"
+    elif su -s /bin/bash "${APP_USER}" -c "cd '${APP_DIR}' && git rev-parse --verify --quiet 'refs/tags/${TARGET_REF}' >/dev/null"; then
+      BOOTSTRAP_REF="refs/tags/${TARGET_REF}"
+    else
+      BOOTSTRAP_REF="${TARGET_REF}"
+    fi
+  else
+    CURRENT_BRANCH="$(su -s /bin/bash "${APP_USER}" -c "cd '${APP_DIR}' && git symbolic-ref --short HEAD 2>/dev/null" || true)"
+    if [[ -n "${CURRENT_BRANCH}" ]] && su -s /bin/bash "${APP_USER}" -c "cd '${APP_DIR}' && git rev-parse --verify --quiet 'refs/remotes/origin/${CURRENT_BRANCH}' >/dev/null"; then
+      BOOTSTRAP_REF="origin/${CURRENT_BRANCH}"
+    fi
+  fi
+
+  if [[ -n "${BOOTSTRAP_REF}" ]]; then
+    TMP_UPDATER="$(mktemp /tmp/sidelineos-update-core.XXXXXX.sh)"
+    chmod 700 "${TMP_UPDATER}"
+    if su -s /bin/bash "${APP_USER}" -c "cd '${APP_DIR}' && git show '${BOOTSTRAP_REF}:deploy/lxc/update-core.sh'" > "${TMP_UPDATER}" 2>/dev/null && [[ -s "${TMP_UPDATER}" ]]; then
+      if ! bash -n "${TMP_UPDATER}"; then
+        rm -f -- "${TMP_UPDATER}"
+        echo "Fehler: Geladene update-core.sh aus '${BOOTSTRAP_REF}' enthält Syntaxfehler. Abbruch!" >&2
+        exit 1
+      fi
+      echo "    Neue update-core.sh aus '${BOOTSTRAP_REF}' validiert – starte Stufe 2..."
+      if [[ -n "${TARGET_REF}" ]]; then
+        exec bash "${TMP_UPDATER}" --reexeced --cleanup-script "${TMP_UPDATER}" --target-ref "${TARGET_REF}"
+      else
+        exec bash "${TMP_UPDATER}" --reexeced --cleanup-script "${TMP_UPDATER}"
+      fi
+    else
+      rm -f -- "${TMP_UPDATER}"
+      echo "    Hinweis: deploy/lxc/update-core.sh in '${BOOTSTRAP_REF}' nicht gefunden – fahre mit lokalem Skript fort."
+    fi
+  fi
 fi
 
 # Werte aus .env sicher auslesen (ohne Shell-Code auszuführen)
@@ -89,7 +182,7 @@ else
   fi
 fi
 
-mkdir -p "${APP_DIR}/.sidelineos-data/plugins" "${PGLITE_DIR}"
+mkdir -p "${APP_DIR}/.sidelineos-data/plugins" "${APP_DIR}/.sidelineos-data/maintenance" "${PGLITE_DIR}"
 chown -R "${APP_USER}:${APP_USER}" "${APP_DIR}/.sidelineos-data" "${PGLITE_DIR}"
 
 BACKUP_FILE=""
@@ -119,7 +212,12 @@ fi
 echo "==> [2/5] Quellcode aktualisieren..."
 if [[ -d "${APP_DIR}/.git" ]]; then
   if [[ -n "${TARGET_REF}" ]]; then
-    su -s /bin/bash "${APP_USER}" -c "cd '${APP_DIR}' && git fetch --tags --prune && git checkout '${TARGET_REF}'"
+    su -s /bin/bash "${APP_USER}" -c "cd '${APP_DIR}' && git fetch --tags --prune origin"
+    if su -s /bin/bash "${APP_USER}" -c "cd '${APP_DIR}' && git rev-parse --verify --quiet 'refs/remotes/origin/${TARGET_REF}' >/dev/null"; then
+      su -s /bin/bash "${APP_USER}" -c "cd '${APP_DIR}' && git checkout -B '${TARGET_REF}' 'origin/${TARGET_REF}'"
+    else
+      su -s /bin/bash "${APP_USER}" -c "cd '${APP_DIR}' && git checkout '${TARGET_REF}'"
+    fi
   else
     su -s /bin/bash "${APP_USER}" -c "cd '${APP_DIR}' && git pull --ff-only"
   fi
@@ -163,6 +261,12 @@ su -s /bin/bash "${APP_USER}" -c "cd '${APP_DIR}' && npm ci && npm run build && 
 
 echo "==> [4/5] Service-Unit prüfen & neu starten (inkl. automatischer DB-Migrationen)..."
 cp "${APP_DIR}/deploy/lxc/sidelineos-core.service" /etc/systemd/system/sidelineos-core.service
+if [[ -f /etc/systemd/system/sidelineos-core-updater.service && -f "${APP_DIR}/deploy/lxc/sidelineos-core-updater.service" ]]; then
+  cp "${APP_DIR}/deploy/lxc/sidelineos-core-updater.service" /etc/systemd/system/sidelineos-core-updater.service
+fi
+if [[ -f /etc/systemd/system/sidelineos-core-updater.path && -f "${APP_DIR}/deploy/lxc/sidelineos-core-updater.path" ]]; then
+  cp "${APP_DIR}/deploy/lxc/sidelineos-core-updater.path" /etc/systemd/system/sidelineos-core-updater.path
+fi
 systemctl daemon-reload
 systemctl restart sidelineos-core
 

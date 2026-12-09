@@ -1,8 +1,10 @@
 import { useState, type FormEvent } from 'react';
+import { HardDrive, Shield } from 'lucide-react';
 import { STANDARD_THEME_REF, type VerfuegbaresThemeEintrag } from '../../shared/theme.ts';
-import type { BenutzerKonto } from '../../shared/types.ts';
+import type { BenutzerKonto, ProfilSichtbarkeit } from '../../shared/types.ts';
 import { CoreApiError, coreApi } from '../apiClient.ts';
 import { useI18n } from '../i18n/I18nContext.tsx';
+import { formatiereBytes } from '../layout/SystemBanner.tsx';
 import { ThemeGallery } from '../theme/ThemeGallery.tsx';
 
 interface AccountPanelProps {
@@ -18,7 +20,8 @@ interface AccountPanelProps {
 
 /**
  * Persönliches Konto (`/settings/account/profile` & `/settings/account/security`):
- * Schlanke Core-Basis mit visueller Theme-Galerie und Live-Vorschau (#23).
+ * Schlanke Core-Basis mit visueller Theme-Galerie, Datenschutz-Sichtbarkeit (#33)
+ * und Anzeige des persönlichen Speicherpools (#31).
  */
 export function AccountPanel({
   subRoute,
@@ -34,6 +37,9 @@ export function AccountPanel({
   const [vollerName, setVollerName] = useState(user.vollerName);
   const [email, setEmail] = useState(user.email);
   const [sprache, setSprache] = useState<'de' | 'en'>(user.preferredLocale);
+  const [sichtbarkeit, setSichtbarkeit] = useState<ProfilSichtbarkeit>(
+    user.profileVisibility ?? 'private'
+  );
   const [themeRef, setThemeRef] = useState<string>(user.preferredTheme ?? '');
   const [speichertProfil, setSpeichertProfil] = useState(false);
   const [profilMeldung, setProfilMeldung] = useState<string | null>(null);
@@ -73,10 +79,11 @@ export function AccountPanel({
         email,
         preferredLocale: sprache,
         preferredTheme: themeRef ? themeRef : null,
+        profileVisibility: sichtbarkeit,
       });
       setLocale(res.user.preferredLocale);
       onProfilAktualisiert(res.user);
-      setProfilMeldung('Profil und Darstellung wurden gespeichert.');
+      setProfilMeldung('Profil, Datenschutz und Darstellung wurden gespeichert.');
     } catch (err) {
       setProfilFehler(err instanceof CoreApiError ? err.message : 'Speichern fehlgeschlagen.');
     } finally {
@@ -157,7 +164,7 @@ export function AccountPanel({
       <header className="border-b border-sl-border pb-4">
         <h1 className="font-display text-lg text-sl-heading">Profil & Darstellung</h1>
         <p className="mt-1 text-xs text-sl-muted">
-          Persönliche Kontodaten, Sprache und visuelles Theme mit Live-Vorschau.
+          Persönliche Kontodaten, Datenschutz-Sichtbarkeit, Speicherpool und visuelles Theme.
         </p>
       </header>
 
@@ -187,18 +194,75 @@ export function AccountPanel({
             </label>
           </div>
 
-          <label className="block max-w-xs space-y-1 text-xs text-sl-muted">
-            <span>Sprache</span>
-            <select
-              value={sprache}
-              onChange={(e) => setSprache(e.target.value === 'en' ? 'en' : 'de')}
-              className="sl-input w-full px-3 py-2 text-xs"
-            >
-              <option value="de">Deutsch</option>
-              <option value="en">English</option>
-            </select>
-          </label>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <label className="block space-y-1 text-xs text-sl-muted">
+              <span>Sprache</span>
+              <select
+                value={sprache}
+                onChange={(e) => setSprache(e.target.value === 'en' ? 'en' : 'de')}
+                className="sl-input w-full px-3 py-2 text-xs"
+              >
+                <option value="de">Deutsch</option>
+                <option value="en">English</option>
+              </select>
+            </label>
+
+            <label className="block space-y-1 text-xs text-sl-muted">
+              <span className="inline-flex items-center gap-1.5">
+                <Shield className="h-3.5 w-3.5 text-sl-accent" aria-hidden="true" />
+                <span>Profil-Sichtbarkeit (für Social-Plugins)</span>
+              </span>
+              <select
+                value={sichtbarkeit}
+                onChange={(e) => setSichtbarkeit(e.target.value as ProfilSichtbarkeit)}
+                className="sl-input w-full px-3 py-2 text-xs"
+              >
+                <option value="private">Privat (Standard — nur du selbst)</option>
+                <option value="authenticated">Nur angemeldete Nutzer</option>
+                <option value="public">Öffentlich (ohne Login sichtbar)</option>
+              </select>
+            </label>
+          </div>
+
+          <p className="text-[11px] leading-relaxed text-sl-subtle">
+            Öffentliche Profil-Plugins respektieren diese Freigabe automatisch. E-Mail-Adressen
+            werden auf öffentlichen Routen niemals ausgegeben.
+          </p>
         </div>
+
+        {/* Persönlicher Speicherpool (#31) */}
+        {user.speicher && (
+          <div className="sl-panel space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <HardDrive className="h-4 w-4 text-sl-accent" aria-hidden="true" />
+                <h2 className="text-sm font-semibold text-sl-heading">
+                  Persönlicher Speicherpool („Mein Bereich“)
+                </h2>
+              </div>
+              <span className="font-mono text-xs text-sl-primary tabular-nums">
+                {formatiereBytes(user.speicher.usedBytes)} /{' '}
+                {user.speicher.quotaBytes === null
+                  ? 'Unbegrenzt'
+                  : formatiereBytes(user.speicher.quotaBytes)}
+              </span>
+            </div>
+            {user.speicher.quotaBytes === 0 ? (
+              <p className="text-xs text-sl-muted">
+                Dein persönliches Dateikontingent beträgt aktuell <span className="font-mono">0 B</span>{' '}
+                (Uploads im persönlichen Bereich sind deaktiviert). Dein System-Administrator kann
+                bei Bedarf Speicher freigeben.
+              </p>
+            ) : (
+              <p className="text-xs text-sl-muted">
+                Node: <span className="font-mono">{user.speicher.nodeId}</span>
+                {user.speicher.auslastungProzent !== null
+                  ? ` · Auslastung: ${user.speicher.auslastungProzent} %`
+                  : ''}
+              </p>
+            )}
+          </div>
+        )}
 
         <div className="sl-panel space-y-4">
           <div>

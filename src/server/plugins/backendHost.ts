@@ -11,6 +11,7 @@ import type {
   SidelineBackendPlugin,
 } from '../../sdk/plugin.ts';
 import type {
+  ActiveScope,
   BenutzerKonto,
   ClubKontext,
   ClubRolle,
@@ -150,6 +151,7 @@ export class PluginBackendHost {
     plugin: SidelineBackendPlugin;
     approvedCapabilities: PrivilegiertePluginPermission[];
     user: BenutzerKonto;
+    activeScope?: ActiveScope;
     club: ClubKontext | null;
     team: TeamKontext | null;
     clubRolle: ClubRolle | null;
@@ -162,15 +164,28 @@ export class PluginBackendHost {
     const hasApproved = (cap: PrivilegiertePluginPermission): boolean =>
       permissions.has(cap) && approved.has(cap);
 
+    const activeScope: ActiveScope =
+      params.activeScope ??
+      (params.team
+        ? { type: 'team', id: params.team.id }
+        : params.club
+          ? { type: 'club', id: params.club.id }
+          : { type: 'user', id: params.user.uuid });
+
     const storage =
-      params.club &&
-      ((params.team && permissions.has('storage:team-rw')) || permissions.has('storage:club-rw'))
-        ? this.storageBroker.erstellePluginScope({
-            club: params.club,
-            team: params.team,
+      activeScope.type === 'user' && permissions.has('storage:user-rw')
+        ? this.storageBroker.erstelleUserPluginScope({
+            user: params.user,
             manifest: params.plugin.manifest,
           })
-        : undefined;
+        : params.club &&
+            ((params.team && permissions.has('storage:team-rw')) || permissions.has('storage:club-rw'))
+          ? this.storageBroker.erstellePluginScope({
+              club: params.club,
+              team: params.team,
+              manifest: params.plugin.manifest,
+            })
+          : undefined;
 
     const notifications =
       this.notificationBridge && permissions.has('notifications:send')
@@ -208,6 +223,7 @@ export class PluginBackendHost {
       ...(Object.keys(coreAdmin).length > 0 ? { coreAdmin } : {}),
       user: params.user,
       locale: params.user.preferredLocale ?? 'de',
+      activeScope,
       club: params.club,
       team: params.team,
       isReadOnly: params.team?.status === 'ARCHIVED',
@@ -422,8 +438,10 @@ export class PluginBackendHost {
           (await this.repo.listeInstalliertePlugins()).map((p) => ({
             pluginId: p.pluginId,
             version: p.version,
+            previousVersion: p.previousVersion,
             enabledGlobally: p.enabledGlobally,
             approvedCapabilities: p.approvedCapabilities,
+            pendingCapabilities: p.pendingCapabilities,
             manifest: p.manifest,
             lastError: p.lastError,
           })),
@@ -448,6 +466,14 @@ export class PluginBackendHost {
           const res = await this.archiveInstaller.installiereAusUrl(archiveUrl);
           return { pluginId: res.pluginId, version: res.version };
         },
+        upgradePlugin: async (pluginId, source) => {
+          if (!this.archiveInstaller) throw new Error('Archiv-Installer nicht initialisiert.');
+          return this.archiveInstaller.upgradePlugin(pluginId, source);
+        },
+        rollbackPlugin: async (pluginId) => {
+          if (!this.archiveInstaller) throw new Error('Archiv-Installer nicht initialisiert.');
+          return this.archiveInstaller.rollbackPlugin(pluginId);
+        },
         uninstall: async (pluginId) => {
           if (!this.archiveInstaller) throw new Error('Archiv-Installer nicht initialisiert.');
           return this.archiveInstaller.deinstallierePlugin(pluginId);
@@ -455,7 +481,7 @@ export class PluginBackendHost {
       };
     }
 
-    // #21 & #24: Quota-API für Sysadmins sowie künftige Abrechnungs-/Billing-Plugins
+    // #21, #24 & #31: Quota-API für Vereine und persönliche Benutzer-Speicherpools
     if (params.hasApproved('core:storage-quota-manage') && (istSysadmin || istClubAdmin)) {
       scope.storageQuota = {
         getClubStorage: async (clubId) => {
@@ -489,15 +515,37 @@ export class PluginBackendHost {
           }
           return this.repo.speichereStandardSpeicherQuota(defaultCfg);
         },
+        getUserStorage: async (userUuid) => {
+          if (!istSysadmin && params.user.uuid !== userUuid) {
+            throw erstelleStatusFehler(403, 'Kein Zugriff auf fremde Benutzer-Speicherdaten.');
+          }
+          return (await this.repo.findeBenutzerNachUuid(userUuid))?.konto.speicher ?? null;
+        },
+        setUserQuota: (userUuid, q) => {
+          if (!istSysadmin) {
+            throw erstelleStatusFehler(403, 'Nur Sysadmins dürfen Benutzer-Quotas ändern.');
+          }
+          return this.repo.setzeUserSpeicherQuota(userUuid, q);
+        },
+        getDefaultUserQuota: () => this.repo.holeStandardUserSpeicherQuota(),
+        setDefaultUserQuota: (defaultCfg) => {
+          if (!istSysadmin) {
+            throw erstelleStatusFehler(403, 'Nur Sysadmins dürfen die Benutzer-Standard-Quota ändern.');
+          }
+          return this.repo.speichereStandardUserSpeicherQuota(defaultCfg);
+        },
       };
     }
 
-    // #22: Multi-Node-Storage-Zuweisung für Storage-Orchestrierung
+    // #22 & #31: Multi-Node-Storage-Zuweisung für Vereine und Benutzer
     if (params.hasApproved('core:storage-nodes-manage') && istSysadmin) {
       scope.storageNodes = {
         getClubNode: async (clubId) =>
           (await this.repo.findeClubNachId(clubId))?.speicher.nodeId ?? null,
         assignClubNode: (clubId, nodeId) => this.repo.setzeClubStorageNode(clubId, nodeId),
+        getUserNode: async (userUuid) =>
+          (await this.repo.findeBenutzerNachUuid(userUuid))?.konto.speicher?.nodeId ?? null,
+        assignUserNode: (userUuid, nodeId) => this.repo.setzeUserStorageNode(userUuid, nodeId),
       };
     }
 

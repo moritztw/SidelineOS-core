@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { loeseSidelineUriAuf } from '../../shared/sidelineUri.ts';
 import type { CoreServerConfig } from '../config.ts';
 import type { CoreRepository } from '../db/coreRepository.ts';
 import { requireAuth } from '../middleware/auth.ts';
@@ -182,6 +183,94 @@ export function erstellePluginRuntimeRouter(
     }
   });
 
+  // Generische Extension-Points (home:widget, profile:tab, entityRoutes, #33)
+  router.get('/extensions', auth, async (_req, res, next) => {
+    try {
+      const installierte = await repo.listeInstalliertePlugins();
+      const homeWidgets = [];
+      const profileTabs = [];
+      const entityRoutes = [];
+
+      for (const p of installierte) {
+        if (!p.enabledGlobally) continue;
+        if (p.manifest.permissions.includes('ui:home-widget')) {
+          for (const widget of p.manifest.widgets ?? []) {
+            homeWidgets.push({ pluginId: p.pluginId, pluginName: p.manifest.name, widget });
+          }
+        }
+        if (p.manifest.permissions.includes('ui:profile-tab')) {
+          for (const tab of p.manifest.profileTabs ?? []) {
+            profileTabs.push({ pluginId: p.pluginId, pluginName: p.manifest.name, tab });
+          }
+        }
+        for (const route of p.manifest.entityRoutes ?? []) {
+          entityRoutes.push({ pluginId: p.pluginId, route });
+        }
+      }
+
+      homeWidgets.sort((a, b) => (a.widget.order ?? 100) - (b.widget.order ?? 100));
+      profileTabs.sort((a, b) => (a.tab.order ?? 100) - (b.tab.order ?? 100));
+
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.json({ homeWidgets, profileTabs, entityRoutes });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Öffentliche Routen-Registry (nur für Sysadmin-freigegebene `public:routes`-Plugins, #33)
+  router.get('/public-routes', async (_req, res, next) => {
+    try {
+      const installierte = await repo.listeInstalliertePlugins();
+      const routes = [];
+      const profileTabs = [];
+
+      for (const p of installierte) {
+        if (!p.enabledGlobally) continue;
+        if (
+          p.manifest.permissions.includes('public:routes') &&
+          p.approvedCapabilities.includes('public:routes')
+        ) {
+          for (const pr of p.manifest.publicRoutes ?? []) {
+            routes.push({
+              pluginId: p.pluginId,
+              pluginName: p.manifest.name,
+              pathPrefix: pr.pathPrefix,
+              label: pr.label ?? p.manifest.name,
+            });
+          }
+        }
+        if (p.manifest.permissions.includes('ui:profile-tab')) {
+          for (const tab of p.manifest.profileTabs ?? []) {
+            profileTabs.push({ pluginId: p.pluginId, pluginName: p.manifest.name, tab });
+          }
+        }
+      }
+
+      profileTabs.sort((a, b) => (a.tab.order ?? 100) - (b.tab.order ?? 100));
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.json({ routes, profileTabs });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Generischer sideline://-URI-Resolver (#33)
+  router.get('/resolve-uri', auth, async (req, res, next) => {
+    try {
+      const rawUri = String(req.query.uri ?? '').trim();
+      const installierte = await repo.listeInstalliertePlugins();
+      const ergebnis = loeseSidelineUriAuf(rawUri, installierte);
+      if (!ergebnis.ok) {
+        res.status(ergebnis.grund === 'INVALID_URI' ? 400 : 404).json(ergebnis);
+        return;
+      }
+      res.json(ergebnis);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.get('/themes', async (_req, res, next) => {
     try {
       const [appearance, plugins] = await Promise.all([
@@ -215,7 +304,10 @@ export function erstellePluginRuntimeRouter(
         return;
       }
 
-      const versionDir = runtimeLoader.loesePluginVersionVerzeichnisAuf(pluginId, version);
+      const versionDir = runtimeLoader.loesePluginVersionVerzeichnisAuf(
+        pluginId,
+        status.activeInstallDir
+      );
       if (!versionDir) {
         res.status(400).json({ fehler: 'Ungültige Plugin-Version.' });
         return;

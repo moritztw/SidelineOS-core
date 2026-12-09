@@ -11,6 +11,7 @@ import { erstellePluginGatewayRouter } from './routes/pluginGateway.ts';
 import { erstellePluginRuntimeRouter } from './routes/pluginRuntime.ts';
 import { erstelleSystemAdminRouter } from './routes/systemAdmin.ts';
 import { MinimalArchiveInstaller } from './runtime/archiveInstaller.ts';
+import { MaintenanceAndUpdateService } from './services/maintenanceAndUpdateService.ts';
 import { NotificationService } from './services/notificationService.ts';
 
 export interface CoreAppBundle {
@@ -21,10 +22,11 @@ export interface CoreAppBundle {
   pluginHost: PluginBackendHost;
   runtimeLoader: PluginRuntimeLoader;
   archiveInstaller: MinimalArchiveInstaller;
+  maintenanceService: MaintenanceAndUpdateService;
 }
 
 /**
- * Erstellt die schlanke Micro-Kernel-Express-App von SidelineOS-core v0.2.0.
+ * Erstellt die schlanke Micro-Kernel-Express-App von SidelineOS-core.
  */
 export function erstelleCoreApp(params: {
   db: CoreDatabaseClient;
@@ -48,11 +50,20 @@ export function erstelleCoreApp(params: {
     runtimeLoader,
     params.fetchFn ?? fetch
   );
+  const maintenanceService = new MaintenanceAndUpdateService(
+    repo,
+    config,
+    params.fetchFn ?? fetch
+  );
 
   pluginHost.setzeNotificationBridge(notificationService);
   pluginHost.setzeArchiveInstaller(archiveInstaller);
 
-  app.get('/api/health', (_req, res) => {
+  // Globale Wartungsmodus-Middleware (#34): HTTP 503 für reguläre Nutzer, Bypass für Sysadmins & Health
+  app.use(maintenanceService.erstelleWartungsMiddleware());
+
+  app.get('/api/health', async (_req, res) => {
+    const maintenance = await repo.holeWartungsModus().catch(() => ({ aktiv: false, nachricht: '' }));
     res.json({
       ok: true,
       service: config.coreName,
@@ -60,6 +71,7 @@ export function erstelleCoreApp(params: {
       sdkVersion: config.supportedSdkVersion,
       dbDialekt: db.dialekt,
       storageProviderAktiv: storageBroker.holeProviderInfo().konfiguriert,
+      maintenanceAktiv: maintenance.aktiv,
     });
   });
 
@@ -74,6 +86,7 @@ export function erstelleCoreApp(params: {
       storageBroker,
       runtimeLoader,
       archiveInstaller,
+      maintenanceService,
     })
   );
   app.use('/api/v2/plugins/runtime', erstellePluginRuntimeRouter(repo, config, runtimeLoader));
@@ -116,5 +129,6 @@ export function erstelleCoreApp(params: {
     pluginHost,
     runtimeLoader,
     archiveInstaller,
+    maintenanceService,
   };
 }

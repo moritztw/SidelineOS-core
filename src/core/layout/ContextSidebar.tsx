@@ -22,6 +22,7 @@ interface ContextSidebarProps {
   istSysadmin: boolean;
   clubs: SessionClubDTO[];
   teams: SessionTeamDTO[];
+  scopeModus: 'user' | 'club';
   aktiverClub: SessionClubDTO | null;
   aktivesTeam: SessionTeamDTO | null;
   archivSichtbar: boolean;
@@ -33,6 +34,7 @@ interface ContextSidebarProps {
   mobilOffen: boolean;
   onMobilSchliessen: () => void;
   onArchivSichtbarWechseln: (sichtbar: boolean) => void;
+  onMeinBereichWaehlen: () => void;
   onKontextWechseln: (clubId: string, teamId: string | null) => void;
   onBereichWechseln: (bereich: CoreBereich) => void;
   onSegmentWaehlen: (routeSegment: string) => void;
@@ -42,7 +44,7 @@ interface ContextSidebarProps {
 /**
  * Ebene 2 — Einheitliche linke Kontext-Sidebar (Desktop 248px, sticky)
  * + Einheitliches mobiles Burger-Menü (Drawer mit globaler Navigation,
- *   Club-/Team-Wechsler und Bereichs-Navigation für #27).
+ *   Bereichs-/Club-/Team-Wechsler und Bereichs-Navigation für #27/#31).
  */
 export function ContextSidebar({
   bereich,
@@ -50,6 +52,7 @@ export function ContextSidebar({
   istSysadmin,
   clubs,
   teams,
+  scopeModus,
   aktiverClub,
   aktivesTeam,
   archivSichtbar,
@@ -61,6 +64,7 @@ export function ContextSidebar({
   mobilOffen,
   onMobilSchliessen,
   onArchivSichtbarWechseln,
+  onMeinBereichWaehlen,
   onKontextWechseln,
   onBereichWechseln,
   onSegmentWaehlen,
@@ -242,13 +246,28 @@ export function ContextSidebar({
                 </div>
               )}
 
-              {/* Mobil (< md): Club-/Team-Wechsler */}
-              {clubs.length > 0 && (
-                <div className="space-y-3 border-t border-sl-border pt-4 md:hidden">
-                  <div className="px-2.5 text-[11px] font-semibold text-sl-subtle">
-                    Verein & Team
-                  </div>
-                  <div className="space-y-3">
+              {/* Mobil (< md): Bereichs- & Club-/Team-Wechsler */}
+              <div className="space-y-3 border-t border-sl-border pt-4 md:hidden">
+                <div className="px-2.5 text-[11px] font-semibold text-sl-subtle">
+                  Arbeitsbereich
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onMeinBereichWaehlen();
+                    onMobilSchliessen();
+                  }}
+                  className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
+                    scopeModus === 'user'
+                      ? 'bg-sl-elevated font-semibold text-sl-heading'
+                      : 'text-sl-muted hover:bg-sl-canvas/60 hover:text-sl-primary'
+                  }`}
+                >
+                  <span>Mein Bereich</span>
+                </button>
+
+                {clubs.length > 0 && (
+                  <div className="space-y-3 border-t border-sl-border pt-3">
                     {clubs.map((club) => {
                       const clubTeams = sichtbareTeamsFuerClub(club.id);
                       return (
@@ -269,7 +288,7 @@ export function ContextSidebar({
                             </button>
                           ) : (
                             clubTeams.map((team) => {
-                              const aktiv = aktivesTeam?.id === team.id;
+                              const aktiv = scopeModus === 'club' && aktivesTeam?.id === team.id;
                               return (
                                 <button
                                   key={team.id}
@@ -298,20 +317,20 @@ export function ContextSidebar({
                       );
                     })}
                   </div>
+                )}
 
-                  {darfArchivSehen && (
-                    <label className="flex cursor-pointer items-center justify-between px-2.5 pt-1 text-xs text-sl-muted">
-                      <span>Archivierte Teams zeigen</span>
-                      <input
-                        type="checkbox"
-                        checked={archivSichtbar}
-                        onChange={(e) => onArchivSichtbarWechseln(e.target.checked)}
-                        className="accent-sl-accent"
-                      />
-                    </label>
-                  )}
-                </div>
-              )}
+                {darfArchivSehen && (
+                  <label className="flex cursor-pointer items-center justify-between px-2.5 pt-1 text-xs text-sl-muted">
+                    <span>Archivierte Teams zeigen</span>
+                    <input
+                      type="checkbox"
+                      checked={archivSichtbar}
+                      onChange={(e) => onArchivSichtbarWechseln(e.target.checked)}
+                      className="accent-sl-accent"
+                    />
+                  </label>
+                )}
+              </div>
             </div>
 
             {bereich !== 'hub' && (

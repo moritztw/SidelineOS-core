@@ -9,7 +9,9 @@ import { normalisiereSprache } from '../../shared/i18n.ts';
 import {
   berechneClubSpeicherStatus,
   ermittleEffektiveTeamRolle,
+  type BenutzerAccountStatus,
   type BenutzerKonto,
+  type BenutzerSpeicherStatus,
   type ClubKontext,
   type ClubMitgliedschaft,
   type ClubRolle,
@@ -20,18 +22,31 @@ import {
   type NotificationEintrag,
   type NotificationPrioritaet,
   type PluginId,
+  type ProfilSichtbarkeit,
+  type RegistrierungsModus,
   type ScopeTyp,
   type TeamKontext,
   type TeamMitgliedschaft,
   type TeamRolle,
   type TeamStatus,
+  type WartungsModusStatus,
 } from '../../shared/types.ts';
 import type { CoreDatabaseClient } from './client.ts';
 
 export const STORAGE_DEFAULTS_SETTING_KEY = 'storage.defaults';
+export const USER_STORAGE_DEFAULTS_SETTING_KEY = 'storage.user_defaults';
+export const MAINTENANCE_MODE_SETTING_KEY = 'system.maintenance';
+export const REGISTRATION_MODE_SETTING_KEY = 'auth.registration_mode';
 
 export const DEFAULT_STORAGE_QUOTA_CONFIG: CoreStorageDefaultQuota = {
   defaultQuotaBytes: 25 * 1024 * 1024 * 1024, // 25 GiB
+  defaultSoftLimitPercent: 90,
+  defaultNodeId: 'default',
+};
+
+/** Standard-Speicherpool fuer neue Benutzer (#31): 0 MB (Uploads standardmaessig deaktiviert). */
+export const DEFAULT_USER_STORAGE_QUOTA_CONFIG: CoreStorageDefaultQuota = {
+  defaultQuotaBytes: 0,
   defaultSoftLimitPercent: 90,
   defaultNodeId: 'default',
 };
@@ -75,9 +90,12 @@ export interface InstalliertesPluginDatensatz {
   pluginId: PluginId;
   version: string;
   previousVersion: string | null;
+  activeInstallDir: string;
+  previousInstallDir: string | null;
   manifest: PluginManifest;
   enabledGlobally: boolean;
   approvedCapabilities: PrivilegiertePluginPermission[];
+  pendingCapabilities: PrivilegiertePluginPermission[];
   sourceUrl: string | null;
   sha256: string | null;
   installedAt: string;
@@ -125,6 +143,20 @@ function parseStringArray(raw: unknown): string[] {
 }
 
 function mapUserRow(row: Record<string, unknown>): BenutzerMitHash {
+  const rawStatus = String(row.account_status ?? 'ACTIVE');
+  const accountStatus: BenutzerAccountStatus =
+    rawStatus === 'SUSPENDED' || rawStatus === 'DELETED' ? rawStatus : 'ACTIVE';
+  const rawVisibility = String(row.profile_visibility ?? 'private');
+  const profileVisibility: ProfilSichtbarkeit =
+    rawVisibility === 'public' || rawVisibility === 'authenticated' ? rawVisibility : 'private';
+
+  const quotaRaw = row.storage_quota_bytes;
+  const quotaBytes =
+    quotaRaw === null || quotaRaw === undefined ? null : Number(quotaRaw);
+  const usedBytes = Number(row.storage_used_bytes ?? 0);
+  const softLimitPercent = Number(row.storage_soft_limit_percent ?? 90);
+  const nodeId = String(row.storage_node_id ?? 'default');
+
   return {
     konto: {
       uuid: String(row.uuid),
@@ -132,6 +164,14 @@ function mapUserRow(row: Record<string, unknown>): BenutzerMitHash {
       vollerName: String(row.display_name),
       email: String(row.email),
       istSysadmin: Boolean(row.is_sysadmin),
+      accountStatus,
+      profileVisibility,
+      speicher: berechneClubSpeicherStatus({
+        nodeId,
+        quotaBytes,
+        usedBytes,
+        softLimitPercent,
+      }),
       preferredLocale: normalisiereSprache(String(row.preferred_locale ?? 'de'), 'de'),
       ...(typeof row.preferred_theme === 'string' && row.preferred_theme
         ? { preferredTheme: row.preferred_theme }
@@ -231,13 +271,29 @@ function mapPluginRow(row: Record<string, unknown>): InstalliertesPluginDatensat
     istPrivilegierteCapability(c as PrivilegiertePluginPermission)
   ) as PrivilegiertePluginPermission[];
 
+  const pending = parseStringArray(row.pending_capabilities).filter((c) =>
+    istPrivilegierteCapability(c as PrivilegiertePluginPermission)
+  ) as PrivilegiertePluginPermission[];
+
+  const version = String(row.version);
+  const previousVersion = row.previous_version ? String(row.previous_version) : null;
+
   return {
     pluginId: String(row.plugin_id),
-    version: String(row.version),
-    previousVersion: row.previous_version ? String(row.previous_version) : null,
+    version,
+    previousVersion,
+    activeInstallDir:
+      typeof row.active_install_dir === 'string' && row.active_install_dir.trim()
+        ? row.active_install_dir.trim()
+        : version,
+    previousInstallDir:
+      typeof row.previous_install_dir === 'string' && row.previous_install_dir.trim()
+        ? row.previous_install_dir.trim()
+        : previousVersion,
     manifest: manifestRaw,
     enabledGlobally: Boolean(row.enabled_globally),
     approvedCapabilities: approved,
+    pendingCapabilities: pending,
     sourceUrl: row.source_url ? String(row.source_url) : null,
     sha256: row.sha256 ? String(row.sha256) : null,
     installedAt: isoString(row.installed_at),
@@ -304,6 +360,15 @@ export class CoreRepository {
     return res.rows[0] ? mapUserRow(res.rows[0]) : null;
   }
 
+  async findeBenutzerNachBenutzername(username: string): Promise<BenutzerMitHash | null> {
+    const norm = username.trim().toLowerCase();
+    const res = await this.db.query(
+      `SELECT * FROM core.users WHERE LOWER(username) = $1 LIMIT 1`,
+      [norm]
+    );
+    return res.rows[0] ? mapUserRow(res.rows[0]) : null;
+  }
+
   async erstelleBenutzer(
     input: {
       uuid?: string;
@@ -311,6 +376,10 @@ export class CoreRepository {
       vollerName: string;
       email: string;
       istSysadmin?: boolean;
+      profileVisibility?: ProfilSichtbarkeit;
+      storageNodeId?: string;
+      storageQuotaBytes?: number | null;
+      storageSoftLimitPercent?: number;
       preferredLocale?: string;
       preferredTheme?: string | null;
       metadata?: Record<string, unknown>;
@@ -318,11 +387,38 @@ export class CoreRepository {
     passwordHash: string
   ): Promise<BenutzerKonto> {
     const uuid = input.uuid ?? `usr-${crypto.randomUUID()}`;
+    const brauchtStorageDefaults =
+      input.storageQuotaBytes === undefined ||
+      input.storageSoftLimitPercent === undefined ||
+      !input.storageNodeId?.trim();
+    const userDefaults = brauchtStorageDefaults
+      ? await this.holeStandardUserSpeicherQuota()
+      : null;
+
+    const storageNodeId = input.storageNodeId?.trim()
+      ? validiereQualifizierteStorageNodeId(input.storageNodeId)
+      : (userDefaults?.defaultNodeId ?? DEFAULT_USER_STORAGE_QUOTA_CONFIG.defaultNodeId ?? 'default');
+    const storageQuotaBytes =
+      input.storageQuotaBytes !== undefined
+        ? input.storageQuotaBytes
+        : (userDefaults?.defaultQuotaBytes ?? 0);
+    const storageSoftLimitPercent =
+      input.storageSoftLimitPercent !== undefined
+        ? Math.max(50, Math.min(99, Math.floor(input.storageSoftLimitPercent)))
+        : (userDefaults?.defaultSoftLimitPercent ?? 90);
+
+    const visibility: ProfilSichtbarkeit =
+      input.profileVisibility === 'public' || input.profileVisibility === 'authenticated'
+        ? input.profileVisibility
+        : 'private';
+
     const res = await this.db.query(
       `INSERT INTO core.users (
          uuid, username, display_name, email, password_hash,
-         is_sysadmin, preferred_locale, preferred_theme, metadata
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
+         is_sysadmin, account_status, profile_visibility,
+         storage_node_id, storage_quota_bytes, storage_soft_limit_percent,
+         preferred_locale, preferred_theme, metadata
+       ) VALUES ($1, $2, $3, $4, $5, $6, 'ACTIVE', $7, $8, $9, $10, $11, $12, $13::jsonb)
        RETURNING *`,
       [
         uuid,
@@ -331,6 +427,10 @@ export class CoreRepository {
         input.email.trim().toLowerCase(),
         passwordHash,
         Boolean(input.istSysadmin),
+        visibility,
+        storageNodeId,
+        storageQuotaBytes,
+        storageSoftLimitPercent,
         normalisiereSprache(input.preferredLocale, 'de'),
         input.preferredTheme ?? null,
         JSON.stringify(input.metadata ?? {}),
@@ -345,6 +445,8 @@ export class CoreRepository {
       vollerName?: string;
       email?: string;
       istSysadmin?: boolean;
+      accountStatus?: BenutzerAccountStatus;
+      profileVisibility?: ProfilSichtbarkeit;
       preferredLocale?: string;
       preferredTheme?: string | null;
       metadata?: Record<string, unknown>;
@@ -359,6 +461,8 @@ export class CoreRepository {
       email: patch.email?.trim().toLowerCase() || vorhanden.konto.email,
       istSysadmin:
         typeof patch.istSysadmin === 'boolean' ? patch.istSysadmin : vorhanden.konto.istSysadmin,
+      accountStatus: patch.accountStatus ?? vorhanden.konto.accountStatus ?? 'ACTIVE',
+      profileVisibility: patch.profileVisibility ?? vorhanden.konto.profileVisibility ?? 'private',
       preferredLocale: patch.preferredLocale
         ? normalisiereSprache(patch.preferredLocale, vorhanden.konto.preferredLocale)
         : vorhanden.konto.preferredLocale,
@@ -375,10 +479,12 @@ export class CoreRepository {
        SET display_name = $2,
            email = $3,
            is_sysadmin = $4,
-           preferred_locale = $5,
-           preferred_theme = $6,
-           metadata = $7::jsonb,
-           password_hash = $8
+           account_status = $5,
+           profile_visibility = $6,
+           preferred_locale = $7,
+           preferred_theme = $8,
+           metadata = $9::jsonb,
+           password_hash = $10
        WHERE uuid = $1
        RETURNING *`,
       [
@@ -386,13 +492,196 @@ export class CoreRepository {
         next.vollerName,
         next.email,
         next.istSysadmin,
+        next.accountStatus,
+        next.profileVisibility,
         next.preferredLocale,
         next.preferredTheme,
         JSON.stringify(next.metadata),
         next.passwordHash,
       ]
     );
+
+    if (next.accountStatus !== 'ACTIVE') {
+      await this.loescheAlleSessionsFuerUser(uuid);
+    }
+
     return res.rows[0] ? mapUserRow(res.rows[0]).konto : null;
+  }
+
+  async loescheBenutzerDsgvo(uuid: string): Promise<boolean> {
+    const res = await this.db.query(`DELETE FROM core.users WHERE uuid = $1`, [uuid]);
+    return res.rowCount > 0;
+  }
+
+  async setzePasswortResetToken(
+    userUuid: string,
+    tokenHash: string,
+    expiresAtIso: string
+  ): Promise<boolean> {
+    const res = await this.db.query(
+      `UPDATE core.users
+       SET password_reset_token_hash = $2,
+           password_reset_expires_at = $3
+       WHERE uuid = $1`,
+      [userUuid, tokenHash, expiresAtIso]
+    );
+    return res.rowCount > 0;
+  }
+
+  async findeBenutzerNachPasswortResetToken(tokenHash: string): Promise<BenutzerMitHash | null> {
+    const res = await this.db.query(
+      `SELECT * FROM core.users
+       WHERE password_reset_token_hash = $1
+         AND password_reset_expires_at > NOW()
+         AND account_status = 'ACTIVE'
+       LIMIT 1`,
+      [tokenHash]
+    );
+    return res.rows[0] ? mapUserRow(res.rows[0]) : null;
+  }
+
+  async loeschePasswortResetToken(userUuid: string): Promise<void> {
+    await this.db.query(
+      `UPDATE core.users
+       SET password_reset_token_hash = NULL,
+           password_reset_expires_at = NULL
+       WHERE uuid = $1`,
+      [userUuid]
+    );
+  }
+
+  async holeStandardUserSpeicherQuota(): Promise<CoreStorageDefaultQuota> {
+    const gespeichert = await this.holeSystemSetting<Partial<CoreStorageDefaultQuota>>(
+      USER_STORAGE_DEFAULTS_SETTING_KEY
+    );
+    if (!gespeichert || typeof gespeichert !== 'object') {
+      return { ...DEFAULT_USER_STORAGE_QUOTA_CONFIG };
+    }
+
+    const defaultQuotaBytes =
+      gespeichert.defaultQuotaBytes === null
+        ? null
+        : typeof gespeichert.defaultQuotaBytes === 'number' &&
+            Number.isSafeInteger(gespeichert.defaultQuotaBytes) &&
+            gespeichert.defaultQuotaBytes >= 0
+          ? gespeichert.defaultQuotaBytes
+          : 0;
+
+    const defaultSoftLimitPercent =
+      typeof gespeichert.defaultSoftLimitPercent === 'number' &&
+      Number.isInteger(gespeichert.defaultSoftLimitPercent) &&
+      gespeichert.defaultSoftLimitPercent >= 50 &&
+      gespeichert.defaultSoftLimitPercent <= 99
+        ? gespeichert.defaultSoftLimitPercent
+        : 90;
+
+    let defaultNodeId = 'default';
+    if (typeof gespeichert.defaultNodeId === 'string' && gespeichert.defaultNodeId.trim()) {
+      try {
+        defaultNodeId = validiereQualifizierteStorageNodeId(gespeichert.defaultNodeId);
+      } catch {
+        defaultNodeId = 'default';
+      }
+    }
+
+    return { defaultQuotaBytes, defaultSoftLimitPercent, defaultNodeId };
+  }
+
+  async speichereStandardUserSpeicherQuota(
+    config: CoreStorageDefaultQuota
+  ): Promise<CoreStorageDefaultQuota> {
+    if (!config || typeof config !== 'object') {
+      throw erstelleValidierungsFehler('Ungültige Benutzer-Standard-Speicherkonfiguration.');
+    }
+
+    let defaultQuotaBytes: number | null;
+    if (config.defaultQuotaBytes === null) {
+      defaultQuotaBytes = null;
+    } else if (
+      typeof config.defaultQuotaBytes === 'number' &&
+      Number.isSafeInteger(config.defaultQuotaBytes) &&
+      config.defaultQuotaBytes >= 0 &&
+      config.defaultQuotaBytes <= Number.MAX_SAFE_INTEGER
+    ) {
+      defaultQuotaBytes = config.defaultQuotaBytes;
+    } else {
+      throw erstelleValidierungsFehler(
+        'defaultQuotaBytes für Benutzer muss null (unbegrenzt) oder >= 0 sein.'
+      );
+    }
+
+    if (
+      typeof config.defaultSoftLimitPercent !== 'number' ||
+      !Number.isInteger(config.defaultSoftLimitPercent) ||
+      config.defaultSoftLimitPercent < 50 ||
+      config.defaultSoftLimitPercent > 99
+    ) {
+      throw erstelleValidierungsFehler(
+        'defaultSoftLimitPercent muss eine Ganzzahl zwischen 50 und 99 sein.'
+      );
+    }
+
+    const defaultNodeId =
+      config.defaultNodeId !== undefined && config.defaultNodeId.trim().length > 0
+        ? validiereQualifizierteStorageNodeId(config.defaultNodeId)
+        : 'default';
+
+    const validiert: CoreStorageDefaultQuota = {
+      defaultQuotaBytes,
+      defaultSoftLimitPercent: config.defaultSoftLimitPercent,
+      defaultNodeId,
+    };
+    await this.speichereSystemSetting(USER_STORAGE_DEFAULTS_SETTING_KEY, validiert);
+    return validiert;
+  }
+
+  async setzeUserSpeicherQuota(
+    userUuid: string,
+    params: { quotaBytes: number | null; softLimitPercent?: number }
+  ): Promise<BenutzerSpeicherStatus | null> {
+    const vorhanden = await this.findeBenutzerNachUuid(userUuid);
+    if (!vorhanden) return null;
+    const soft =
+      params.softLimitPercent !== undefined
+        ? Math.max(50, Math.min(99, Math.floor(params.softLimitPercent)))
+        : (vorhanden.konto.speicher?.softLimitPercent ?? 90);
+    const quota =
+      params.quotaBytes === null
+        ? null
+        : Math.max(0, Math.floor(params.quotaBytes));
+
+    const res = await this.db.query(
+      `UPDATE core.users
+       SET storage_quota_bytes = $2, storage_soft_limit_percent = $3
+       WHERE uuid = $1
+       RETURNING *`,
+      [userUuid, quota, soft]
+    );
+    return res.rows[0] ? mapUserRow(res.rows[0]).konto.speicher ?? null : null;
+  }
+
+  async setzeUserStorageNode(userUuid: string, nodeId: string): Promise<BenutzerSpeicherStatus | null> {
+    const clean = validiereQualifizierteStorageNodeId(nodeId);
+    const res = await this.db.query(
+      `UPDATE core.users SET storage_node_id = $2 WHERE uuid = $1 RETURNING *`,
+      [userUuid, clean]
+    );
+    return res.rows[0] ? mapUserRow(res.rows[0]).konto.speicher ?? null : null;
+  }
+
+  async passeUserSpeicherVerbrauchAn(
+    userUuid: string,
+    deltaBytes: number
+  ): Promise<BenutzerSpeicherStatus | null> {
+    const delta = Math.trunc(deltaBytes);
+    const res = await this.db.query(
+      `UPDATE core.users
+       SET storage_used_bytes = GREATEST(0, storage_used_bytes + $2)
+       WHERE uuid = $1
+       RETURNING *`,
+      [userUuid, delta]
+    );
+    return res.rows[0] ? mapUserRow(res.rows[0]).konto.speicher ?? null : null;
   }
 
   async erstelleSession(tokenHash: string, userUuid: string, expiresAtIso: string): Promise<void> {
@@ -423,6 +712,10 @@ export class CoreRepository {
 
   async loescheSession(tokenHash: string): Promise<void> {
     await this.db.query(`DELETE FROM core.sessions WHERE token_hash = $1`, [tokenHash]);
+  }
+
+  async loescheAlleSessionsFuerUser(userUuid: string): Promise<void> {
+    await this.db.query(`DELETE FROM core.sessions WHERE user_uuid = $1`, [userUuid]);
   }
 
   // ---- Clubs (#21, #22, #23, #24) ----
@@ -1166,28 +1459,47 @@ export class CoreRepository {
     manifest: PluginManifest;
     enabledGlobally: boolean;
     approvedCapabilities?: PrivilegiertePluginPermission[];
+    pendingCapabilities?: PrivilegiertePluginPermission[];
+    activeInstallDir?: string;
+    previousVersion?: string | null;
+    previousInstallDir?: string | null;
     sourceUrl?: string | null;
     sha256?: string | null;
   }): Promise<InstalliertesPluginDatensatz> {
     const vorhanden = await this.findePlugin(input.manifest.id);
     const previousVersion =
-      vorhanden && vorhanden.version !== input.manifest.version
-        ? vorhanden.version
-        : vorhanden?.previousVersion ?? null;
+      input.previousVersion !== undefined
+        ? input.previousVersion
+        : vorhanden && vorhanden.version !== input.manifest.version
+          ? vorhanden.version
+          : vorhanden?.previousVersion ?? null;
+    const activeInstallDir = input.activeInstallDir?.trim() || input.manifest.version;
+    const previousInstallDir =
+      input.previousInstallDir !== undefined
+        ? input.previousInstallDir
+        : vorhanden && vorhanden.activeInstallDir !== activeInstallDir
+          ? vorhanden.activeInstallDir
+          : vorhanden?.previousInstallDir ?? null;
     const approved =
       input.approvedCapabilities ?? vorhanden?.approvedCapabilities ?? [];
+    const pending =
+      input.pendingCapabilities ?? vorhanden?.pendingCapabilities ?? [];
 
     const res = await this.db.query(
       `INSERT INTO core.installed_plugins (
-         plugin_id, version, previous_version, manifest_json,
-         enabled_globally, approved_capabilities, source_url, sha256, installed_at, last_error
-       ) VALUES ($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7, $8, NOW(), NULL)
+         plugin_id, version, previous_version, active_install_dir, previous_install_dir,
+         manifest_json, enabled_globally, approved_capabilities, pending_capabilities,
+         source_url, sha256, installed_at, last_error
+       ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb, $9::jsonb, $10, $11, NOW(), NULL)
        ON CONFLICT (plugin_id) DO UPDATE SET
          version = EXCLUDED.version,
          previous_version = EXCLUDED.previous_version,
+         active_install_dir = EXCLUDED.active_install_dir,
+         previous_install_dir = EXCLUDED.previous_install_dir,
          manifest_json = EXCLUDED.manifest_json,
          enabled_globally = EXCLUDED.enabled_globally,
          approved_capabilities = EXCLUDED.approved_capabilities,
+         pending_capabilities = EXCLUDED.pending_capabilities,
          source_url = EXCLUDED.source_url,
          sha256 = EXCLUDED.sha256,
          installed_at = NOW(),
@@ -1197,9 +1509,12 @@ export class CoreRepository {
         input.manifest.id,
         input.manifest.version,
         previousVersion,
+        activeInstallDir,
+        previousInstallDir,
         JSON.stringify(input.manifest),
         input.enabledGlobally,
         JSON.stringify(approved),
+        JSON.stringify(pending),
         input.sourceUrl ?? null,
         input.sha256 ?? null,
       ]
@@ -1212,6 +1527,12 @@ export class CoreRepository {
     patch: {
       enabledGlobally?: boolean;
       approvedCapabilities?: PrivilegiertePluginPermission[];
+      pendingCapabilities?: PrivilegiertePluginPermission[];
+      version?: string;
+      previousVersion?: string | null;
+      activeInstallDir?: string;
+      previousInstallDir?: string | null;
+      manifest?: PluginManifest;
       lastError?: string | null;
     }
   ): Promise<InstalliertesPluginDatensatz | null> {
@@ -1223,16 +1544,46 @@ export class CoreRepository {
         ? patch.enabledGlobally
         : vorhanden.enabledGlobally;
     const nextApproved = patch.approvedCapabilities ?? vorhanden.approvedCapabilities;
+    const nextPending =
+      patch.pendingCapabilities !== undefined
+        ? patch.pendingCapabilities
+        : vorhanden.pendingCapabilities.filter((c) => !nextApproved.includes(c));
+    const nextVersion = patch.version ?? vorhanden.version;
+    const nextPreviousVersion =
+      patch.previousVersion === undefined ? vorhanden.previousVersion : patch.previousVersion;
+    const nextActiveDir = patch.activeInstallDir ?? vorhanden.activeInstallDir;
+    const nextPreviousDir =
+      patch.previousInstallDir === undefined
+        ? vorhanden.previousInstallDir
+        : patch.previousInstallDir;
+    const nextManifest = patch.manifest ?? vorhanden.manifest;
     const nextError = patch.lastError === undefined ? vorhanden.lastError : patch.lastError;
 
     const res = await this.db.query(
       `UPDATE core.installed_plugins
        SET enabled_globally = $2,
            approved_capabilities = $3::jsonb,
-           last_error = $4
+           pending_capabilities = $4::jsonb,
+           version = $5,
+           previous_version = $6,
+           active_install_dir = $7,
+           previous_install_dir = $8,
+           manifest_json = $9::jsonb,
+           last_error = $10
        WHERE plugin_id = $1
        RETURNING *`,
-      [pluginId, nextEnabled, JSON.stringify(nextApproved), nextError]
+      [
+        pluginId,
+        nextEnabled,
+        JSON.stringify(nextApproved),
+        JSON.stringify(nextPending),
+        nextVersion,
+        nextPreviousVersion,
+        nextActiveDir,
+        nextPreviousDir,
+        JSON.stringify(nextManifest),
+        nextError,
+      ]
     );
     return res.rows[0] ? mapPluginRow(res.rows[0]) : null;
   }
@@ -1308,6 +1659,64 @@ export class CoreRepository {
          updated_at = NOW()`,
       [key, JSON.stringify(wert)]
     );
+  }
+
+  async holeWartungsModus(): Promise<WartungsModusStatus> {
+    const gespeichert = await this.holeSystemSetting<Partial<WartungsModusStatus>>(
+      MAINTENANCE_MODE_SETTING_KEY
+    );
+    if (!gespeichert || typeof gespeichert !== 'object') {
+      return { aktiv: false, nachricht: '' };
+    }
+    return {
+      aktiv: Boolean(gespeichert.aktiv),
+      nachricht: typeof gespeichert.nachricht === 'string' ? gespeichert.nachricht : '',
+      voraussichtlichesEnde:
+        typeof gespeichert.voraussichtlichesEnde === 'string'
+          ? gespeichert.voraussichtlichesEnde
+          : null,
+      aktualisiertAm:
+        typeof gespeichert.aktualisiertAm === 'string' ? gespeichert.aktualisiertAm : undefined,
+    };
+  }
+
+  async speichereWartungsModus(input: {
+    aktiv: boolean;
+    nachricht?: string;
+    voraussichtlichesEnde?: string | null;
+  }): Promise<WartungsModusStatus> {
+    const status: WartungsModusStatus = {
+      aktiv: Boolean(input.aktiv),
+      nachricht: (input.nachricht ?? '').trim().slice(0, 500),
+      voraussichtlichesEnde: input.voraussichtlichesEnde?.trim() || null,
+      aktualisiertAm: new Date().toISOString(),
+    };
+    await this.speichereSystemSetting(MAINTENANCE_MODE_SETTING_KEY, status);
+    return status;
+  }
+
+  async holeRegistrierungsModus(): Promise<RegistrierungsModus> {
+    const gespeichert = await this.holeSystemSetting<{ modus?: unknown }>(
+      REGISTRATION_MODE_SETTING_KEY
+    );
+    if (
+      gespeichert?.modus === 'open' ||
+      gespeichert?.modus === 'invite_only' ||
+      gespeichert?.modus === 'closed'
+    ) {
+      return gespeichert.modus;
+    }
+    return 'invite_only';
+  }
+
+  async speichereRegistrierungsModus(modus: RegistrierungsModus): Promise<RegistrierungsModus> {
+    if (modus !== 'open' && modus !== 'invite_only' && modus !== 'closed') {
+      throw erstelleValidierungsFehler(
+        'Ungültiger Registrierungs-Modus (erlaubt: open, invite_only, closed).'
+      );
+    }
+    await this.speichereSystemSetting(REGISTRATION_MODE_SETTING_KEY, { modus });
+    return modus;
   }
 
   async erstelleNotification(input: {

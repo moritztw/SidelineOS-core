@@ -1,15 +1,20 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { LogOut, Wrench } from 'lucide-react';
 import type {
+  PluginLaufzeitKontext,
+  PluginPublicRouteProps,
   PluginSettingsPanelDef,
   SettingsPanelZiel,
   SidelinePlugin,
 } from './sdk/plugin.ts';
+import { loeseSidelineUriAuf } from './shared/sidelineUri.ts';
 import {
   loeseAktivesThemeAuf,
   sammleVerfuegbareThemes,
 } from './shared/theme.ts';
 import { wendeThemeAufDokumentAn } from './core/theme/themeApplier.ts';
 import type {
+  ActiveScope,
   AppRouteModus,
   CoreBereich,
   NotificationEintrag,
@@ -22,11 +27,12 @@ import {
   setzeBearerToken,
   type AuthMeDTO,
   type BootstrapStatusDTO,
+  type PublicPluginRouteEintragDTO,
 } from './core/apiClient.ts';
 import { InviteAcceptView } from './core/auth/InviteAcceptView.tsx';
 import { LoginView } from './core/auth/LoginView.tsx';
-import { SidelineHubView } from './core/hub/SidelineHubView.tsx';
-import { useI18n } from './core/i18n/I18nContext.tsx';
+import { SidelineHubView, type HubHomeWidgetEintrag } from './core/hub/SidelineHubView.tsx';
+import { BrandWortmarke, useI18n } from './core/i18n/I18nContext.tsx';
 import {
   ContextSidebar,
   type SidebarNavGruppe,
@@ -39,6 +45,7 @@ import {
   ermittleEffektivenSidebarZustand,
   ermittlePluginSidebarHint,
   parseBrowserPfad,
+  passtOeffentlicheRoutePraefix,
   speichereSidebarZustand,
   type AppAnsichtZiel,
 } from './core/navigation.ts';
@@ -69,6 +76,7 @@ export default function App() {
   const [session, setSession] = useState<AuthMeDTO | null>(null);
   const [initialisiert, setInitialisiert] = useState(false);
 
+  const [scopeModus, setScopeModus] = useState<'user' | 'club'>('club');
   const [aktiveClubId, setAktiveClubId] = useState<string | null>(null);
   const [aktiveTeamId, setAktiveTeamId] = useState<string | null>(null);
   const [archivSichtbar, setArchivSichtbar] = useState(false);
@@ -79,6 +87,7 @@ export default function App() {
 
   const [geladenePlugins, setGeladenePlugins] = useState<SidelinePlugin[]>([]);
   const [publicPlugins, setPublicPlugins] = useState<SidelinePlugin[]>([]);
+  const [oeffentlicheRouten, setOeffentlicheRouten] = useState<PublicPluginRouteEintragDTO[]>([]);
   const [notifications, setNotifications] = useState<NotificationEintrag[]>([]);
   const [ungeleseneNotifications, setUngeleseneNotifications] = useState(0);
   const [previewThemeRef, setPreviewThemeRef] = useState<string | null>(null);
@@ -121,6 +130,23 @@ export default function App() {
     }
   }, []);
 
+  const ladePublicRuntime = useCallback(async () => {
+    try {
+      const [pub, routesRes] = await Promise.all([
+        coreApi.holePublicManifest(),
+        coreApi.holePublicRoutes(),
+      ]);
+      const geladen = await ladeRuntimePluginBundles(pub.bundles);
+      setPublicPlugins(geladen);
+      setOeffentlicheRouten(routesRes.routes);
+      return routesRes.routes;
+    } catch {
+      setPublicPlugins([]);
+      setOeffentlicheRouten([]);
+      return [];
+    }
+  }, []);
+
   const ladeSessionUndPlugins = useCallback(async () => {
     try {
       const me = await coreApi.me();
@@ -128,6 +154,9 @@ export default function App() {
       setUngeleseneNotifications(me.ungeleseneNotifications);
       setLocale(me.user.preferredLocale);
 
+      if (me.clubs.length === 0) {
+        setScopeModus('user');
+      }
       setAktiveClubId((prev) =>
         prev && me.clubs.some((c) => c.id === prev) ? prev : me.clubs[0]?.id ?? null
       );
@@ -157,18 +186,25 @@ export default function App() {
       }
 
       if (initialRoute.routeModus.art === 'share') {
-        try {
-          const pub = await coreApi.holePublicManifest();
-          const geladen = await ladeRuntimePluginBundles(pub.bundles);
-          if (aktiv) setPublicPlugins(geladen);
-        } catch {
-          // Ignorieren
-        }
+        await ladePublicRuntime();
         if (aktiv) setInitialisiert(true);
         return;
       }
 
       if (initialRoute.routeModus.art === 'invite') {
+        if (aktiv) setInitialisiert(true);
+        return;
+      }
+
+      if (initialRoute.routeModus.art === 'public-plugin') {
+        const zielPfad = initialRoute.routeModus.path;
+        const [routen] = await Promise.all([ladePublicRuntime(), ladeSessionUndPlugins()]);
+        const treffer = routen.find((r) =>
+          passtOeffentlicheRoutePraefix(zielPfad, r.pathPrefix)
+        );
+        if (!treffer && aktiv) {
+          setRouteModus({ art: 'app' });
+        }
         if (aktiv) setInitialisiert(true);
         return;
       }
@@ -179,15 +215,18 @@ export default function App() {
     return () => {
       aktiv = false;
     };
-  }, [initialRoute.routeModus.art, ladeSessionUndPlugins]);
+  }, [initialRoute.routeModus, ladePublicRuntime, ladeSessionUndPlugins]);
 
   const aktiverClub = useMemo(
-    () => session?.clubs.find((c) => c.id === aktiveClubId) ?? session?.clubs[0] ?? null,
-    [session, aktiveClubId]
+    () =>
+      scopeModus === 'club'
+        ? session?.clubs.find((c) => c.id === aktiveClubId) ?? session?.clubs[0] ?? null
+        : null,
+    [session, aktiveClubId, scopeModus]
   );
 
   const aktivesTeam = useMemo(() => {
-    if (!session) return null;
+    if (!session || scopeModus !== 'club') return null;
     const treffer = session.teams.find((t) => t.id === aktiveTeamId);
     if (treffer && (!aktiverClub || treffer.clubId === aktiverClub.id)) return treffer;
     if (!aktiverClub) return null;
@@ -196,7 +235,17 @@ export default function App() {
       session.teams.find((t) => t.clubId === aktiverClub.id) ??
       null
     );
-  }, [session, aktiveTeamId, aktiverClub]);
+  }, [session, aktiveTeamId, aktiverClub, scopeModus]);
+
+  const activeScope = useMemo<ActiveScope>(() => {
+    if (!session || scopeModus === 'user' || !aktiverClub) {
+      return { type: 'user', id: session?.user.uuid ?? '' };
+    }
+    if (aktivesTeam) {
+      return { type: 'team', id: aktivesTeam.id };
+    }
+    return { type: 'club', id: aktiverClub.id };
+  }, [session, scopeModus, aktiverClub, aktivesTeam]);
 
   // Verfuegbare Themes aus Bootstrap/Session + geladenen Plugins zusammenfuehren
   const verfuegbareThemes = useMemo(() => {
@@ -234,15 +283,21 @@ export default function App() {
     aktivesTeam?.akzentFarbe,
   ]);
 
-  // Freigeschaltete Fach-Plugins im aktuellen Club/Team-Kontext (identische Regel wie pluginGateway.ts, #28)
+  // Freigeschaltete Fach-Plugins im aktuellen Scope (`user` / `club` / `team`, identisch zu pluginGateway.ts)
   const aktiveScopePlugins = useMemo(() => {
     if (!session) return [];
+    const userSet = new Set(session.scopeModules.user ?? []);
     const clubSet = new Set(aktiverClub ? session.scopeModules.clubs[aktiverClub.id] ?? [] : []);
     const teamSet = new Set(aktivesTeam ? session.scopeModules.teams[aktivesTeam.id] ?? [] : []);
 
     return geladenePlugins.filter((plugin) => {
       const { scopes } = plugin.manifest.navigation;
       if (scopes.includes('global')) return true;
+
+      if (activeScope.type === 'user') {
+        return scopes.includes('user') && userSet.has(plugin.manifest.id);
+      }
+
       const imClubAktiv = clubSet.has(plugin.manifest.id);
       const imTeamAktiv = Boolean(aktivesTeam) && (teamSet.has(plugin.manifest.id) || imClubAktiv);
       return (
@@ -250,12 +305,99 @@ export default function App() {
         (scopes.includes('team') && imTeamAktiv)
       );
     });
-  }, [session, aktiverClub, aktivesTeam, geladenePlugins]);
+  }, [session, activeScope.type, aktiverClub, aktivesTeam, geladenePlugins]);
 
   const aktiveScopePluginIds = useMemo(
     () => new Set(aktiveScopePlugins.map((p) => p.manifest.id)),
     [aktiveScopePlugins]
   );
+
+  // Generische Cross-Plugin-URI-Navigation (`sideline://<pluginSlug>/<entityType>/<id>`, #33)
+  const navigateToUri = useCallback(
+    (uri: string): boolean => {
+      const quelle = geladenePlugins.length > 0 ? geladenePlugins : publicPlugins;
+      const aufgeloest = loeseSidelineUriAuf(
+        uri,
+        quelle.map((p) => ({
+          pluginId: p.manifest.id,
+          enabledGlobally: true,
+          manifest: p.manifest,
+        }))
+      );
+      if (!aufgeloest.ok) return false;
+      navigiere(
+        { art: 'app' },
+        {
+          bereich: 'modul',
+          pluginId: aufgeloest.pluginId,
+          subRoute: aufgeloest.routeSegment,
+        }
+      );
+      return true;
+    },
+    [geladenePlugins, publicPlugins, navigiere]
+  );
+
+  const bauePluginLaufzeitKontext = useCallback(
+    (plugin: SidelinePlugin, activeView: string): PluginLaufzeitKontext | null => {
+      if (!session) return null;
+      const nutztUserScope =
+        activeScope.type === 'user' && plugin.manifest.navigation.scopes.includes('user');
+      const nutztTeamScope =
+        activeScope.type === 'team' &&
+        plugin.manifest.navigation.scopes.includes('team') &&
+        Boolean(aktivesTeam);
+      const apiBaseUrl = nutztUserScope
+        ? `/api/v2/plugins/${encodeURIComponent(plugin.manifest.id)}/me`
+        : nutztTeamScope && aktivesTeam
+          ? `/api/v2/plugins/${encodeURIComponent(plugin.manifest.id)}/teams/${encodeURIComponent(aktivesTeam.id)}`
+          : aktiverClub
+            ? `/api/v2/plugins/${encodeURIComponent(plugin.manifest.id)}/clubs/${encodeURIComponent(aktiverClub.id)}`
+            : `/api/v2/plugins/${encodeURIComponent(plugin.manifest.id)}/system`;
+
+      return {
+        pluginId: plugin.manifest.id,
+        activeScope,
+        club: aktiverClub,
+        team: aktivesTeam,
+        isReadOnly: aktivesTeam?.status === 'ARCHIVED',
+        clubRolle: aktiverClub?.clubRolle ?? null,
+        effektiveTeamRolle: aktivesTeam?.effektiveTeamRolle ?? null,
+        user: session.user,
+        userGroups: aktivesTeam?.groups ?? [],
+        activeView,
+        navigateToView: (routeSegment) =>
+          navigiere(
+            { art: 'app' },
+            { bereich: 'modul', pluginId: plugin.manifest.id, subRoute: routeSegment }
+          ),
+        navigateToUri,
+        locale,
+        apiBaseUrl,
+        apiFetch: bauePluginApiFetch(apiBaseUrl),
+      };
+    },
+    [session, activeScope, aktiverClub, aktivesTeam, locale, navigiere, navigateToUri]
+  );
+
+  // Start-Hub home:widget-Karten sammeln (#33)
+  const hubHomeWidgets = useMemo<HubHomeWidgetEintrag[]>(() => {
+    if (!session) return [];
+    const liste: HubHomeWidgetEintrag[] = [];
+    for (const plugin of aktiveScopePlugins) {
+      if (!plugin.HomeWidget) continue;
+      if (!plugin.manifest.permissions.includes('ui:home-widget')) continue;
+      for (const widget of plugin.manifest.widgets ?? []) {
+        const zielScopes = widget.scopes?.length ? widget.scopes : ['user', 'club', 'team'];
+        if (!zielScopes.includes(activeScope.type)) continue;
+        const ctx = bauePluginLaufzeitKontext(plugin, '');
+        if (!ctx) continue;
+        liste.push({ plugin, widget, ctx });
+      }
+    }
+    liste.sort((a, b) => (a.widget.order ?? 100) - (b.widget.order ?? 100));
+    return liste;
+  }, [session, aktiveScopePlugins, activeScope.type, bauePluginLaufzeitKontext]);
 
   // Settings-Panels aus allen geladenen Plugins nach Ziel (account / club / system)
   const panelsFuerZiel = useCallback(
@@ -395,7 +537,7 @@ export default function App() {
       }
       return {
         titel: 'System-Administration',
-        untertitel: 'Core v0.2.0',
+        untertitel: bootstrap?.coreVersion ? `Core v${bootstrap.coreVersion}` : 'Core',
         gruppen: Array.from(gruppenMap.values()),
         aktivesSegment: ansicht.subRoute || 'recovery',
       };
@@ -435,14 +577,26 @@ export default function App() {
       const ersteRoute = gruppen[0]?.items[0]?.routeSegment ?? '';
       return {
         titel: aktivesModulPlugin.manifest.name,
-        untertitel: aktivesTeam?.name ?? aktiverClub?.name,
+        untertitel:
+          activeScope.type === 'user'
+            ? 'Mein Bereich'
+            : aktivesTeam?.name ?? aktiverClub?.name,
         gruppen,
         aktivesSegment: ansicht.subRoute || ersteRoute,
       };
     }
 
     return null;
-  }, [session, ansicht, panelsFuerZiel, aktiverClub, aktivesTeam, aktivesModulPlugin]);
+  }, [
+    session,
+    ansicht,
+    panelsFuerZiel,
+    aktiverClub,
+    aktivesTeam,
+    aktivesModulPlugin,
+    activeScope.type,
+    bootstrap?.coreVersion,
+  ]);
 
   const pluginSidebarHintCollapsed =
     ansicht.bereich === 'modul' && aktivesModulPlugin
@@ -528,13 +682,48 @@ export default function App() {
       setzeBearerToken(res.token);
       await ladeSessionUndPlugins();
       const ziel =
-        routeModus.art === 'login' ? { bereich: 'hub' as const, pluginId: null, subRoute: '' } : ansicht;
+        routeModus.art === 'login' || routeModus.art === 'register'
+          ? { bereich: 'hub' as const, pluginId: null, subRoute: '' }
+          : ansicht;
       navigiere({ art: 'app' }, ziel, true);
       return { ok: true };
     } catch (err) {
       return {
         ok: false,
         fehler: err instanceof CoreApiError ? err.message : 'Anmeldung fehlgeschlagen.',
+      };
+    }
+  };
+
+  const handleRegistrieren = async (daten: {
+    benutzername: string;
+    vollerName: string;
+    email: string;
+    passwort: string;
+  }) => {
+    try {
+      const res = await coreApi.registriere(daten);
+      setzeBearerToken(res.token);
+      setScopeModus('user');
+      await ladeSessionUndPlugins();
+      navigiere({ art: 'app' }, { bereich: 'hub', pluginId: null, subRoute: '' }, true);
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        fehler: err instanceof CoreApiError ? err.message : 'Registrierung fehlgeschlagen.',
+      };
+    }
+  };
+
+  const handlePasswortReset = async (token: string, neuesPasswort: string) => {
+    try {
+      await coreApi.loesePasswortResetEin(token, neuesPasswort);
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        fehler: err instanceof CoreApiError ? err.message : 'Passwort-Reset fehlgeschlagen.',
       };
     }
   };
@@ -572,6 +761,21 @@ export default function App() {
     navigiere({ art: 'login' }, { bereich: 'hub', pluginId: null, subRoute: '' }, true);
   };
 
+  const handlePersoenlichesModulUmschalten = async (pluginId: PluginId, enabled: boolean) => {
+    const res = await coreApi.setzePersoenlichesModulAktiv(pluginId, enabled);
+    setSession((prev) =>
+      prev
+        ? {
+            ...prev,
+            scopeModules: {
+              ...prev.scopeModules,
+              user: res.userModules,
+            },
+          }
+        : prev
+    );
+  };
+
   const ladeNotifications = async () => {
     try {
       const res = await coreApi.listeNotifications(25);
@@ -595,6 +799,10 @@ export default function App() {
       }
     }
     if (n.linkPath) {
+      if (n.linkPath.startsWith('sideline://')) {
+        navigateToUri(n.linkPath);
+        return;
+      }
       const geparst = parseBrowserPfad(n.linkPath);
       navigiere(geparst.routeModus, geparst.ansicht);
     }
@@ -633,6 +841,50 @@ export default function App() {
     );
   }
 
+  // Öffentliche Plugin-Route (z. B. /u/:username aus externem Social-Media-Plugin mit `public:routes`, #33)
+  if (routeModus.art === 'public-plugin') {
+    const passendeRoute = oeffentlicheRouten.find((r) =>
+      passtOeffentlicheRoutePraefix(routeModus.path, r.pathPrefix)
+    );
+    const zielPlugin = passendeRoute
+      ? publicPlugins.find((p) => p.manifest.id === passendeRoute.pluginId) ??
+        geladenePlugins.find((p) => p.manifest.id === passendeRoute.pluginId)
+      : null;
+
+    if (passendeRoute && zielPlugin?.OeffentlicheRouteAnsicht) {
+      const PublicRouteComp = zielPlugin.OeffentlicheRouteAnsicht;
+      const tabQuellen = publicPlugins.length > 0 ? publicPlugins : geladenePlugins;
+      const registeredProfileTabs: PluginPublicRouteProps['registeredProfileTabs'] = [];
+      for (const p of tabQuellen) {
+        if (!p.ProfileTab || !p.manifest.permissions.includes('ui:profile-tab')) continue;
+        for (const tab of p.manifest.profileTabs ?? []) {
+          registeredProfileTabs.push({
+            pluginId: p.manifest.id,
+            tab,
+            component: p.ProfileTab,
+          });
+        }
+      }
+      registeredProfileTabs.sort((a, b) => (a.tab.order ?? 100) - (b.tab.order ?? 100));
+
+      const publicBaseUrl = `/api/v2/public/plugins/${encodeURIComponent(zielPlugin.manifest.id)}`;
+      return (
+        <PublicRouteComp
+          pluginId={zielPlugin.manifest.id}
+          path={routeModus.path}
+          locale={locale}
+          viewer={session?.user ?? null}
+          publicApiFetch={bauePluginApiFetch(publicBaseUrl)}
+          navigate={(zielPfad) => {
+            const geparst = parseBrowserPfad(zielPfad);
+            navigiere(geparst.routeModus, geparst.ansicht);
+          }}
+          registeredProfileTabs={registeredProfileTabs}
+        />
+      );
+    }
+  }
+
   // Öffentliche Einladung (/invite/:token)
   if (routeModus.art === 'invite') {
     return (
@@ -648,20 +900,67 @@ export default function App() {
     );
   }
 
-  // Nicht authentifiziert -> Login / Ersteinrichtung
+  // Nicht authentifiziert -> Login / Registrierung / Ersteinrichtung
   if (!session) {
     return (
       <LoginView
         ersteinrichtungOffen={Boolean(bootstrap?.ersteinrichtungOffen)}
+        initialModus={routeModus.art === 'register' ? 'register' : 'login'}
+        registrationMode={bootstrap?.registrationMode ?? 'invite_only'}
+        maintenance={bootstrap?.maintenance ?? null}
+        onModusGeaendert={(m) =>
+          navigiere(m === 'register' ? { art: 'register' } : { art: 'login' }, undefined, true)
+        }
         onAnmelden={handleLogin}
+        onRegistrieren={handleRegistrieren}
+        onPasswortReset={handlePasswortReset}
         onErstAdminErstellen={handleErstAdmin}
       />
     );
   }
 
+  // Aktiver Wartungsmodus sperrt angemeldete reguläre Nutzer (Sysadmins arbeiten normal weiter, #34)
+  if (session.maintenance?.aktiv && !session.user.istSysadmin) {
+    return (
+      <div className="sl-canvas-stage flex min-h-screen flex-col items-center justify-center px-4 py-10">
+        <div className="sl-panel w-full max-w-md space-y-4 text-center">
+          <div className="font-display text-lg font-bold text-sl-heading">
+            <BrandWortmarke />
+          </div>
+          <div className="mx-auto inline-flex h-10 w-10 items-center justify-center rounded-sl-md border border-sl-warning/50 bg-sl-warning/10 text-sl-warning-text">
+            <Wrench className="h-5 w-5" aria-hidden="true" />
+          </div>
+          <h1 className="text-base font-semibold text-sl-heading">Wartungsmodus aktiv</h1>
+          <p className="text-xs leading-relaxed text-sl-muted">
+            {session.maintenance.nachricht ||
+              'Das System wird derzeit gewartet oder aktualisiert. Bitte versuche es in wenigen Minuten erneut.'}
+          </p>
+          <div className="flex justify-center gap-3 pt-2">
+            <button
+              type="button"
+              onClick={() => void ladeSessionUndPlugins()}
+              className="sl-btn-primary text-xs"
+            >
+              Erneut prüfen
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="sl-btn-secondary text-xs"
+            >
+              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Abmelden</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const darfClubAdmin =
-    aktiverClub?.clubRolle === 'CLUB_ADMIN' ||
-    aktivesTeam?.effektiveTeamRolle === 'TEAM_ADMIN';
+    scopeModus === 'club' &&
+    (aktiverClub?.clubRolle === 'CLUB_ADMIN' ||
+      aktivesTeam?.effektiveTeamRolle === 'TEAM_ADMIN');
 
   const renderSettingsPluginPanel = (ziel: SettingsPanelZiel) => {
     const treffer = panelsFuerZiel(ziel).find((p) => p.def.routeSegment === ansicht.subRoute);
@@ -672,7 +971,7 @@ export default function App() {
         ? `/api/v2/plugins/${encodeURIComponent(treffer.plugin.manifest.id)}/system`
         : ziel === 'club' && aktiverClub
           ? `/api/v2/plugins/${encodeURIComponent(treffer.plugin.manifest.id)}/clubs/${encodeURIComponent(aktiverClub.id)}`
-          : `/api/v2/plugins/${encodeURIComponent(treffer.plugin.manifest.id)}/system`;
+          : `/api/v2/plugins/${encodeURIComponent(treffer.plugin.manifest.id)}/me`;
     return (
       <PanelComp
         panelId={treffer.def.id}
@@ -696,12 +995,17 @@ export default function App() {
       );
       return (
         <SidelineHubView
+          activeScope={activeScope}
           aktivePlugins={aktiveScopePlugins}
+          homeWidgets={hubHomeWidgets}
           aktiverClub={aktiverClub}
           aktivesTeam={aktivesTeam}
+          verfuegbareUserModule={session.availableUserModules ?? []}
+          aktiveUserModulIds={session.scopeModules.user ?? []}
           istSysadmin={session.user.istSysadmin}
           darfClubAdmin={darfClubAdmin}
           onModulOeffnen={handleModulOeffnen}
+          onPersoenlichesModulUmschalten={handlePersoenlichesModulUmschalten}
           onClubModuleOeffnen={() =>
             navigiere(
               { art: 'app' },
@@ -771,6 +1075,7 @@ export default function App() {
       if (pluginPanel) return pluginPanel;
       return (
         <SystemRecoveryPanel
+          aktuellerUserUuid={session.user.uuid}
           verfuegbareThemes={verfuegbareThemes}
           teamAkzentFarbe={aktivesTeam?.akzentFarbe}
           previewThemeRef={previewThemeRef}
@@ -785,37 +1090,12 @@ export default function App() {
 
     if (ansicht.bereich === 'modul' && aktivesModulPlugin?.HauptAnsicht) {
       const PluginComp = aktivesModulPlugin.HauptAnsicht;
-      const nutztTeamScope =
-        aktivesModulPlugin.manifest.navigation.scopes.includes('team') && Boolean(aktivesTeam);
-      const apiBaseUrl = nutztTeamScope && aktivesTeam
-        ? `/api/v2/plugins/${encodeURIComponent(aktivesModulPlugin.manifest.id)}/teams/${encodeURIComponent(aktivesTeam.id)}`
-        : aktiverClub
-          ? `/api/v2/plugins/${encodeURIComponent(aktivesModulPlugin.manifest.id)}/clubs/${encodeURIComponent(aktiverClub.id)}`
-          : `/api/v2/plugins/${encodeURIComponent(aktivesModulPlugin.manifest.id)}/system`;
-
       const ersteRoute =
         aktivesModulPlugin.manifest.navigation.sidebarGroups?.[0]?.items[0]?.routeSegment ?? '';
-
-      return (
-        <PluginComp
-          ctx={{
-            pluginId: aktivesModulPlugin.manifest.id,
-            club: aktiverClub,
-            team: aktivesTeam,
-            isReadOnly: aktivesTeam?.status === 'ARCHIVED',
-            clubRolle: aktiverClub?.clubRolle ?? null,
-            effektiveTeamRolle: aktivesTeam?.effektiveTeamRolle ?? null,
-            user: session.user,
-            userGroups: aktivesTeam?.groups ?? [],
-            activeView: ansicht.subRoute || ersteRoute,
-            navigateToView: (routeSegment) =>
-              navigiere({ art: 'app' }, { ...ansicht, subRoute: routeSegment }),
-            locale,
-            apiBaseUrl,
-            apiFetch: bauePluginApiFetch(apiBaseUrl),
-          }}
-        />
-      );
+      const ctx = bauePluginLaufzeitKontext(aktivesModulPlugin, ansicht.subRoute || ersteRoute);
+      if (ctx) {
+        return <PluginComp ctx={ctx} />;
+      }
     }
 
     return (
@@ -837,6 +1117,19 @@ export default function App() {
     ansicht.bereich === 'modul' &&
     (!zeigeDesktopSidebar || aktivesModulPlugin?.manifest.navigation.layout === 'wide');
 
+  const wechsleZuMeinBereich = () => {
+    setScopeModus('user');
+    if (ansicht.bereich === 'club-admin') {
+      handleBereichWechseln('hub');
+    }
+  };
+
+  const wechsleZuClubKontext = (clubId: string, teamId: string | null) => {
+    setScopeModus('club');
+    setAktiveClubId(clubId);
+    setAktiveTeamId(teamId);
+  };
+
   return (
     <div className="sl-canvas-stage min-h-screen">
       <CoreTopBar
@@ -845,6 +1138,7 @@ export default function App() {
         user={session.user}
         clubs={session.clubs}
         teams={session.teams}
+        scopeModus={scopeModus}
         aktiverClub={aktiverClub}
         aktivesTeam={aktivesTeam}
         archivSichtbar={archivSichtbar}
@@ -859,10 +1153,8 @@ export default function App() {
         onSidebarToggle={handleSidebarToggle}
         onSubSegmentWaehlen={handleSidebarSegmentWaehlen}
         onArchivSichtbarWechseln={setArchivSichtbar}
-        onKontextWechseln={(clubId, teamId) => {
-          setAktiveClubId(clubId);
-          setAktiveTeamId(teamId);
-        }}
+        onMeinBereichWaehlen={wechsleZuMeinBereich}
+        onKontextWechseln={wechsleZuClubKontext}
         onBereichWechseln={handleBereichWechseln}
         onNotificationsLaden={ladeNotifications}
         onNotificationKlick={handleNotificationKlick}
@@ -873,6 +1165,11 @@ export default function App() {
       <SystemBanner
         club={aktiverClub}
         team={aktivesTeam}
+        maintenance={session.maintenance}
+        istSysadmin={session.user.istSysadmin}
+        onSystemOeffnen={
+          session.user.istSysadmin ? () => handleBereichWechseln('system-admin') : undefined
+        }
         onClubSpeicherOeffnen={
           darfClubAdmin
             ? () => {
@@ -907,6 +1204,7 @@ export default function App() {
             istSysadmin={session.user.istSysadmin}
             clubs={session.clubs}
             teams={session.teams}
+            scopeModus={scopeModus}
             aktiverClub={aktiverClub}
             aktivesTeam={aktivesTeam}
             archivSichtbar={archivSichtbar}
@@ -918,10 +1216,8 @@ export default function App() {
             mobilOffen={sidebarMobilOffen}
             onMobilSchliessen={() => setSidebarMobilOffen(false)}
             onArchivSichtbarWechseln={setArchivSichtbar}
-            onKontextWechseln={(clubId, teamId) => {
-              setAktiveClubId(clubId);
-              setAktiveTeamId(teamId);
-            }}
+            onMeinBereichWaehlen={wechsleZuMeinBereich}
+            onKontextWechseln={wechsleZuClubKontext}
             onBereichWechseln={handleBereichWechseln}
             onSegmentWaehlen={handleSidebarSegmentWaehlen}
             onZurueckZumHub={() => handleBereichWechseln('hub')}

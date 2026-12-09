@@ -2,7 +2,10 @@ import type { ComponentType } from 'react';
 import type { UnterstuetzteSprache } from '../shared/i18n.ts';
 import type { PluginThemePreset } from '../shared/theme.ts';
 import type {
+  ActiveScope,
+  BenutzerAccountStatus,
   BenutzerKonto,
+  BenutzerSpeicherStatus,
   ClubKontext,
   ClubMitgliedschaft,
   ClubRolle,
@@ -10,11 +13,14 @@ import type {
   EinladungEintrag,
   NotificationPrioritaet,
   PluginId,
+  ProfilSichtbarkeit,
+  RegistrierungsModus,
   ScopeTyp,
   TeamKontext,
   TeamMitgliedschaft,
   TeamRolle,
   TeamStatus,
+  WartungsModusStatus,
 } from '../shared/types.ts';
 
 export {
@@ -22,6 +28,12 @@ export {
   SIDELINE_CSS_TOKENS,
   STANDARD_THEME_STYLE_CONFIG,
 } from '../shared/theme.ts';
+export {
+  formatSidelineUri,
+  loeseSidelineUriAuf,
+  parseSidelineUri,
+} from '../shared/sidelineUri.ts';
+export type { SidelineUriAufloesung, SidelineUriRef } from '../shared/sidelineUri.ts';
 export type {
   CoreFontPresetId,
   PluginThemeBackdropConfig,
@@ -40,7 +52,10 @@ export type {
   ThemeSidebarStyle,
 } from '../shared/theme.ts';
 export type {
+  ActiveScope,
+  BenutzerAccountStatus,
   BenutzerKonto,
+  BenutzerSpeicherStatus,
   ClubKontext,
   ClubMitgliedschaft,
   ClubRolle,
@@ -48,11 +63,14 @@ export type {
   EinladungEintrag,
   NotificationPrioritaet,
   PluginId,
+  ProfilSichtbarkeit,
+  RegistrierungsModus,
   ScopeTyp,
   TeamKontext,
   TeamMitgliedschaft,
   TeamRolle,
   TeamStatus,
+  WartungsModusStatus,
 } from '../shared/types.ts';
 
 export const SIDELINE_SDK_VERSION = '2.0' as const;
@@ -74,12 +92,15 @@ export type PluginIconName =
 /** Standard-Berechtigungen (sofort mit Installation verfügbar). */
 export type StandardPluginPermission =
   | 'db:plugin-schema'
+  | 'storage:user-rw'
   | 'storage:team-rw'
   | 'storage:club-rw'
   | 'notifications:send'
   | 'notifications:channel'
   | 'share:public-links'
   | 'theme:presets'
+  | 'ui:home-widget'
+  | 'ui:profile-tab'
   | 'ui:account-panel'
   | 'ui:club-panel'
   | 'ui:system-panel';
@@ -96,6 +117,7 @@ export type PrivilegiertePluginPermission =
   | 'core:plugins-manage'
   | 'core:storage-quota-manage'
   | 'core:storage-nodes-manage'
+  | 'public:routes'
   | 'dev:git-install';
 
 export type PluginPermission = StandardPluginPermission | PrivilegiertePluginPermission;
@@ -108,6 +130,7 @@ export const PRIVILEGIERTE_CAPABILITIES: readonly PrivilegiertePluginPermission[
   'core:plugins-manage',
   'core:storage-quota-manage',
   'core:storage-nodes-manage',
+  'public:routes',
   'dev:git-install',
 ];
 
@@ -132,16 +155,20 @@ export const PRIVILEGIERTE_CAPABILITY_BESCHREIBUNGEN: Record<
     en: 'Global user account management (sysadmin context)',
   },
   'core:plugins-manage': {
-    de: 'Globale Plugin-Installation, Aktivierung & Deinstallation',
-    en: 'Global plugin installation, activation & uninstallation',
+    de: 'Globale Plugin-Installation, Upgrade, Rollback, Aktivierung & Deinstallation',
+    en: 'Global plugin installation, upgrade, rollback, activation & uninstallation',
   },
   'core:storage-quota-manage': {
-    de: 'Verwaltung von Vereins-Speicherquoten, Verbrauchsabgleich & globaler Standard-Quota',
-    en: 'Management of club storage quotas, usage reconciliation & global default quota',
+    de: 'Verwaltung von Vereins- & Benutzer-Speicherquoten, Verbrauchsabgleich & Standard-Quotas',
+    en: 'Management of club & user storage quotas, usage reconciliation & default quotas',
   },
   'core:storage-nodes-manage': {
-    de: 'Zuweisung von Storage-Nodes an Vereine',
-    en: 'Assignment of storage nodes to clubs',
+    de: 'Zuweisung von Storage-Nodes an Vereine und Benutzer',
+    en: 'Assignment of storage nodes to clubs and users',
+  },
+  'public:routes': {
+    de: 'Öffentliche, nicht-authentifizierte Gast-Routen & Lese-APIs (z. B. /u/:username für Social-Plugins)',
+    en: 'Public, unauthenticated guest routes & read-only APIs (e.g. /u/:username for social plugins)',
   },
   'dev:git-install': {
     de: 'Entwicklungs-Installationen aus Git-Repositories (nur bei ALLOW_DEV_PLUGINS=true)',
@@ -160,7 +187,7 @@ export function istPrivilegierteCapability(
 // ============================================================================
 
 export type PluginSurfaceTyp = 'app' | 'headless' | 'system';
-export type PluginScopeEbene = 'club' | 'team' | 'global';
+export type PluginScopeEbene = 'user' | 'club' | 'team' | 'global';
 export type SettingsPanelZiel = 'account' | 'club' | 'system';
 
 /** Ebene-2-Eintrag in der einheitlichen linken Kontext-Sidebar. */
@@ -193,6 +220,42 @@ export interface PluginSettingsPanelDef {
 
 export type PluginNavigationLayout = 'standard' | 'wide';
 
+/** Start-Hub-Widget-Deklaration (`home:widget`, #33). */
+export interface PluginHomeWidgetDef {
+  id: string;
+  title: string;
+  description?: string;
+  scopes: ScopeTyp[];
+  size?: 'sm' | 'md' | 'lg';
+  order?: number;
+  routeSegment?: string;
+}
+
+/** Profil-Tab-Deklaration (`profile:tab`, #33) – wird von externen Profil-/Social-Plugins eingebettet. */
+export interface PluginProfileTabDef {
+  id: string;
+  label: string;
+  routeSegment: string;
+  order?: number;
+  /** Wenn true, darf der Tab nur für Profile mit `profileVisibility === 'public'` für Gäste geladen werden. */
+  requiresPublicProfile?: boolean;
+}
+
+/** Generisches Ziel-Routing für `sideline://<pluginSlug>/<entityType>/<id>` (#33). */
+export interface PluginEntityRouteDef {
+  entityType: string;
+  /** Relatives Route-Segment innerhalb des Plugins, z. B. `editor/:id`. */
+  routeTemplate: string;
+}
+
+/** Deklaration öffentlicher Gast-Routen (erfordert zusätzlich Capability `public:routes` + Sysadmin-Freigabe). */
+export interface PluginPublicRouteDef {
+  /** Öffentlicher Pfad-Präfix, z. B. `/u` (für `/u/:username`) oder `/p/social`. */
+  pathPrefix: string;
+  label?: string;
+  allowUnauthenticatedApi?: boolean;
+}
+
 export interface PluginNavigationManifest {
   /** 'app' = Kachel auf Start-Hub; 'headless'/'system' = kein Hub-Eintrag. */
   surface: PluginSurfaceTyp;
@@ -222,6 +285,14 @@ export interface PluginManifest {
   repositoryUrl?: string;
   author?: string;
   themes?: PluginThemePreset[];
+  /** Optionale Start-Hub-Widgets (`ui:home-widget`, #33). */
+  widgets?: PluginHomeWidgetDef[];
+  /** Optionale Profil-Tabs (`ui:profile-tab`, #33) für externe Profil-/Social-Plugins. */
+  profileTabs?: PluginProfileTabDef[];
+  /** Optionale Entitätsrouten für den `sideline://`-URI-Resolver (#33). */
+  entityRoutes?: PluginEntityRouteDef[];
+  /** Optionale öffentliche Gast-Routen (erfordert Sysadmin-freigegebene Capability `public:routes`, #33). */
+  publicRoutes?: PluginPublicRouteDef[];
 }
 
 // ============================================================================
@@ -599,13 +670,32 @@ export interface PluginCoreUsersScope {
   ): Promise<BenutzerKonto | null>;
 }
 
+export interface PluginUpgradeErgebnis {
+  pluginId: PluginId;
+  version: string;
+  previousVersion: string | null;
+  approvedCapabilities: PrivilegiertePluginPermission[];
+  pendingCapabilities: PrivilegiertePluginPermission[];
+  reloadRequired: boolean;
+}
+
+export interface PluginRollbackErgebnis {
+  pluginId: PluginId;
+  version: string;
+  rolledBackFromVersion: string;
+  reloadRequired: boolean;
+  dbHinweis: string;
+}
+
 export interface PluginCorePluginsScope {
   listInstalled(): Promise<
     Array<{
       pluginId: PluginId;
       version: string;
+      previousVersion?: string | null;
       enabledGlobally: boolean;
       approvedCapabilities: PrivilegiertePluginPermission[];
+      pendingCapabilities?: PrivilegiertePluginPermission[];
       manifest: PluginManifest;
       lastError?: string | null;
     }>
@@ -615,15 +705,22 @@ export interface PluginCorePluginsScope {
   listScopeModules(scopeTyp: ScopeTyp, scopeId: string): Promise<PluginId[]>;
   installArchiveBuffer(archiveBuffer: Uint8Array, sourceLabel?: string): Promise<{ pluginId: PluginId; version: string }>;
   installArchiveUrl(archiveUrl: string): Promise<{ pluginId: PluginId; version: string }>;
+  /** Atomares Blue/Green-Upgrade: behält bestehende Daten, Scope-Aktivierungen und bisherige Freigaben (#32). */
+  upgradePlugin(
+    pluginId: PluginId,
+    source: { archiveUrl?: string; archiveBuffer?: Uint8Array; sourceLabel?: string }
+  ): Promise<PluginUpgradeErgebnis>;
+  /** Sofortiger Rollback auf die vorherige installierte Version (#32). */
+  rollbackPlugin(pluginId: PluginId): Promise<PluginRollbackErgebnis>;
   uninstall(pluginId: PluginId): Promise<boolean>;
 }
 
 export interface CoreStorageDefaultQuota {
-  /** Standard-Limit für neu angelegte Vereine in Bytes (`null` = kein automatisches Limit). */
+  /** Standard-Limit für neu angelegte Vereine/Benutzer in Bytes (`null` = unbegrenzt, `0` = Uploads deaktiviert). */
   defaultQuotaBytes: number | null;
   /** Standard-Soft-Limit in Prozent (50..99, Default 90). */
   defaultSoftLimitPercent: number;
-  /** Optionaler Standard-Node für neue Vereine (z. B. `default` oder `s3:garage-eu-1`). */
+  /** Optionaler Standard-Node (z. B. `default` oder `s3:garage-eu-1`). */
   defaultNodeId?: string;
 }
 
@@ -636,11 +733,21 @@ export interface PluginCoreStorageQuotaScope {
   reconcileClubUsage(clubId: string, exactUsedBytes: number): Promise<ClubSpeicherStatus | null>;
   getDefaultQuota(): Promise<CoreStorageDefaultQuota>;
   setDefaultQuota(params: CoreStorageDefaultQuota): Promise<CoreStorageDefaultQuota>;
+  /** Persönlicher User-Speicherpool (#31, Startwert 0 MB). */
+  getUserStorage?(userUuid: string): Promise<BenutzerSpeicherStatus | null>;
+  setUserQuota?(
+    userUuid: string,
+    params: { quotaBytes: number | null; softLimitPercent?: number }
+  ): Promise<BenutzerSpeicherStatus | null>;
+  getDefaultUserQuota?(): Promise<CoreStorageDefaultQuota>;
+  setDefaultUserQuota?(params: CoreStorageDefaultQuota): Promise<CoreStorageDefaultQuota>;
 }
 
 export interface PluginCoreStorageNodesScope {
   getClubNode(clubId: string): Promise<string | null>;
   assignClubNode(clubId: string, nodeId: string): Promise<ClubSpeicherStatus | null>;
+  getUserNode?(userUuid: string): Promise<string | null>;
+  assignUserNode?(userUuid: string, nodeId: string): Promise<BenutzerSpeicherStatus | null>;
 }
 
 export interface RegisteredStorageDriverInfo {
@@ -674,6 +781,8 @@ export interface PluginCoreAdminScope {
 
 export interface PluginLaufzeitKontext {
   pluginId: PluginId;
+  /** Aktiver Multi-Scope-Kontext (`user`, `club` oder `team`, #31). */
+  activeScope: ActiveScope;
   club: ClubKontext | null;
   team: TeamKontext | null;
   isReadOnly: boolean;
@@ -683,6 +792,8 @@ export interface PluginLaufzeitKontext {
   userGroups: string[];
   activeView: string;
   navigateToView: (routeSegment: string) => void;
+  /** Löst eine `sideline://`-URI im Core auf und navigiert bei Erfolg dorthin (#33). */
+  navigateToUri?: (sidelineUri: string) => boolean;
   locale: UnterstuetzteSprache;
   apiBaseUrl: string;
   apiFetch: (subPfad: string, init?: RequestInit) => Promise<Response>;
@@ -690,6 +801,41 @@ export interface PluginLaufzeitKontext {
 
 export interface PluginAnsichtProps {
   ctx: PluginLaufzeitKontext;
+}
+
+export interface PluginHomeWidgetProps {
+  widgetId: string;
+  ctx: PluginLaufzeitKontext;
+  openPlugin: (routeSegment?: string) => void;
+}
+
+export interface PluginProfileTabProps {
+  tabId: string;
+  targetUser: {
+    uuid: string;
+    benutzername: string;
+    vollerName: string;
+    profileVisibility: ProfilSichtbarkeit;
+    metadata: Record<string, unknown>;
+  };
+  viewer: BenutzerKonto | null;
+  locale: UnterstuetzteSprache;
+  publicApiFetch: (subPfad: string, init?: RequestInit) => Promise<Response>;
+}
+
+export interface PluginPublicRouteProps {
+  pluginId: PluginId;
+  path: string;
+  locale: UnterstuetzteSprache;
+  viewer: BenutzerKonto | null;
+  publicApiFetch: (subPfad: string, init?: RequestInit) => Promise<Response>;
+  navigate: (path: string) => void;
+  /** Alle registrierten `profile:tab`-Plugins, die das öffentliche Plugin einbetten kann (#33). */
+  registeredProfileTabs: Array<{
+    pluginId: PluginId;
+    tab: PluginProfileTabDef;
+    component?: ComponentType<PluginProfileTabProps>;
+  }>;
 }
 
 export interface PluginSettingsPanelProps {
@@ -707,6 +853,12 @@ export interface SidelinePlugin {
   manifest: PluginManifest;
   HauptAnsicht?: ComponentType<PluginAnsichtProps>;
   OeffentlicheAnsicht?: ComponentType<{ token: string; locale: UnterstuetzteSprache }>;
+  /** Optionale Start-Hub-Widget-Komponente (`ui:home-widget`, #33). */
+  HomeWidget?: ComponentType<PluginHomeWidgetProps>;
+  /** Optionale Profil-Tab-Komponente (`ui:profile-tab`, #33). */
+  ProfileTab?: ComponentType<PluginProfileTabProps>;
+  /** Optionale öffentliche Gast-Route-Komponente (Capability `public:routes`, #33). */
+  OeffentlicheRouteAnsicht?: ComponentType<PluginPublicRouteProps>;
   SettingsPanel?: ComponentType<PluginSettingsPanelProps>;
 }
 
@@ -723,7 +875,7 @@ export interface PluginDbScope {
 export interface PluginBackendAnfrage {
   method: string;
   path: string;
-  scope: 'team' | 'club' | 'system';
+  scope: 'user' | 'team' | 'club' | 'system';
   params: Record<string, string>;
   query: Record<string, unknown>;
   body: unknown;
@@ -743,6 +895,8 @@ export interface PluginBackendKontext {
   coreAdmin?: PluginCoreAdminScope;
   user: BenutzerKonto;
   locale: UnterstuetzteSprache;
+  /** Aktiver Multi-Scope-Kontext (`user`, `club` oder `team`, #31). */
+  activeScope: ActiveScope;
   club: ClubKontext | null;
   team: TeamKontext | null;
   isReadOnly: boolean;
@@ -753,11 +907,32 @@ export interface PluginBackendKontext {
   hasApprovedCapability(capability: PrivilegiertePluginPermission): boolean;
 }
 
+export interface OeffentlichesBenutzerProfilBasis {
+  uuid: string;
+  benutzername: string;
+  vollerName: string;
+  profileVisibility: ProfilSichtbarkeit;
+  metadata: Record<string, unknown>;
+}
+
 export interface PluginPublicKontext {
   pluginId: PluginId;
   manifest: PluginManifest;
+  /** True, wenn über Sysadmin-freigegebene Capability `public:routes` angesprochen (#33). */
+  isPublicRoute?: boolean;
+  /** Eingeloggter Betrachter (falls gültige Session vorhanden), ansonsten `null` für Gäste. */
+  viewer?: BenutzerKonto | null;
+  /** Sichere, datensparsame Profil-Abfrage für Social-/Profil-Plugins (respektiert Kontostatus & Sichtbarkeit). */
+  findUserByUsername?: (username: string) => Promise<OeffentlichesBenutzerProfilBasis | null>;
+  /** Liefert alle global aktiven `profile:tab`-Definitionen anderer Plugins. */
+  listProfileTabs?: () => Promise<Array<{ pluginId: PluginId; tab: PluginProfileTabDef }>>;
   getSignedDownloadUrlForTeam?: (params: {
     teamId: string;
+    objectPath: string;
+    expiresInSeconds?: number;
+  }) => Promise<{ url: string; key: string; expiresIn: number }>;
+  getSignedDownloadUrlForUser?: (params: {
+    userUuid: string;
     objectPath: string;
     expiresInSeconds?: number;
   }) => Promise<{ url: string; key: string; expiresIn: number }>;

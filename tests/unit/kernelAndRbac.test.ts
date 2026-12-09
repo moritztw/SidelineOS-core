@@ -398,27 +398,28 @@ describe('Core v0.2.0 Kernel, Club->Team RBAC (#23), Archivierung (#25) & Onboar
       assert.equal(clips.rows[0]?.title, 'Spieltag 1');
 
       // 2. Zweiter Start überspringt bereits angewendete Migrationen und unterstützt neue inkrementelle Migrationen
+      const basisMigrationen = ladeCoreMigrationen().map((m) => m.name);
       const zweiterLauf = await fuehreCoreMigrationenAus(legacyDb, config, [
         ...ladeCoreMigrationen(),
         {
-          name: '002_test_incremental.sql',
+          name: '999_test_incremental.sql',
           sql: `ALTER TABLE core.clubs ADD COLUMN IF NOT EXISTS test_flag BOOLEAN NOT NULL DEFAULT FALSE;`,
         },
       ]);
-      assert.deepEqual(zweiterLauf.uebersprungeneMigrationen, ['001_core_v2.sql']);
-      assert.deepEqual(zweiterLauf.ausgefuehrteMigrationen, ['002_test_incremental.sql']);
+      assert.deepEqual(zweiterLauf.uebersprungeneMigrationen, basisMigrationen);
+      assert.deepEqual(zweiterLauf.ausgefuehrteMigrationen, ['999_test_incremental.sql']);
 
       const dritterLauf = await fuehreCoreMigrationenAus(legacyDb, config, [
         ...ladeCoreMigrationen(),
         {
-          name: '002_test_incremental.sql',
+          name: '999_test_incremental.sql',
           sql: `ALTER TABLE core.clubs ADD COLUMN IF NOT EXISTS test_flag BOOLEAN NOT NULL DEFAULT FALSE;`,
         },
       ]);
       assert.deepEqual(dritterLauf.ausgefuehrteMigrationen, []);
       assert.deepEqual(dritterLauf.uebersprungeneMigrationen, [
-        '001_core_v2.sql',
-        '002_test_incremental.sql',
+        ...basisMigrationen,
+        '999_test_incremental.sql',
       ]);
     } finally {
       await legacyDb.close();

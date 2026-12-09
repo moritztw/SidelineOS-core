@@ -36,6 +36,8 @@ export interface CoreServerConfig {
   coreVersion: string;
   supportedSdkVersion: PluginSdkVersion;
   pluginDataDir: string;
+  maintenanceDataDir: string;
+  coreRepoSlug: string;
   coreBootstrapPlugins: string[];
   maxUploadBytes: number;
   defaultClubStorageQuotaBytes?: number;
@@ -59,7 +61,7 @@ function parseListe(wert: string | undefined): string[] {
 }
 
 /**
- * Parst und validiert alle schlanken Core-v0.2.0-Umgebungsvariablen.
+ * Parst und validiert alle schlanken Core-Umgebungsvariablen.
  */
 export function loadCoreConfig(
   env: Record<string, string | undefined> = process.env
@@ -104,6 +106,11 @@ export function loadCoreConfig(
       ? parsedDefaultClubQuota
       : undefined;
 
+  const rawRepoSlug = env.CORE_GITHUB_REPO?.trim() || 'moritztw/SidelineOS-core';
+  const coreRepoSlug = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(rawRepoSlug)
+    ? rawRepoSlug
+    : 'moritztw/SidelineOS-core';
+
   return {
     nodeEnv,
     port,
@@ -119,6 +126,8 @@ export function loadCoreConfig(
     coreVersion: env.CORE_VERSION?.trim() || PACKAGE_CORE_VERSION,
     supportedSdkVersion: SIDELINE_SDK_VERSION,
     pluginDataDir: env.PLUGIN_DATA_DIR?.trim() || '.sidelineos-data/plugins',
+    maintenanceDataDir: env.MAINTENANCE_DATA_DIR?.trim() || '.sidelineos-data/maintenance',
+    coreRepoSlug,
     coreBootstrapPlugins: parseListe(env.CORE_BOOTSTRAP_PLUGINS),
     maxUploadBytes:
       rawMaxUpload > 0 && Number.isFinite(rawMaxUpload)

@@ -13,7 +13,25 @@ export type MitgliedschaftStatus = 'ACTIVE' | 'PENDING' | 'SUSPENDED';
 /** Team-Lebenszyklus (#25): Archivierte Teams bleiben im Lesemodus erhalten. */
 export type TeamStatus = 'ACTIVE' | 'ARCHIVED';
 
-export type ScopeTyp = 'club' | 'team';
+export type ScopeTyp = 'user' | 'club' | 'team';
+
+export interface ActiveScope {
+  type: ScopeTyp;
+  id: string;
+}
+
+export type BenutzerAccountStatus = 'ACTIVE' | 'SUSPENDED' | 'DELETED';
+
+export type ProfilSichtbarkeit = 'private' | 'authenticated' | 'public';
+
+export type RegistrierungsModus = 'open' | 'invite_only' | 'closed';
+
+export interface WartungsModusStatus {
+  aktiv: boolean;
+  nachricht: string;
+  voraussichtlichesEnde?: string | null;
+  aktualisiertAm?: string;
+}
 
 export interface BenutzerKonto {
   uuid: string;
@@ -21,13 +39,16 @@ export interface BenutzerKonto {
   vollerName: string;
   email: string;
   istSysadmin: boolean;
+  accountStatus?: BenutzerAccountStatus;
+  profileVisibility?: ProfilSichtbarkeit;
+  speicher?: ClubSpeicherStatus;
   preferredLocale: UnterstuetzteSprache;
   preferredTheme?: string;
   metadata: Record<string, unknown>;
   erstelltAm: string;
 }
 
-/** Speicherstatus eines Vereins-Speicherpools (#21, #22, #24). */
+/** Speicherstatus eines Vereins- oder persönlichen Benutzer-Speicherpools (#21, #22, #24, #31). */
 export interface ClubSpeicherStatus {
   nodeId: string;
   quotaBytes: number | null;
@@ -37,6 +58,8 @@ export interface ClubSpeicherStatus {
   softLimitErreicht: boolean;
   hardLimitErreicht: boolean;
 }
+
+export type BenutzerSpeicherStatus = ClubSpeicherStatus;
 
 export interface ClubKontext {
   id: string;
@@ -141,11 +164,14 @@ export type CoreBereich = 'hub' | 'modul' | 'account' | 'club-admin' | 'system-a
 export type AppRouteModus =
   | { art: 'app' }
   | { art: 'login' }
+  | { art: 'register' }
   | { art: 'invite'; token: string }
-  | { art: 'share'; token: string };
+  | { art: 'share'; token: string }
+  | { art: 'public-plugin'; pluginId?: string; path: string };
 
 /**
- * Berechnet die Speicherpool-Auslastung eines Clubs (#24).
+ * Berechnet die Speicherpool-Auslastung eines Vereins oder Benutzerkontos (#24, #31).
+ * `quotaBytes === null` = unbegrenzt; `quotaBytes === 0` = Uploads deaktiviert (Hard-Limit aktiv).
  */
 export function berechneClubSpeicherStatus(params: {
   nodeId: string;
@@ -155,7 +181,7 @@ export function berechneClubSpeicherStatus(params: {
 }): ClubSpeicherStatus {
   const usedBytes = Math.max(0, Math.floor(params.usedBytes || 0));
   const quotaBytes =
-    typeof params.quotaBytes === 'number' && Number.isFinite(params.quotaBytes) && params.quotaBytes > 0
+    typeof params.quotaBytes === 'number' && Number.isFinite(params.quotaBytes) && params.quotaBytes >= 0
       ? Math.floor(params.quotaBytes)
       : null;
   const softLimitPercent =
@@ -172,6 +198,18 @@ export function berechneClubSpeicherStatus(params: {
       auslastungProzent: null,
       softLimitErreicht: false,
       hardLimitErreicht: false,
+    };
+  }
+
+  if (quotaBytes === 0) {
+    return {
+      nodeId: params.nodeId || 'default',
+      quotaBytes: 0,
+      usedBytes,
+      softLimitPercent,
+      auslastungProzent: 100,
+      softLimitErreicht: true,
+      hardLimitErreicht: true,
     };
   }
 
