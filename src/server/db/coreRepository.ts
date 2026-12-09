@@ -1161,6 +1161,40 @@ export class CoreRepository {
     return res.rows.map(mapTeamMembershipRow);
   }
 
+  /**
+   * Entfernt die Vereinsmitgliedschaft sowie atomar alle zugehörigen Teammitgliedschaften
+   * desselben Benutzers in Teams dieses Vereins. Das Benutzerkonto bleibt unberührt.
+   */
+  async entferneClubMitgliedschaft(clubId: string, userUuid: string): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      await tx.query(
+        `DELETE FROM core.team_memberships
+         WHERE user_uuid = $1
+           AND team_id IN (SELECT id FROM core.teams WHERE club_id = $2)`,
+        [userUuid, clubId]
+      );
+      const res = await tx.query(
+        `DELETE FROM core.club_memberships
+         WHERE club_id = $1 AND user_uuid = $2`,
+        [clubId, userUuid]
+      );
+      return res.rowCount > 0;
+    });
+  }
+
+  /**
+   * Entfernt ausschließlich die Teammitgliedschaft für `(teamId, userUuid)`.
+   * Vereinsmitgliedschaft und Benutzerkonto bleiben unberührt.
+   */
+  async entferneTeamMitgliedschaft(teamId: string, userUuid: string): Promise<boolean> {
+    const res = await this.db.query(
+      `DELETE FROM core.team_memberships
+       WHERE team_id = $1 AND user_uuid = $2`,
+      [teamId, userUuid]
+    );
+    return res.rowCount > 0;
+  }
+
   async listeTeamMitglieder(
     teamId: string
   ): Promise<Array<TeamMitgliedschaft & { user: BenutzerKonto }>> {

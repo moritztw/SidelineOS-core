@@ -620,6 +620,8 @@ export interface PluginCoreOrgScope {
     rolle: ClubRolle;
     status?: 'ACTIVE' | 'PENDING' | 'SUSPENDED';
   }): Promise<ClubMitgliedschaft>;
+  /** Entfernt Vereinsmitgliedschaft inkl. aller zugehörigen Teammitgliedschaften im Verein (Konto bleibt erhalten). */
+  removeClubMembership(clubId: string, userUuid: string): Promise<boolean>;
   listTeamMembers(teamId: string): Promise<Array<TeamMitgliedschaft & { user: BenutzerKonto }>>;
   upsertTeamMembership(input: {
     userUuid: string;
@@ -628,6 +630,8 @@ export interface PluginCoreOrgScope {
     groups?: string[];
     status?: 'ACTIVE' | 'PENDING' | 'SUSPENDED';
   }): Promise<TeamMitgliedschaft>;
+  /** Entfernt ausschließlich die Zuordnung zum angegebenen Team (Vereinsmitgliedschaft & Konto bleiben erhalten). */
+  removeTeamMembership(teamId: string, userUuid: string): Promise<boolean>;
   createInvitation(input: {
     clubId: string;
     teamId?: string | null;

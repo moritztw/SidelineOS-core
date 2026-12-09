@@ -303,27 +303,97 @@ export class PluginBackendHost {
           }
           return this.repo.listeClubMitglieder(clubId);
         },
-        upsertClubMembership: (input) => {
+        upsertClubMembership: async (input) => {
           if (!istSysadmin && !(istClubAdmin && params.club?.id === input.clubId)) {
-            throw new Error('Nur Vereinsadmins dürfen Vereins-Mitgliedschaften ändern.');
+            throw erstelleStatusFehler(
+              403,
+              'Nur Vereinsadmins dürfen Vereins-Mitgliedschaften ändern.'
+            );
+          }
+          const zielStatus = input.status ?? 'ACTIVE';
+          if (!istSysadmin && (input.rolle !== 'CLUB_ADMIN' || zielStatus !== 'ACTIVE')) {
+            const aktuell = await this.repo.findeClubMitgliedschaft(input.userUuid, input.clubId);
+            if (aktuell?.rolle === 'CLUB_ADMIN' && aktuell.status === 'ACTIVE') {
+              const mitglieder = await this.repo.listeClubMitglieder(input.clubId);
+              const andereAktiveAdmins = mitglieder.filter(
+                (m) =>
+                  m.userUuid !== input.userUuid &&
+                  m.rolle === 'CLUB_ADMIN' &&
+                  m.status === 'ACTIVE'
+              );
+              if (andereAktiveAdmins.length === 0) {
+                throw erstelleStatusFehler(
+                  409,
+                  'Der letzte aktive Vereinsadmin darf nicht herabgestuft oder gesperrt werden.'
+                );
+              }
+            }
           }
           return this.repo.speichereClubMitgliedschaft(input);
+        },
+        removeClubMembership: async (clubId, userUuid) => {
+          if (!istSysadmin && !(istClubAdmin && params.club?.id === clubId)) {
+            throw erstelleStatusFehler(
+              403,
+              'Nur Vereinsadmins dürfen Mitglieder aus diesem Verein entfernen.'
+            );
+          }
+          if (!istSysadmin) {
+            const aktuell = await this.repo.findeClubMitgliedschaft(userUuid, clubId);
+            if (aktuell?.rolle === 'CLUB_ADMIN' && aktuell.status === 'ACTIVE') {
+              const mitglieder = await this.repo.listeClubMitglieder(clubId);
+              const andereAktiveAdmins = mitglieder.filter(
+                (m) => m.userUuid !== userUuid && m.rolle === 'CLUB_ADMIN' && m.status === 'ACTIVE'
+              );
+              if (andereAktiveAdmins.length === 0) {
+                throw erstelleStatusFehler(
+                  409,
+                  'Der letzte aktive Vereinsadmin kann nicht aus dem Verein entfernt werden.'
+                );
+              }
+            }
+          }
+          return this.repo.entferneClubMitgliedschaft(clubId, userUuid);
         },
         listTeamMembers: async (teamId) => {
           const team = await this.repo.findeTeamNachId(teamId);
           if (!team) return [];
           if (!istSysadmin && params.club?.id !== team.clubId) {
-            throw new Error('Kein Zugriff auf dieses Team.');
+            throw erstelleStatusFehler(403, 'Kein Zugriff auf dieses Team.');
           }
           return this.repo.listeTeamMitglieder(teamId);
         },
         upsertTeamMembership: async (input) => {
           const team = await this.repo.findeTeamNachId(input.teamId);
-          if (!team) throw new Error('Team nicht gefunden.');
+          if (!team) throw erstelleStatusFehler(404, 'Team nicht gefunden.');
           if (!istSysadmin && params.club?.id !== team.clubId) {
-            throw new Error('Kein Zugriff auf dieses Team.');
+            throw erstelleStatusFehler(403, 'Kein Zugriff auf dieses Team.');
           }
           return this.repo.speichereTeamMitgliedschaft(input);
+        },
+        removeTeamMembership: async (teamId, userUuid) => {
+          const team = await this.repo.findeTeamNachId(teamId);
+          if (!team) return false;
+          if (!istSysadmin) {
+            const istClubAdminDesTeams = istClubAdmin && params.club?.id === team.clubId;
+            const berechtigung = istClubAdminDesTeams
+              ? null
+              : await this.repo.ermittleEffektiveTeamBerechtigung(params.user.uuid, teamId);
+            const istTeamAdminDesTeams = berechtigung?.effektiveTeamRolle === 'TEAM_ADMIN';
+            if (!istClubAdminDesTeams && !istTeamAdminDesTeams) {
+              throw erstelleStatusFehler(
+                403,
+                'Nur Vereinsadmins oder Teamadmins dieses Teams dürfen Team-Mitgliedschaften entfernen.'
+              );
+            }
+          }
+          if (team.status === 'ARCHIVED') {
+            throw erstelleStatusFehler(
+              409,
+              'Dieses Team ist archiviert. Team-Mitgliedschaften können im Lesemodus nicht entfernt werden.'
+            );
+          }
+          return this.repo.entferneTeamMitgliedschaft(teamId, userUuid);
         },
         createInvitation: async (input) => {
           if (!istSysadmin && params.club?.id !== input.clubId) {

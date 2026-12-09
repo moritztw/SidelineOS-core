@@ -997,4 +997,238 @@ export default {
     );
     assert.equal(guestPost.status, 405);
   });
+
+  it('SDK-Erweiterung: removeClubMembership, removeTeamMembership & Last-CLUB_ADMIN-Schutz (mit Sysadmin-Bypass)', async () => {
+    const orgPlugin = definiereBackendPlugin({
+      manifest: {
+        id: 'mock-org-members-mgmt',
+        name: 'Mock Org Members',
+        kurzbeschreibung: 'Test-Plugin für Mitgliedschafts-Entfernung',
+        version: '1.1.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        minCoreVersion: '0.2.0',
+        icon: 'users',
+        permissions: ['core:org-manage'],
+        navigation: { surface: 'system', scopes: ['global', 'club', 'team'] },
+      },
+      async handleRequest(req, ctx) {
+        const org = ctx.coreAdmin?.org;
+        if (!org) return { status: 403, body: { fehler: 'core:org-manage fehlt.' } };
+
+        const clubMemberMatch = req.path.match(/^\/clubs\/([^/]+)\/members\/([^/]+)$/);
+        if (req.method === 'DELETE' && clubMemberMatch) {
+          const removed = await org.removeClubMembership(clubMemberMatch[1]!, clubMemberMatch[2]!);
+          return { status: 200, body: { removed } };
+        }
+        if (req.method === 'PUT' && clubMemberMatch) {
+          const body = (req.body ?? {}) as {
+            rolle: 'CLUB_ADMIN' | 'CLUB_MEMBER';
+            status?: 'ACTIVE' | 'PENDING' | 'SUSPENDED';
+          };
+          const membership = await org.upsertClubMembership({
+            clubId: clubMemberMatch[1]!,
+            userUuid: clubMemberMatch[2]!,
+            rolle: body.rolle,
+            status: body.status,
+          });
+          return { status: 200, body: { membership } };
+        }
+        const teamMemberMatch = req.path.match(/^\/teams\/([^/]+)\/members\/([^/]+)$/);
+        if (req.method === 'DELETE' && teamMemberMatch) {
+          const removed = await org.removeTeamMembership(teamMemberMatch[1]!, teamMemberMatch[2]!);
+          return { status: 200, body: { removed } };
+        }
+        return { status: 404, body: { fehler: 'Unbekannte Route' } };
+      },
+    });
+
+    await appBundle.repo.speichereInstalliertesPlugin({
+      manifest: orgPlugin.manifest,
+      enabledGlobally: true,
+      approvedCapabilities: ['core:org-manage'],
+    });
+    await appBundle.pluginHost.registriereBackendPlugin(orgPlugin, ['core:org-manage']);
+
+    // Zwei Vereine, drei Teams (davon eins archiviert) und Test-Benutzer anlegen
+    const clubA = await appBundle.repo.erstelleClub({ slug: 'club-a-mem', name: 'Verein A' });
+    const clubB = await appBundle.repo.erstelleClub({ slug: 'club-b-mem', name: 'Verein B' });
+    const teamA1 = await appBundle.repo.erstelleTeam({ clubId: clubA.id, slug: 'a1', name: 'Team A1' });
+    const teamA2 = await appBundle.repo.erstelleTeam({ clubId: clubA.id, slug: 'a2', name: 'Team A2' });
+    const teamAArch = await appBundle.repo.erstelleTeam({
+      clubId: clubA.id,
+      slug: 'a-arch',
+      name: 'Team A Archiv',
+    });
+    await appBundle.repo.setzeTeamStatus(teamAArch.id, 'ARCHIVED');
+    const teamB1 = await appBundle.repo.erstelleTeam({ clubId: clubB.id, slug: 'b1', name: 'Team B1' });
+
+    const clubAdmin = await appBundle.repo.erstelleBenutzer(
+      { benutzername: 'ca_mem', vollerName: 'Club Admin', email: 'ca_mem@test.de' },
+      hashPasswort('Geheim1234!')
+    );
+    const teamAdmin = await appBundle.repo.erstelleBenutzer(
+      { benutzername: 'ta_mem', vollerName: 'Team Admin', email: 'ta_mem@test.de' },
+      hashPasswort('Geheim1234!')
+    );
+    const spieler = await appBundle.repo.erstelleBenutzer(
+      { benutzername: 'sp_mem', vollerName: 'Spieler Eins', email: 'sp_mem@test.de' },
+      hashPasswort('Geheim1234!')
+    );
+
+    await appBundle.repo.speichereClubMitgliedschaft({
+      userUuid: clubAdmin.uuid,
+      clubId: clubA.id,
+      rolle: 'CLUB_ADMIN',
+    });
+    await appBundle.repo.speichereClubMitgliedschaft({
+      userUuid: teamAdmin.uuid,
+      clubId: clubA.id,
+      rolle: 'CLUB_MEMBER',
+    });
+    await appBundle.repo.speichereClubMitgliedschaft({
+      userUuid: spieler.uuid,
+      clubId: clubA.id,
+      rolle: 'CLUB_MEMBER',
+    });
+    await appBundle.repo.speichereClubMitgliedschaft({
+      userUuid: spieler.uuid,
+      clubId: clubB.id,
+      rolle: 'CLUB_MEMBER',
+    });
+
+    await appBundle.repo.speichereTeamMitgliedschaft({
+      userUuid: teamAdmin.uuid,
+      teamId: teamA1.id,
+      rolle: 'TEAM_ADMIN',
+    });
+    await appBundle.repo.speichereTeamMitgliedschaft({
+      userUuid: spieler.uuid,
+      teamId: teamA1.id,
+      rolle: 'MEMBER',
+    });
+    await appBundle.repo.speichereTeamMitgliedschaft({
+      userUuid: spieler.uuid,
+      teamId: teamA2.id,
+      rolle: 'MEMBER',
+    });
+    await appBundle.repo.speichereTeamMitgliedschaft({
+      userUuid: spieler.uuid,
+      teamId: teamAArch.id,
+      rolle: 'MEMBER',
+    });
+    await appBundle.repo.speichereTeamMitgliedschaft({
+      userUuid: spieler.uuid,
+      teamId: teamB1.id,
+      rolle: 'MEMBER',
+    });
+
+    // Modul für Team A1 freischalten, damit Team-Scope-Aufruf des TEAM_ADMIN zugelassen wird
+    await appBundle.repo.setzeScopeModulAktiv('team', teamA1.id, 'mock-org-members-mgmt', true);
+
+    const loginToken = async (kennung: string): Promise<string> => {
+      const r = (await fetch(`${baseUrl}/api/v2/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kennung, passwort: 'Geheim1234!' }),
+      }).then((res) => res.json())) as { token: string };
+      return r.token;
+    };
+    const clubAdminToken = await loginToken('ca_mem');
+    const teamAdminToken = await loginToken('ta_mem');
+
+    // 1) TEAM_ADMIN darf Spieler aus eigenem Team A1 entfernen (Club-Mitgliedschaft & Konto bleiben)
+    const taRemOwn = await fetch(
+      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/teams/${teamA1.id}/teams/${teamA1.id}/members/${spieler.uuid}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${teamAdminToken}` } }
+    );
+    assert.equal(taRemOwn.status, 200);
+    assert.equal(((await taRemOwn.json()) as { removed: boolean }).removed, true);
+    assert.equal(await appBundle.repo.findeTeamMitgliedschaft(spieler.uuid, teamA1.id), null);
+    assert.ok(await appBundle.repo.findeClubMitgliedschaft(spieler.uuid, clubA.id));
+    assert.ok(await appBundle.repo.findeBenutzerNachUuid(spieler.uuid));
+
+    // 2) TEAM_ADMIN darf NICHT aus fremdem Team A2 entfernen (403)
+    const taRemOther = await fetch(
+      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/teams/${teamA1.id}/teams/${teamA2.id}/members/${spieler.uuid}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${teamAdminToken}` } }
+    );
+    assert.equal(taRemOther.status, 403);
+
+    // 3) CLUB_ADMIN wird am archivierten Team mit 409 blockiert
+    const caRemArch = await fetch(
+      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/clubs/${clubA.id}/teams/${teamAArch.id}/members/${spieler.uuid}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${clubAdminToken}` } }
+    );
+    assert.equal(caRemArch.status, 409);
+
+    // 4) CLUB_ADMIN darf fremden Verein B nicht anfassen (403)
+    const caRemForeignTeam = await fetch(
+      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/clubs/${clubA.id}/teams/${teamB1.id}/members/${spieler.uuid}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${clubAdminToken}` } }
+    );
+    assert.equal(caRemForeignTeam.status, 403);
+
+    const caRemForeignClub = await fetch(
+      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/clubs/${clubA.id}/clubs/${clubB.id}/members/${spieler.uuid}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${clubAdminToken}` } }
+    );
+    assert.equal(caRemForeignClub.status, 403);
+
+    // 5) Letzter aktiver CLUB_ADMIN darf sich weder herabstufen/sperren noch entfernen (409)
+    const caDemoteSelf = await fetch(
+      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/clubs/${clubA.id}/clubs/${clubA.id}/members/${clubAdmin.uuid}`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${clubAdminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ rolle: 'CLUB_MEMBER', status: 'ACTIVE' }),
+      }
+    );
+    assert.equal(caDemoteSelf.status, 409);
+
+    const caSuspendSelf = await fetch(
+      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/clubs/${clubA.id}/clubs/${clubA.id}/members/${clubAdmin.uuid}`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${clubAdminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ rolle: 'CLUB_ADMIN', status: 'SUSPENDED' }),
+      }
+    );
+    assert.equal(caSuspendSelf.status, 409);
+
+    const caRemoveSelf = await fetch(
+      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/clubs/${clubA.id}/clubs/${clubA.id}/members/${clubAdmin.uuid}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${clubAdminToken}` } }
+    );
+    assert.equal(caRemoveSelf.status, 409);
+
+    // 6) CLUB_ADMIN entfernt Spieler aus Verein A -> atomar auch aus Team A2 & Team A Archiv, Verein B & Konto bleiben!
+    const caRemPlayer = await fetch(
+      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/clubs/${clubA.id}/clubs/${clubA.id}/members/${spieler.uuid}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${clubAdminToken}` } }
+    );
+    assert.equal(caRemPlayer.status, 200);
+    assert.equal(((await caRemPlayer.json()) as { removed: boolean }).removed, true);
+    assert.equal(await appBundle.repo.findeClubMitgliedschaft(spieler.uuid, clubA.id), null);
+    assert.equal(await appBundle.repo.findeTeamMitgliedschaft(spieler.uuid, teamA2.id), null);
+    assert.equal(await appBundle.repo.findeTeamMitgliedschaft(spieler.uuid, teamAArch.id), null);
+    assert.ok(await appBundle.repo.findeClubMitgliedschaft(spieler.uuid, clubB.id));
+    assert.ok(await appBundle.repo.findeTeamMitgliedschaft(spieler.uuid, teamB1.id));
+    assert.ok(await appBundle.repo.findeBenutzerNachUuid(spieler.uuid));
+
+    // 7) Sysadmin darf den Last-CLUB_ADMIN-Guard umgehen (200), Konto bleibt bestehen
+    const sysRemLastCa = await fetch(
+      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/system/clubs/${clubA.id}/members/${clubAdmin.uuid}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${sysadminToken}` } }
+    );
+    assert.equal(sysRemLastCa.status, 200);
+    assert.equal(((await sysRemLastCa.json()) as { removed: boolean }).removed, true);
+    assert.equal(await appBundle.repo.findeClubMitgliedschaft(clubAdmin.uuid, clubA.id), null);
+    assert.ok(await appBundle.repo.findeBenutzerNachUuid(clubAdmin.uuid));
+  });
 });
