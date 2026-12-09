@@ -684,6 +684,18 @@ export class CoreRepository {
     return res.rows[0] ? mapUserRow(res.rows[0]).konto.speicher ?? null : null;
   }
 
+  async setzeExaktenUserSpeicherVerbrauch(
+    userUuid: string,
+    exactUsedBytes: number
+  ): Promise<BenutzerSpeicherStatus | null> {
+    const bytes = Math.max(0, Math.floor(exactUsedBytes));
+    const res = await this.db.query(
+      `UPDATE core.users SET storage_used_bytes = $2 WHERE uuid = $1 RETURNING *`,
+      [userUuid, bytes]
+    );
+    return res.rows[0] ? mapUserRow(res.rows[0]).konto.speicher ?? null : null;
+  }
+
   async erstelleSession(tokenHash: string, userUuid: string, expiresAtIso: string): Promise<void> {
     await this.db.query(
       `INSERT INTO core.sessions (token_hash, user_uuid, expires_at) VALUES ($1, $2, $3)`,

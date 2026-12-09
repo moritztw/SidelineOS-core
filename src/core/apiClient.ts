@@ -11,9 +11,7 @@ import type {
 } from '../sdk/plugin.ts';
 import type { PluginThemePreset } from '../shared/theme.ts';
 import type {
-  BenutzerAccountStatus,
   BenutzerKonto,
-  BenutzerSpeicherStatus,
   ClubKontext,
   ClubRolle,
   ClubSpeicherStatus,
@@ -363,55 +361,6 @@ export const coreApi = {
         body: JSON.stringify({ targetRef }),
       }
     ),
-  setzeRegistrierungsModus: (registrationMode: RegistrierungsModus) =>
-    apiJson<{ registrationMode: RegistrierungsModus }>('/api/v2/admin/system/registration-mode', {
-      method: 'PUT',
-      body: JSON.stringify({ registrationMode }),
-    }),
-  listeSystemBenutzer: () =>
-    apiJson<{ users: BenutzerKonto[]; defaultUserQuota: CoreStorageDefaultQuota }>(
-      '/api/v2/admin/system/users'
-    ),
-  aktualisiereSystemBenutzer: (
-    userUuid: string,
-    patch: { accountStatus?: BenutzerAccountStatus; istSysadmin?: boolean }
-  ) =>
-    apiJson<{ user: BenutzerKonto }>(
-      `/api/v2/admin/system/users/${encodeURIComponent(userUuid)}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify(patch),
-      }
-    ),
-  erzeugePasswortResetToken: (userUuid: string) =>
-    apiJson<{ token: string; gueltigBis: string }>(
-      `/api/v2/admin/system/users/${encodeURIComponent(userUuid)}/reset-password-token`,
-      { method: 'POST' }
-    ),
-  setzeUserStandardQuota: (payload: {
-    defaultQuotaBytes: number | null;
-    defaultSoftLimitPercent?: number;
-    defaultNodeId?: string;
-  }) =>
-    apiJson<{ defaultUserQuota: CoreStorageDefaultQuota }>(
-      '/api/v2/admin/system/users-storage/default-quota',
-      {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      }
-    ),
-  setzeUserSpeicherQuota: (userUuid: string, quotaBytes: number | null) =>
-    apiJson<{ speicher: BenutzerSpeicherStatus }>(
-      `/api/v2/admin/system/users/${encodeURIComponent(userUuid)}/storage-quota`,
-      {
-        method: 'PUT',
-        body: JSON.stringify({ quotaBytes }),
-      }
-    ),
-  loescheSystemBenutzer: (userUuid: string) =>
-    apiJson<{ ok: boolean }>(`/api/v2/admin/system/users/${encodeURIComponent(userUuid)}`, {
-      method: 'DELETE',
-    }),
   listeSystemPlugins: () =>
     apiJson<{ plugins: InstalliertesPluginDTO[] }>('/api/v2/admin/system/plugins'),
   installierePluginArchiv: (payload: {

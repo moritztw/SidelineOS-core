@@ -396,8 +396,165 @@ export default {
     assert.ok(normalUser.uuid);
   });
 
-  it('Phase 2 (#31): Multi-Scope (user), User-Storage-Pool (Default 0 MB), Registrierungs-Modi & Sysadmin-User-Verwaltung', async () => {
-    // 1) Standard-Registrierungsmodus ist invite_only -> /register liefert 403
+  it('Phase 2 (#31): Multi-Scope (user), User-Storage via SidelineOS-storage & Benutzer/Registrierung via SidelineOS-org-admin', async () => {
+    // 0) Entfernte Core-Notfall-Routen liefern 404 (Verwaltung gehört in org-admin / storage)
+    for (const entfernterPfad of [
+      '/api/v2/admin/system/users',
+      '/api/v2/admin/system/registration-mode',
+      '/api/v2/admin/system/users-storage/default-quota',
+    ]) {
+      const res404 = await fetch(`${baseUrl}${entfernterPfad}`, {
+        headers: { Authorization: `Bearer ${sysadminToken}` },
+      });
+      assert.equal(res404.status, 404);
+    }
+
+    // 1) Mock-System-Plugins (SidelineOS-org-admin & SidelineOS-storage) mit SDK-Scopes registrieren
+    const mockOrgAdminPlugin = definiereBackendPlugin({
+      manifest: {
+        id: 'mock-org-admin-p2',
+        name: 'Mock Org Admin',
+        kurzbeschreibung: 'Test Org-Admin Plugin',
+        version: '1.0.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        minCoreVersion: '0.2.0',
+        icon: 'users',
+        permissions: ['core:users-manage'],
+        navigation: { surface: 'system', scopes: ['global'] },
+      },
+      async handleRequest(req, ctx) {
+        const users = ctx.coreAdmin?.users;
+        if (!users) return { status: 403, body: { fehler: 'core:users-manage fehlt' } };
+
+        if (req.method === 'GET' && req.path === '/registration-mode') {
+          return { status: 200, body: { registrationMode: await users.getRegistrationMode() } };
+        }
+        if (req.method === 'PUT' && req.path === '/registration-mode') {
+          const body = (req.body ?? {}) as { registrationMode: 'open' | 'invite_only' | 'closed' };
+          return {
+            status: 200,
+            body: { registrationMode: await users.setRegistrationMode(body.registrationMode) },
+          };
+        }
+        if (req.method === 'GET' && req.path === '/users') {
+          return { status: 200, body: { users: await users.listUsers() } };
+        }
+        const resetMatch = req.path.match(/^\/users\/([^/]+)\/reset-password-token$/);
+        if (req.method === 'POST' && resetMatch) {
+          return { status: 201, body: await users.createPasswordResetToken(resetMatch[1]!) };
+        }
+        const userMatch = req.path.match(/^\/users\/([^/]+)$/);
+        if (req.method === 'PATCH' && userMatch) {
+          const body = (req.body ?? {}) as {
+            accountStatus?: 'ACTIVE' | 'SUSPENDED';
+            istSysadmin?: boolean;
+          };
+          const updated = await users.updateUser(userMatch[1]!, body);
+          return updated
+            ? { status: 200, body: { user: updated } }
+            : { status: 404, body: { fehler: 'Benutzer nicht gefunden.' } };
+        }
+        if (req.method === 'DELETE' && userMatch) {
+          const deleted = await users.deleteUser(userMatch[1]!);
+          return deleted
+            ? { status: 200, body: { ok: true } }
+            : { status: 404, body: { fehler: 'Benutzer nicht gefunden.' } };
+        }
+        return { status: 404, body: { fehler: 'Unbekannte Org-Admin-Route' } };
+      },
+    });
+    await appBundle.repo.speichereInstalliertesPlugin({
+      manifest: mockOrgAdminPlugin.manifest,
+      enabledGlobally: true,
+      approvedCapabilities: ['core:users-manage'],
+    });
+    await appBundle.pluginHost.registriereBackendPlugin(mockOrgAdminPlugin, ['core:users-manage']);
+
+    const mockStoragePlugin = definiereBackendPlugin({
+      manifest: {
+        id: 'mock-s3-p2',
+        name: 'Mock S3 Storage',
+        kurzbeschreibung: 'Test Storage Plugin',
+        version: '1.0.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        minCoreVersion: '0.2.0',
+        icon: 'hard-drive',
+        permissions: [
+          'storage:provider',
+          'core:storage-quota-manage',
+          'core:storage-nodes-manage',
+        ],
+        navigation: { surface: 'system', scopes: ['global'] },
+      },
+      storageProvider: erstelleMockStorageProvider(),
+      async handleRequest(req, ctx) {
+        const quota = ctx.coreAdmin?.storageQuota;
+        const nodes = ctx.coreAdmin?.storageNodes;
+        if (!quota || !nodes) {
+          return { status: 403, body: { fehler: 'Storage-Admin-Scopes fehlen' } };
+        }
+        if (req.method === 'GET' && req.path === '/user-storages') {
+          return { status: 200, body: { users: await quota.listUserStorages() } };
+        }
+        if (req.method === 'GET' && req.path === '/user-default-quota') {
+          return { status: 200, body: await quota.getDefaultUserQuota() };
+        }
+        if (req.method === 'PUT' && req.path === '/user-default-quota') {
+          const body = (req.body ?? {}) as {
+            defaultQuotaBytes: number | null;
+            defaultSoftLimitPercent?: number;
+          };
+          return {
+            status: 200,
+            body: await quota.setDefaultUserQuota({
+              defaultQuotaBytes: body.defaultQuotaBytes,
+              defaultSoftLimitPercent: body.defaultSoftLimitPercent ?? 90,
+            }),
+          };
+        }
+        const quotaMatch = req.path.match(/^\/users\/([^/]+)\/quota$/);
+        if (req.method === 'PUT' && quotaMatch) {
+          const body = (req.body ?? {}) as {
+            quotaBytes: number | null;
+            softLimitPercent?: number;
+          };
+          return { status: 200, body: { speicher: await quota.setUserQuota(quotaMatch[1]!, body) } };
+        }
+        const reconcileMatch = req.path.match(/^\/users\/([^/]+)\/reconcile$/);
+        if (req.method === 'POST' && reconcileMatch) {
+          const body = (req.body ?? {}) as { exactUsedBytes: number };
+          return {
+            status: 200,
+            body: { speicher: await quota.reconcileUserUsage(reconcileMatch[1]!, body.exactUsedBytes) },
+          };
+        }
+        const nodeMatch = req.path.match(/^\/users\/([^/]+)\/node$/);
+        if (req.method === 'GET' && nodeMatch) {
+          return { status: 200, body: { nodeId: await nodes.getUserNode(nodeMatch[1]!) } };
+        }
+        if (req.method === 'PUT' && nodeMatch) {
+          const body = (req.body ?? {}) as { nodeId: string };
+          return { status: 200, body: { speicher: await nodes.assignUserNode(nodeMatch[1]!, body.nodeId) } };
+        }
+        return { status: 404, body: { fehler: 'Unbekannte Storage-Route' } };
+      },
+    });
+    await appBundle.repo.speichereInstalliertesPlugin({
+      manifest: mockStoragePlugin.manifest,
+      enabledGlobally: true,
+      approvedCapabilities: [
+        'storage:provider',
+        'core:storage-quota-manage',
+        'core:storage-nodes-manage',
+      ],
+    });
+    await appBundle.pluginHost.registriereBackendPlugin(mockStoragePlugin, [
+      'storage:provider',
+      'core:storage-quota-manage',
+      'core:storage-nodes-manage',
+    ]);
+
+    // 2) Standard-Registrierungsmodus ist invite_only -> /register liefert 403
     const bootRes = (await fetch(`${baseUrl}/api/v2/auth/bootstrap-status`).then((r) =>
       r.json()
     )) as { registrationMode: string };
@@ -415,15 +572,19 @@ export default {
     });
     assert.equal(regBlocked.status, 403);
 
-    // 2) Sysadmin schaltet auf 'open' -> Selbstregistrierung klappt (0 Vereine, private, 0 B Quota)
-    await fetch(`${baseUrl}/api/v2/admin/system/registration-mode`, {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${sysadminToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ registrationMode: 'open' }),
-    });
+    // 3) Org-Admin-Plugin schaltet auf 'open' -> Selbstregistrierung klappt (0 Vereine, private, 0 B Quota)
+    const setModeRes = await fetch(
+      `${baseUrl}/api/v2/plugins/mock-org-admin-p2/system/registration-mode`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${sysadminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ registrationMode: 'open' }),
+      }
+    );
+    assert.equal(setModeRes.status, 200);
 
     const regOk = await fetch(`${baseUrl}/api/v2/auth/register`, {
       method: 'POST',
@@ -447,23 +608,7 @@ export default {
     assert.equal(regBody.user.profileVisibility, 'private');
     assert.equal(regBody.user.speicher.quotaBytes, 0);
 
-    // 3) Mock-Storage-Provider + persönliches user-Scope-Plugin mit storage:user-rw
-    const storageProviderPlugin = definiereBackendPlugin({
-      manifest: {
-        id: 'mock-s3-p2',
-        name: 'Mock S3',
-        kurzbeschreibung: 'Test S3',
-        version: '1.0.0',
-        sdkVersion: SIDELINE_SDK_VERSION,
-        minCoreVersion: '0.2.0',
-        icon: 'hard-drive',
-        permissions: ['storage:provider'],
-        navigation: { surface: 'system', scopes: ['global'] },
-      },
-      storageProvider: erstelleMockStorageProvider(),
-    });
-    await appBundle.pluginHost.registriereBackendPlugin(storageProviderPlugin, ['storage:provider']);
-
+    // 4) Persönliches user-Scope-Plugin mit storage:user-rw
     const userVaultPlugin = definiereBackendPlugin({
       manifest: {
         id: 'personal-vault',
@@ -520,15 +665,30 @@ export default {
     });
     assert.equal(uploadBlocked.status, 413);
 
-    // Sysadmin vergibt 1 MiB persönliches Kontingent -> Upload gelingt und zählt usedBytes hoch
-    await fetch(`${baseUrl}/api/v2/admin/system/users/${regBody.user.uuid}/storage-quota`, {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${sysadminToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ quotaBytes: 1024 * 1024 }),
-    });
+    // 5) Storage-Plugin listet User-Storages (datensparsam ohne E-Mail), setzt Quota & prüft Reconcile/Node
+    const storageListBody = (await fetch(
+      `${baseUrl}/api/v2/plugins/mock-s3-p2/system/user-storages`,
+      { headers: { Authorization: `Bearer ${sysadminToken}` } }
+    ).then((r) => r.json())) as {
+      users: Array<Record<string, unknown>>;
+    };
+    const soloEntry = storageListBody.users.find((u) => u.uuid === regBody.user.uuid);
+    assert.ok(soloEntry);
+    assert.equal('email' in soloEntry, false);
+
+    const setQuotaRes = await fetch(
+      `${baseUrl}/api/v2/plugins/mock-s3-p2/system/users/${regBody.user.uuid}/quota`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${sysadminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ quotaBytes: 1024 * 1024 }),
+      }
+    );
+    assert.equal(setQuotaRes.status, 200);
+
     const uploadOk = await fetch(`${baseUrl}/api/v2/plugins/personal-vault/me/upload`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${regBody.token}` },
@@ -542,15 +702,37 @@ export default {
     assert.equal(uploadBody.scope.id, regBody.user.uuid);
     assert.ok(uploadBody.url.includes(`users/${regBody.user.uuid}/vault/notiz.pdf`));
 
-    // 4) Sperrung entzieht aktive Session sofort; Einmal-Reset-Token funktioniert genau einmal
-    const suspendRes = await fetch(`${baseUrl}/api/v2/admin/system/users/${regBody.user.uuid}`, {
-      method: 'PATCH',
-      headers: {
-        Authorization: `Bearer ${sysadminToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ accountStatus: 'SUSPENDED' }),
-    });
+    const reconcileBody = (await fetch(
+      `${baseUrl}/api/v2/plugins/mock-s3-p2/system/users/${regBody.user.uuid}/reconcile`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${sysadminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ exactUsedBytes: 2048 }),
+      }
+    ).then((r) => r.json())) as { speicher: { usedBytes: number } };
+    assert.equal(reconcileBody.speicher.usedBytes, 2048);
+
+    const nodeBody = (await fetch(
+      `${baseUrl}/api/v2/plugins/mock-s3-p2/system/users/${regBody.user.uuid}/node`,
+      { headers: { Authorization: `Bearer ${sysadminToken}` } }
+    ).then((r) => r.json())) as { nodeId: string };
+    assert.equal(nodeBody.nodeId, 'default');
+
+    // 6) Sperrung über Org-Admin entzieht aktive Session sofort; Einmal-Reset-Token funktioniert genau einmal
+    const suspendRes = await fetch(
+      `${baseUrl}/api/v2/plugins/mock-org-admin-p2/system/users/${regBody.user.uuid}`,
+      {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${sysadminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ accountStatus: 'SUSPENDED' }),
+      }
+    );
     assert.equal(suspendRes.status, 200);
 
     const nachSperre = await fetch(`${baseUrl}/api/v2/auth/me`, {
@@ -559,7 +741,7 @@ export default {
     assert.equal(nachSperre.status, 401);
 
     // Reaktivieren + Einmal-Passwort-Reset-Token erzeugen
-    await fetch(`${baseUrl}/api/v2/admin/system/users/${regBody.user.uuid}`, {
+    await fetch(`${baseUrl}/api/v2/plugins/mock-org-admin-p2/system/users/${regBody.user.uuid}`, {
       method: 'PATCH',
       headers: {
         Authorization: `Bearer ${sysadminToken}`,
@@ -569,7 +751,7 @@ export default {
     });
 
     const resetTokenRes = (await fetch(
-      `${baseUrl}/api/v2/admin/system/users/${regBody.user.uuid}/reset-password-token`,
+      `${baseUrl}/api/v2/plugins/mock-org-admin-p2/system/users/${regBody.user.uuid}/reset-password-token`,
       {
         method: 'POST',
         headers: { Authorization: `Bearer ${sysadminToken}` },
@@ -592,18 +774,37 @@ export default {
     });
     assert.equal(resetSecond.status, 404);
 
-    // Letzter Sysadmin darf nicht gelöscht werden -> 409
-    const delSelf = await fetch(`${baseUrl}/api/v2/admin/system/users/${sysadminUuid}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${sysadminToken}` },
-    });
+    // Letzter Sysadmin darf weder gelöscht noch gesperrt werden -> 409
+    const suspendSelf = await fetch(
+      `${baseUrl}/api/v2/plugins/mock-org-admin-p2/system/users/${sysadminUuid}`,
+      {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${sysadminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ accountStatus: 'SUSPENDED' }),
+      }
+    );
+    assert.equal(suspendSelf.status, 409);
+
+    const delSelf = await fetch(
+      `${baseUrl}/api/v2/plugins/mock-org-admin-p2/system/users/${sysadminUuid}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${sysadminToken}` },
+      }
+    );
     assert.equal(delSelf.status, 409);
 
     // DSGVO-Löschung normaler Benutzer -> 200
-    const delUser = await fetch(`${baseUrl}/api/v2/admin/system/users/${regBody.user.uuid}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${sysadminToken}` },
-    });
+    const delUser = await fetch(
+      `${baseUrl}/api/v2/plugins/mock-org-admin-p2/system/users/${regBody.user.uuid}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${sysadminToken}` },
+      }
+    );
     assert.equal(delUser.status, 200);
   });
 

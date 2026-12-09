@@ -666,8 +666,25 @@ export interface PluginCoreUsersScope {
   }): Promise<BenutzerKonto>;
   updateUser(
     userUuid: string,
-    patch: { vollerName?: string; email?: string; istSysadmin?: boolean; metadata?: Record<string, unknown> }
+    patch: {
+      vollerName?: string;
+      email?: string;
+      istSysadmin?: boolean;
+      accountStatus?: BenutzerAccountStatus;
+      metadata?: Record<string, unknown>;
+    }
   ): Promise<BenutzerKonto | null>;
+  /** Erzeugt einen einmaligen Passwort-Reset-Token (Standard: 24h gültig), einlösbar unter `/api/v2/auth/reset-password`. */
+  createPasswordResetToken(
+    userUuid: string,
+    expiresInHours?: number
+  ): Promise<{ token: string; gueltigBis: string }>;
+  /** DSGVO-konforme Löschung (Core schützt aktives Eigenkonto und letzten aktiven Sysadmin). */
+  deleteUser(userUuid: string): Promise<boolean>;
+  /** Liest den globalen Registrierungs-Modus (`open` | `invite_only` | `closed`). */
+  getRegistrationMode(): Promise<RegistrierungsModus>;
+  /** Setzt den globalen Registrierungs-Modus (`open` | `invite_only` | `closed`). */
+  setRegistrationMode(mode: RegistrierungsModus): Promise<RegistrierungsModus>;
 }
 
 export interface PluginUpgradeErgebnis {
@@ -724,6 +741,13 @@ export interface CoreStorageDefaultQuota {
   defaultNodeId?: string;
 }
 
+export interface UserSpeicherUebersichtEintrag {
+  uuid: string;
+  benutzername: string;
+  vollerName: string;
+  speicher: BenutzerSpeicherStatus;
+}
+
 export interface PluginCoreStorageQuotaScope {
   getClubStorage(clubId: string): Promise<ClubSpeicherStatus | null>;
   setClubQuota(
@@ -733,21 +757,24 @@ export interface PluginCoreStorageQuotaScope {
   reconcileClubUsage(clubId: string, exactUsedBytes: number): Promise<ClubSpeicherStatus | null>;
   getDefaultQuota(): Promise<CoreStorageDefaultQuota>;
   setDefaultQuota(params: CoreStorageDefaultQuota): Promise<CoreStorageDefaultQuota>;
+  /** Datensparsame Speicher-Metadaten aller Benutzer (ohne E-Mail/Rollen) für SidelineOS-storage. */
+  listUserStorages(): Promise<UserSpeicherUebersichtEintrag[]>;
   /** Persönlicher User-Speicherpool (#31, Startwert 0 MB). */
-  getUserStorage?(userUuid: string): Promise<BenutzerSpeicherStatus | null>;
-  setUserQuota?(
+  getUserStorage(userUuid: string): Promise<BenutzerSpeicherStatus | null>;
+  setUserQuota(
     userUuid: string,
     params: { quotaBytes: number | null; softLimitPercent?: number }
   ): Promise<BenutzerSpeicherStatus | null>;
-  getDefaultUserQuota?(): Promise<CoreStorageDefaultQuota>;
-  setDefaultUserQuota?(params: CoreStorageDefaultQuota): Promise<CoreStorageDefaultQuota>;
+  reconcileUserUsage(userUuid: string, exactUsedBytes: number): Promise<BenutzerSpeicherStatus | null>;
+  getDefaultUserQuota(): Promise<CoreStorageDefaultQuota>;
+  setDefaultUserQuota(params: CoreStorageDefaultQuota): Promise<CoreStorageDefaultQuota>;
 }
 
 export interface PluginCoreStorageNodesScope {
   getClubNode(clubId: string): Promise<string | null>;
   assignClubNode(clubId: string, nodeId: string): Promise<ClubSpeicherStatus | null>;
-  getUserNode?(userUuid: string): Promise<string | null>;
-  assignUserNode?(userUuid: string, nodeId: string): Promise<BenutzerSpeicherStatus | null>;
+  getUserNode(userUuid: string): Promise<string | null>;
+  assignUserNode(userUuid: string, nodeId: string): Promise<BenutzerSpeicherStatus | null>;
 }
 
 export interface RegisteredStorageDriverInfo {

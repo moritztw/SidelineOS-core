@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type {
   NotificationDispatchErgebnis,
   NotificationPayload,
@@ -24,7 +25,7 @@ import {
   fuehrePluginMigrationAus,
   type CoreDatabaseClient,
 } from '../db/client.ts';
-import type { CoreRepository } from '../db/coreRepository.ts';
+import { hashEinladungsToken, type CoreRepository } from '../db/coreRepository.ts';
 import type { StorageBroker } from '../gateway/storageBroker.ts';
 import type { MinimalArchiveInstaller } from '../runtime/archiveInstaller.ts';
 import { hashPasswort } from '../security.ts';
@@ -428,7 +429,64 @@ export class PluginBackendHost {
             },
             hashPasswort(input.passwort)
           ),
-        updateUser: (uuid, patch) => this.repo.aktualisiereBenutzer(uuid, patch),
+        updateUser: async (uuid, patch) => {
+          const ziel = await this.repo.findeBenutzerNachUuid(uuid);
+          if (!ziel) return null;
+          if (
+            ziel.konto.istSysadmin &&
+            ((patch.accountStatus && patch.accountStatus !== 'ACTIVE') ||
+              patch.istSysadmin === false)
+          ) {
+            const alle = await this.repo.listeBenutzer();
+            const andereAktiveAdmins = alle.filter(
+              (u) => u.uuid !== uuid && u.istSysadmin && (u.accountStatus ?? 'ACTIVE') === 'ACTIVE'
+            );
+            if (andereAktiveAdmins.length === 0) {
+              throw erstelleStatusFehler(
+                409,
+                'Der letzte aktive Sysadmin darf nicht gesperrt oder herabgestuft werden.'
+              );
+            }
+          }
+          return this.repo.aktualisiereBenutzer(uuid, patch);
+        },
+        createPasswordResetToken: async (uuid, expiresInHours = 24) => {
+          const ziel = await this.repo.findeBenutzerNachUuid(uuid);
+          if (!ziel) {
+            throw erstelleStatusFehler(404, 'Benutzer nicht gefunden.');
+          }
+          const stunden = Math.max(1, Math.min(168, Math.floor(expiresInHours)));
+          const token = crypto.randomBytes(24).toString('base64url');
+          const gueltigBis = new Date(Date.now() + stunden * 3600 * 1000).toISOString();
+          await this.repo.setzePasswortResetToken(uuid, hashEinladungsToken(token), gueltigBis);
+          return { token, gueltigBis };
+        },
+        deleteUser: async (uuid) => {
+          if (uuid === params.user.uuid) {
+            throw erstelleStatusFehler(
+              409,
+              'Das eigene aktive Sysadmin-Konto kann nicht gelöscht werden.'
+            );
+          }
+          const ziel = await this.repo.findeBenutzerNachUuid(uuid);
+          if (!ziel) return false;
+          if (ziel.konto.istSysadmin) {
+            const alle = await this.repo.listeBenutzer();
+            const andereAktiveAdmins = alle.filter(
+              (u) => u.uuid !== uuid && u.istSysadmin && (u.accountStatus ?? 'ACTIVE') === 'ACTIVE'
+            );
+            if (andereAktiveAdmins.length === 0) {
+              throw erstelleStatusFehler(
+                409,
+                'Der letzte aktive Sysadmin darf nicht gelöscht werden.'
+              );
+            }
+          }
+          await this.repo.loescheBenutzerDsgvo(uuid);
+          return true;
+        },
+        getRegistrationMode: () => this.repo.holeRegistrierungsModus(),
+        setRegistrationMode: (mode) => this.repo.speichereRegistrierungsModus(mode),
       };
     }
 
@@ -515,6 +573,29 @@ export class PluginBackendHost {
           }
           return this.repo.speichereStandardSpeicherQuota(defaultCfg);
         },
+        listUserStorages: async () => {
+          if (!istSysadmin) {
+            throw erstelleStatusFehler(
+              403,
+              'Nur Sysadmins/Storage-Plugins dürfen die Benutzer-Speicherübersicht lesen.'
+            );
+          }
+          const benutzer = await this.repo.listeBenutzer();
+          return benutzer.map((u) => ({
+            uuid: u.uuid,
+            benutzername: u.benutzername,
+            vollerName: u.vollerName,
+            speicher: u.speicher ?? {
+              nodeId: 'default',
+              quotaBytes: 0,
+              usedBytes: 0,
+              softLimitPercent: 90,
+              auslastungProzent: 100,
+              softLimitErreicht: true,
+              hardLimitErreicht: true,
+            },
+          }));
+        },
         getUserStorage: async (userUuid) => {
           if (!istSysadmin && params.user.uuid !== userUuid) {
             throw erstelleStatusFehler(403, 'Kein Zugriff auf fremde Benutzer-Speicherdaten.');
@@ -526,6 +607,15 @@ export class PluginBackendHost {
             throw erstelleStatusFehler(403, 'Nur Sysadmins dürfen Benutzer-Quotas ändern.');
           }
           return this.repo.setzeUserSpeicherQuota(userUuid, q);
+        },
+        reconcileUserUsage: (userUuid, exactUsedBytes) => {
+          if (!istSysadmin) {
+            throw erstelleStatusFehler(
+              403,
+              'Nur Sysadmins/Storage-Provider dürfen den Benutzer-Speicherverbrauch abgleichen.'
+            );
+          }
+          return this.repo.setzeExaktenUserSpeicherVerbrauch(userUuid, exactUsedBytes);
         },
         getDefaultUserQuota: () => this.repo.holeStandardUserSpeicherQuota(),
         setDefaultUserQuota: (defaultCfg) => {

@@ -1075,7 +1075,6 @@ export default function App() {
       if (pluginPanel) return pluginPanel;
       return (
         <SystemRecoveryPanel
-          aktuellerUserUuid={session.user.uuid}
           verfuegbareThemes={verfuegbareThemes}
           teamAkzentFarbe={aktivesTeam?.akzentFarbe}
           previewThemeRef={previewThemeRef}

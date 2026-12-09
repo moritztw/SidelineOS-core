@@ -2,15 +2,11 @@ import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } fr
 import {
   ArrowUpCircle,
   HardDrive,
-  KeyRound,
   PackagePlus,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
   Trash2,
-  UserCheck,
-  UserX,
-  Users,
   Wrench,
 } from 'lucide-react';
 import {
@@ -20,12 +16,7 @@ import {
   type PrivilegiertePluginPermission,
 } from '../../sdk/plugin.ts';
 import { STANDARD_THEME_REF, type VerfuegbaresThemeEintrag } from '../../shared/theme.ts';
-import type {
-  BenutzerKonto,
-  ClubSpeicherStatus,
-  RegistrierungsModus,
-  WartungsModusStatus,
-} from '../../shared/types.ts';
+import type { ClubSpeicherStatus, WartungsModusStatus } from '../../shared/types.ts';
 import {
   CoreApiError,
   coreApi,
@@ -39,7 +30,6 @@ import { formatiereBytes } from '../layout/SystemBanner.tsx';
 import { ThemeGallery } from '../theme/ThemeGallery.tsx';
 
 interface SystemRecoveryPanelProps {
-  aktuellerUserUuid?: string;
   verfuegbareThemes: VerfuegbaresThemeEintrag[];
   teamAkzentFarbe?: string | null;
   previewThemeRef?: string | null;
@@ -47,30 +37,15 @@ interface SystemRecoveryPanelProps {
   onSystemGeaendert: () => Promise<void>;
 }
 
-const MB_BYTES = 1024 * 1024;
-
-function bytesZuMbEingabe(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined) return '';
-  return String(Math.round(bytes / MB_BYTES));
-}
-
-function mbEingabeZuBytes(raw: string): number | null {
-  const clean = raw.trim();
-  if (!clean) return null;
-  const mb = Number(clean);
-  if (!Number.isFinite(mb) || mb < 0) return 0;
-  return Math.round(mb * MB_BYTES);
-}
-
 /**
  * Minimaler Core-Notfall- & System-Admin (`/admin/system/recovery`):
  * - Systemstatus, Wartungsmodus & Privilege-Separated Core-Updates (#34)
  * - `.tar.gz`-Archiv-Installer, Blue/Green-Upgrade & Rollback, Capabilities (#32)
- * - Registrierungs-Policy, minimale Benutzerverwaltung & persönlicher User-Storage-Pool (#31)
- * - Instanz-Theme & reine Speicher-Metadaten (strikt ohne Vereinsinhalte #23)
+ * - Instanz-Theme & reine Vereins-Speicher-Metadaten (strikt ohne Vereinsinhalte #23)
+ * - Benutzer-/Registrierungsverwaltung liegt in `SidelineOS-org-admin`,
+ *   Vereins- & Benutzer-Speicherlimits in `SidelineOS-storage`.
  */
 export function SystemRecoveryPanel({
-  aktuellerUserUuid,
   verfuegbareThemes,
   teamAkzentFarbe,
   previewThemeRef,
@@ -98,18 +73,6 @@ export function SystemRecoveryPanel({
   const [updateZielRef, setUpdateZielRef] = useState('');
   const [prueftUpdate, setPrueftUpdate] = useState(false);
 
-  // #31 Registrierung & Benutzer
-  const [registrationMode, setRegistrationMode] = useState<RegistrierungsModus>('invite_only');
-  const [benutzerListe, setBenutzerListe] = useState<BenutzerKonto[]>([]);
-  const [defaultUserQuotaMb, setDefaultUserQuotaMb] = useState<string>('0');
-  const [userQuotaEingaben, setUserQuotaEingaben] = useState<Record<string, string>>({});
-  const [erzeugterResetToken, setErzeugterResetToken] = useState<{
-    benutzername: string;
-    token: string;
-    gueltigBis: string;
-  } | null>(null);
-  const [loeschBestaetigungUuid, setLoeschBestaetigungUuid] = useState<string | null>(null);
-
   // #32 Plugin-Installer, Upgrade & Rollback
   const [archiveUrl, setArchiveUrl] = useState('');
   const [autoEnable, setAutoEnable] = useState(true);
@@ -126,12 +89,11 @@ export function SystemRecoveryPanel({
     setLaedt(true);
     setFehler(null);
     try {
-      const [statusRes, pluginsRes, clubsRes, maintRes, usersRes] = await Promise.all([
+      const [statusRes, pluginsRes, clubsRes, maintRes] = await Promise.all([
         coreApi.holeSystemStatus(),
         coreApi.listeSystemPlugins(),
         coreApi.listeClubsSpeicher(),
         coreApi.holeWartungUndUpdate(),
-        coreApi.listeSystemBenutzer(),
       ]);
       setStatus(statusRes);
       setAuswahlInstanzTheme(statusRes.instanzTheme || STANDARD_THEME_REF);
@@ -143,15 +105,6 @@ export function SystemRecoveryPanel({
       setWartungsNachricht(maintRes.maintenance.nachricht ?? '');
       setPreFlight(maintRes.preFlight);
       setUpdateStatus(maintRes.updateStatus);
-
-      setRegistrationMode(statusRes.registrationMode ?? 'invite_only');
-      setBenutzerListe(usersRes.users);
-      setDefaultUserQuotaMb(bytesZuMbEingabe(usersRes.defaultUserQuota.defaultQuotaBytes));
-      const nextMap: Record<string, string> = {};
-      for (const u of usersRes.users) {
-        nextMap[u.uuid] = bytesZuMbEingabe(u.speicher?.quotaBytes ?? 0);
-      }
-      setUserQuotaEingaben(nextMap);
     } catch (err) {
       setFehler(err instanceof CoreApiError ? err.message : 'Systemdaten nicht ladbar.');
     } finally {
@@ -409,114 +362,6 @@ export function SystemRecoveryPanel({
     }
   };
 
-  // ---- #31 Registrierungsmodus & Benutzer ----
-
-  const aendereRegistrierungsModus = async (modus: RegistrierungsModus) => {
-    setAktionLaeuft(true);
-    setFehler(null);
-    setMeldung(null);
-    try {
-      const res = await coreApi.setzeRegistrierungsModus(modus);
-      setRegistrationMode(res.registrationMode);
-      setMeldung(`Registrierungs-Modus auf "${res.registrationMode}" aktualisiert.`);
-      await onSystemGeaendert();
-    } catch (err) {
-      setFehler(err instanceof CoreApiError ? err.message : 'Registrierungs-Modus konnte nicht gespeichert werden.');
-    } finally {
-      setAktionLaeuft(false);
-    }
-  };
-
-  const speichereUserStandardQuota = async (e: FormEvent) => {
-    e.preventDefault();
-    setAktionLaeuft(true);
-    setFehler(null);
-    setMeldung(null);
-    try {
-      const bytes = mbEingabeZuBytes(defaultUserQuotaMb);
-      await coreApi.setzeUserStandardQuota({ defaultQuotaBytes: bytes });
-      setMeldung(
-        `Standard-Speicherlimit für neue Benutzer auf ${bytes === null ? 'Unbegrenzt' : formatiereBytes(bytes)} gesetzt.`
-      );
-      await ladeDaten();
-    } catch (err) {
-      setFehler(err instanceof CoreApiError ? err.message : 'Standard-Quota konnte nicht gespeichert werden.');
-    } finally {
-      setAktionLaeuft(false);
-    }
-  };
-
-  const toggleBenutzerStatus = async (user: BenutzerKonto) => {
-    setAktionLaeuft(true);
-    setFehler(null);
-    setMeldung(null);
-    const naechster = user.accountStatus === 'SUSPENDED' ? 'ACTIVE' : 'SUSPENDED';
-    try {
-      await coreApi.aktualisiereSystemBenutzer(user.uuid, { accountStatus: naechster });
-      setMeldung(
-        naechster === 'SUSPENDED'
-          ? `Benutzer @${user.benutzername} wurde gesperrt (aktive Sessions beendet).`
-          : `Benutzer @${user.benutzername} wurde wieder aktiviert.`
-      );
-      await ladeDaten();
-    } catch (err) {
-      setFehler(err instanceof CoreApiError ? err.message : 'Kontostatus konnte nicht geändert werden.');
-    } finally {
-      setAktionLaeuft(false);
-    }
-  };
-
-  const erzeugeResetToken = async (user: BenutzerKonto) => {
-    setAktionLaeuft(true);
-    setFehler(null);
-    try {
-      const res = await coreApi.erzeugePasswortResetToken(user.uuid);
-      setErzeugterResetToken({
-        benutzername: user.benutzername,
-        token: res.token,
-        gueltigBis: res.gueltigBis,
-      });
-    } catch (err) {
-      setFehler(err instanceof CoreApiError ? err.message : 'Reset-Token konnte nicht erzeugt werden.');
-    } finally {
-      setAktionLaeuft(false);
-    }
-  };
-
-  const speichereUserQuota = async (user: BenutzerKonto) => {
-    setAktionLaeuft(true);
-    setFehler(null);
-    setMeldung(null);
-    try {
-      const bytes = mbEingabeZuBytes(userQuotaEingaben[user.uuid] ?? '');
-      await coreApi.setzeUserSpeicherQuota(user.uuid, bytes);
-      setMeldung(
-        `Persönliches Speicherlimit für @${user.benutzername} auf ${bytes === null ? 'Unbegrenzt' : formatiereBytes(bytes)} gesetzt.`
-      );
-      await ladeDaten();
-    } catch (err) {
-      setFehler(err instanceof CoreApiError ? err.message : 'Benutzer-Quota konnte nicht gespeichert werden.');
-    } finally {
-      setAktionLaeuft(false);
-    }
-  };
-
-  const loescheBenutzer = async (user: BenutzerKonto) => {
-    setAktionLaeuft(true);
-    setFehler(null);
-    setMeldung(null);
-    try {
-      await coreApi.loescheSystemBenutzer(user.uuid);
-      setLoeschBestaetigungUuid(null);
-      setMeldung(`Benutzerkonto @${user.benutzername} wurde DSGVO-konform gelöscht.`);
-      await ladeDaten();
-    } catch (err) {
-      setFehler(err instanceof CoreApiError ? err.message : 'Benutzer konnte nicht gelöscht werden.');
-    } finally {
-      setAktionLaeuft(false);
-    }
-  };
-
   // ---- Theme ----
 
   const waehleInstanzThemeVorschau = (theme: string) => {
@@ -563,8 +408,11 @@ export function SystemRecoveryPanel({
           Notfall-Administration & Systemstatus
         </h1>
         <p className="mt-1 text-xs text-sl-muted">
-          Core-Basisverwaltung für Plugins, Updates, Wartungsmodus, Registrierung und
-          System-Metadaten (strikt ohne Zugriff auf Vereinsinhalte).
+          Core-Notfallverwaltung für Plugins, Updates, Wartungsmodus und System-Metadaten (strikt
+          ohne Vereinsinhalte). Benutzerverwaltung &amp; Registrierung werden über{' '}
+          <span className="font-mono">SidelineOS-org-admin</span>, Vereins- &amp;
+          Benutzer-Speicherlimits über <span className="font-mono">SidelineOS-storage</span>{' '}
+          verwaltet.
         </p>
       </header>
 
@@ -1025,225 +873,6 @@ export function SystemRecoveryPanel({
             })}
           </div>
         )}
-      </div>
-
-      {/* Registrierung & Minimale Sysadmin-Benutzerverwaltung (#31) */}
-      <div className="sl-panel space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Users className="h-4 w-4 text-sl-accent" aria-hidden="true" />
-            <h2 className="text-sm font-semibold text-sl-heading">
-              Registrierung & Benutzerverwaltung
-            </h2>
-          </div>
-
-          <div className="flex items-center gap-2 text-xs">
-            <label className="text-sl-muted" htmlFor="reg-mode-select">
-              Registrierungs-Modus:
-            </label>
-            <select
-              id="reg-mode-select"
-              value={registrationMode}
-              disabled={aktionLaeuft}
-              onChange={(e) => void aendereRegistrierungsModus(e.target.value as RegistrierungsModus)}
-              className="sl-input px-2.5 py-1.5 text-xs"
-            >
-              <option value="invite_only">Nur per Einladung (Standard)</option>
-              <option value="open">Offen (Selbstregistrierung /register)</option>
-              <option value="closed">Geschlossen</option>
-            </select>
-          </div>
-        </div>
-
-        {/* Globales Standard-User-Storage-Quota (Startwert 0 MB) */}
-        <form
-          onSubmit={speichereUserStandardQuota}
-          className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-sl-border bg-sl-canvas px-3 py-2.5 text-xs"
-        >
-          <span className="text-sl-muted">
-            Standard-Speicherlimit für neue Benutzer („Mein Bereich“, <span className="font-mono">0</span> = Uploads gesperrt, leer = unbegrenzt):
-          </span>
-          <div className="flex items-center gap-2">
-            <input
-              type="number"
-              min={0}
-              value={defaultUserQuotaMb}
-              onChange={(e) => setDefaultUserQuotaMb(e.target.value)}
-              placeholder="Unbegrenzt"
-              className="sl-input w-28 px-2.5 py-1 font-mono text-xs"
-            />
-            <span className="font-mono text-sl-subtle">MB</span>
-            <button
-              type="submit"
-              disabled={aktionLaeuft}
-              className="sl-btn-secondary py-1 text-xs"
-            >
-              Speichern
-            </button>
-          </div>
-        </form>
-
-        {erzeugterResetToken && (
-          <div
-            role="status"
-            className="rounded-md border border-sl-accent/50 bg-sl-canvas p-3 text-xs space-y-1"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold text-sl-heading">
-                Einmal-Passwort-Reset-Token für @{erzeugterResetToken.benutzername}
-              </span>
-              <button
-                type="button"
-                onClick={() => setErzeugterResetToken(null)}
-                className="text-[11px] text-sl-muted hover:text-sl-heading"
-              >
-                Schließen
-              </button>
-            </div>
-            <p className="font-mono text-sl-accent select-all break-all">
-              {erzeugterResetToken.token}
-            </p>
-            <p className="text-[11px] text-sl-subtle">
-              Gültig bis {erzeugterResetToken.gueltigBis}. Einlösbar auf der Login-Seite unter „Reset-Token einlösen“.
-            </p>
-          </div>
-        )}
-
-        <div className="overflow-x-auto">
-          <table className="sl-table text-xs">
-            <thead>
-              <tr>
-                <th className="py-2 pr-3 font-medium">Benutzer</th>
-                <th className="py-2 pr-3 font-medium">Status</th>
-                <th className="py-2 pr-3 font-medium">Persönl. Speicher (MB)</th>
-                <th className="py-2 font-medium text-right">Aktionen</th>
-              </tr>
-            </thead>
-            <tbody>
-              {benutzerListe.map((u) => {
-                const istGesperrt = u.accountStatus === 'SUSPENDED';
-                const istSelbst = u.uuid === aktuellerUserUuid;
-                return (
-                  <tr key={u.uuid}>
-                    <td className="py-2.5 pr-3">
-                      <div className="font-medium text-sl-heading">
-                        {u.vollerName}{' '}
-                        {u.istSysadmin && (
-                          <span className="font-mono text-[10px] text-sl-accent">SYSADMIN</span>
-                        )}
-                      </div>
-                      <div className="font-mono text-[11px] text-sl-subtle">
-                        @{u.benutzername} · {u.email}
-                      </div>
-                    </td>
-                    <td className="py-2.5 pr-3">
-                      <span
-                        className={`font-mono text-[11px] ${
-                          istGesperrt ? 'text-sl-danger-text' : 'text-sl-success-text'
-                        }`}
-                      >
-                        {istGesperrt ? 'GESPERRT' : 'AKTIV'}
-                      </span>
-                    </td>
-                    <td className="py-2.5 pr-3">
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-mono text-[11px] text-sl-subtle tabular-nums">
-                          {formatiereBytes(u.speicher?.usedBytes ?? 0)} /
-                        </span>
-                        <input
-                          type="number"
-                          min={0}
-                          value={userQuotaEingaben[u.uuid] ?? ''}
-                          onChange={(e) =>
-                            setUserQuotaEingaben((prev) => ({ ...prev, [u.uuid]: e.target.value }))
-                          }
-                          placeholder="∞"
-                          aria-label={`Speicherlimit in MB für ${u.benutzername}`}
-                          className="sl-input w-20 px-2 py-1 font-mono text-[11px]"
-                        />
-                        <button
-                          type="button"
-                          disabled={aktionLaeuft}
-                          onClick={() => void speichereUserQuota(u)}
-                          className="text-[11px] font-medium text-sl-accent hover:text-sl-accent-hover"
-                        >
-                          OK
-                        </button>
-                      </div>
-                    </td>
-                    <td className="py-2.5 text-right">
-                      <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          disabled={aktionLaeuft}
-                          onClick={() => void erzeugeResetToken(u)}
-                          title="Einmal-Passwort-Reset-Token erzeugen"
-                          className="inline-flex h-7 items-center gap-1 rounded border border-sl-border px-2 text-[11px] text-sl-muted hover:text-sl-heading"
-                        >
-                          <KeyRound className="h-3 w-3" aria-hidden="true" />
-                          <span>Reset</span>
-                        </button>
-
-                        {!istSelbst && (
-                          <button
-                            type="button"
-                            disabled={aktionLaeuft}
-                            onClick={() => void toggleBenutzerStatus(u)}
-                            title={istGesperrt ? 'Konto aktivieren' : 'Konto sperren'}
-                            className="inline-flex h-7 items-center gap-1 rounded border border-sl-border px-2 text-[11px] text-sl-muted hover:text-sl-heading"
-                          >
-                            {istGesperrt ? (
-                              <>
-                                <UserCheck className="h-3 w-3 text-sl-success-text" aria-hidden="true" />
-                                <span>Aktivieren</span>
-                              </>
-                            ) : (
-                              <>
-                                <UserX className="h-3 w-3 text-sl-warning-text" aria-hidden="true" />
-                                <span>Sperren</span>
-                              </>
-                            )}
-                          </button>
-                        )}
-
-                        {!istSelbst &&
-                          (loeschBestaetigungUuid === u.uuid ? (
-                            <span className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                disabled={aktionLaeuft}
-                                onClick={() => void loescheBenutzer(u)}
-                                className="rounded border border-sl-danger/60 bg-sl-danger/15 px-2 py-1 text-[11px] font-medium text-sl-danger-text"
-                              >
-                                Endgültig löschen
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setLoeschBestaetigungUuid(null)}
-                                className="px-1.5 py-1 text-[11px] text-sl-muted"
-                              >
-                                Abbruch
-                              </button>
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={aktionLaeuft}
-                              onClick={() => setLoeschBestaetigungUuid(u.uuid)}
-                              aria-label={`Benutzer ${u.benutzername} DSGVO-konform löschen`}
-                              className="inline-flex h-7 w-7 items-center justify-center rounded border border-sl-border text-sl-muted hover:border-sl-danger hover:text-sl-danger-text"
-                            >
-                              <Trash2 className="h-3 w-3" aria-hidden="true" />
-                            </button>
-                          ))}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
       </div>
 
       {/* Instanz-Standard-Theme */}
