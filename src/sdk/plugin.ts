@@ -19,6 +19,7 @@ import type {
   TeamKontext,
   TeamMitgliedschaft,
   TeamRolle,
+  TeamSpeicherStatus,
   TeamStatus,
   WartungsModusStatus,
 } from '../shared/types.ts';
@@ -69,6 +70,7 @@ export type {
   TeamKontext,
   TeamMitgliedschaft,
   TeamRolle,
+  TeamSpeicherStatus,
   TeamStatus,
   WartungsModusStatus,
 } from '../shared/types.ts';
@@ -213,6 +215,7 @@ export interface PluginSettingsPanelDef {
   target: SettingsPanelZiel;
   group: string;
   label: string;
+  labelEn?: string;
   routeSegment: string;
   requiredClubRoles?: ClubRolle[];
   requiredTeamRoles?: TeamRolle[];
@@ -405,6 +408,19 @@ export interface StorageDriverCapabilities {
   multipartUpload: boolean;
 }
 
+export type StorageNodeOwnerScope = 'system' | `club:${string}` | `user:${string}`;
+
+export interface StorageDriverConfigField {
+  key: string;
+  label: string;
+  labelEn?: string;
+  type: 'text' | 'url' | 'password' | 'boolean' | 'select';
+  required: boolean;
+  placeholder?: string;
+  secret?: boolean;
+  options?: Array<{ value: string; label: string }>;
+}
+
 export interface StorageDriverNodeDescriptor {
   driverId: string;
   nodeId: string;
@@ -412,6 +428,8 @@ export interface StorageDriverNodeDescriptor {
   label: string;
   status: StorageDriverNodeStatus;
   isDefault: boolean;
+  /** Default bei bestehenden Drivern: 'system'. BYO-Nodes tragen 'club:<id>' oder 'user:<uuid>'. */
+  ownerScope?: StorageNodeOwnerScope;
   endpoint?: string;
   region?: string;
   bucket?: string;
@@ -439,6 +457,10 @@ export interface StorageDriverAdapter {
   readonly driverId: string;
   readonly label: string;
   readonly capabilities: StorageDriverCapabilities;
+  /** Optional: True, wenn der Driver mandantenisolierte BYO-Storage-Nodes unterstützt. */
+  readonly supportsSelfService?: boolean;
+  /** Deklaratives Konfigurationsschema für den Self-Service-Assistenten in SidelineOS-storage. */
+  readonly configSchema?: readonly StorageDriverConfigField[];
 
   // ---- Pflicht-Datenhandling (für alle Backends) ----
   listNodes(): Promise<StorageDriverNodeDescriptor[]>;
@@ -461,6 +483,22 @@ export interface StorageDriverAdapter {
     contentType?: string;
   }): Promise<{ key: string; size: number; etag?: string }>;
   deleteObject(params: { nodeId: string; key: string }): Promise<void>;
+
+  // ---- Optionale Self-Service-BYO-Operationen (Handshake 2.1) ----
+  testScopedNodeConfig?(params: {
+    ownerScope: `club:${string}` | `user:${string}`;
+    config: Record<string, unknown>;
+  }): Promise<{ ok: boolean; nachricht: string; latencyMs?: number }>;
+  upsertScopedNode?(params: {
+    ownerScope: `club:${string}` | `user:${string}`;
+    nodeId?: string;
+    label: string;
+    config: Record<string, unknown>;
+  }): Promise<StorageDriverNodeDescriptor>;
+  deleteScopedNode?(params: {
+    ownerScope: `club:${string}` | `user:${string}`;
+    nodeId: string;
+  }): Promise<void>;
 
   // ---- Optionale Direkt-Transfer-Operationen (Presigned URLs & Multipart) ----
   presignUpload?(params: {
@@ -752,6 +790,15 @@ export interface UserSpeicherUebersichtEintrag {
   speicher: BenutzerSpeicherStatus;
 }
 
+export interface TeamSpeicherUebersichtEintrag {
+  teamId: string;
+  clubId: string;
+  slug: string;
+  name: string;
+  status: TeamStatus;
+  speicher: TeamSpeicherStatus;
+}
+
 export interface PluginCoreStorageQuotaScope {
   getClubStorage(clubId: string): Promise<ClubSpeicherStatus | null>;
   setClubQuota(
@@ -761,6 +808,14 @@ export interface PluginCoreStorageQuotaScope {
   reconcileClubUsage(clubId: string, exactUsedBytes: number): Promise<ClubSpeicherStatus | null>;
   getDefaultQuota(): Promise<CoreStorageDefaultQuota>;
   setDefaultQuota(params: CoreStorageDefaultQuota): Promise<CoreStorageDefaultQuota>;
+  /** Optionale harte Team-Unterkontingente innerhalb eines Vereins-Pools (Handshake 2.5). */
+  listTeamStorages(clubId: string): Promise<TeamSpeicherUebersichtEintrag[]>;
+  getTeamStorage(teamId: string): Promise<TeamSpeicherStatus | null>;
+  setTeamQuota(
+    teamId: string,
+    params: { quotaBytes: number | null; softLimitPercent?: number }
+  ): Promise<TeamSpeicherStatus | null>;
+  reconcileTeamUsage(teamId: string, exactUsedBytes: number): Promise<TeamSpeicherStatus | null>;
   /** Datensparsame Speicher-Metadaten aller Benutzer (ohne E-Mail/Rollen) für SidelineOS-storage. */
   listUserStorages(): Promise<UserSpeicherUebersichtEintrag[]>;
   /** Persönlicher User-Speicherpool (#31, Startwert 0 MB). */
@@ -781,11 +836,25 @@ export interface PluginCoreStorageNodesScope {
   assignUserNode(userUuid: string, nodeId: string): Promise<BenutzerSpeicherStatus | null>;
 }
 
+/**
+ * Dedizierter Self-Service-Storage-Scope (Handshake 2.4, Option A):
+ * Verfügbar für freigegebene `storage:provider`-Plugins im `user`-Scope (jeder Benutzer für sich)
+ * sowie im `club`-Scope (für `CLUB_ADMIN` dieses Vereins / Sysadmin).
+ * Erlaubt ausschließlich das Umschalten zwischen eigenen BYO-Nodes (`ownerScope` passend) und `'default'`.
+ */
+export interface PluginSelfServiceStorageScope {
+  readonly ownerScope: `user:${string}` | `club:${string}`;
+  getOwnStorageStatus(): Promise<BenutzerSpeicherStatus | ClubSpeicherStatus | null>;
+  assignOwnNode(nodeId: string): Promise<BenutzerSpeicherStatus | ClubSpeicherStatus | null>;
+}
+
 export interface RegisteredStorageDriverInfo {
   pluginId: string;
   driverId: string;
   label: string;
   capabilities: StorageDriverCapabilities;
+  supportsSelfService?: boolean;
+  configSchema?: readonly StorageDriverConfigField[];
 }
 
 export interface PluginCoreStorageDriversScope {
@@ -922,6 +991,8 @@ export interface PluginBackendKontext {
   manifest: PluginManifest;
   db: PluginDbScope;
   storage?: PluginStorageScope;
+  /** Mandantenisolierter Self-Service-Storage-Scope (nur für freigegebene `storage:provider`-Plugins). */
+  selfServiceStorage?: PluginSelfServiceStorageScope;
   notifications?: PluginNotificationScope;
   coreAdmin?: PluginCoreAdminScope;
   user: BenutzerKonto;

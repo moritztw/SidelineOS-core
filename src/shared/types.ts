@@ -51,6 +51,8 @@ export interface BenutzerKonto {
 /** Speicherstatus eines Vereins- oder persönlichen Benutzer-Speicherpools (#21, #22, #24, #31). */
 export interface ClubSpeicherStatus {
   nodeId: string;
+  /** True, wenn der aktuell zugewiesene Storage-Node ein eigener BYO-Node (`user:<uuid>` / `club:<id>`) ist. */
+  istByoNode?: boolean;
   quotaBytes: number | null;
   usedBytes: number;
   softLimitPercent: number;
@@ -60,6 +62,17 @@ export interface ClubSpeicherStatus {
 }
 
 export type BenutzerSpeicherStatus = ClubSpeicherStatus;
+
+/** Optionales hartes Team-Unterkontingent innerhalb des Vereins-Speicherpools (Handshake 2.5). */
+export interface TeamSpeicherStatus {
+  /** `null` = kein eigenes Team-Limit (nutzt regulären Vereins-Pool). */
+  quotaBytes: number | null;
+  usedBytes: number;
+  softLimitPercent: number;
+  auslastungProzent: number | null;
+  softLimitErreicht: boolean;
+  hardLimitErreicht: boolean;
+}
 
 export interface ClubKontext {
   id: string;
@@ -77,6 +90,7 @@ export interface TeamKontext {
   name: string;
   status: TeamStatus;
   akzentFarbe: string;
+  speicher?: TeamSpeicherStatus;
   metadata: Record<string, unknown>;
   erstelltAm: string;
 }
@@ -223,6 +237,23 @@ export function berechneClubSpeicherStatus(params: {
     softLimitErreicht: prozent >= softLimitPercent,
     hardLimitErreicht: usedBytes >= quotaBytes,
   };
+}
+
+/**
+ * Berechnet den Speicherstatus eines optionalen Team-Unterkontingents (Handshake 2.5).
+ */
+export function berechneTeamSpeicherStatus(params: {
+  quotaBytes: number | null;
+  usedBytes: number;
+  softLimitPercent: number;
+}): TeamSpeicherStatus {
+  const { nodeId: _ignored, ...rest } = berechneClubSpeicherStatus({
+    nodeId: 'default',
+    quotaBytes: params.quotaBytes,
+    usedBytes: params.usedBytes,
+    softLimitPercent: params.softLimitPercent,
+  });
+  return rest;
 }
 
 /**

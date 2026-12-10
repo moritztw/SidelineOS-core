@@ -75,7 +75,7 @@ export function erstelleCoreApp(params: {
     });
   });
 
-  app.use('/api/v2/auth', erstelleAuthRouter(repo, config));
+  app.use('/api/v2/auth', erstelleAuthRouter(repo, config, storageBroker));
   app.use('/api/v2/notifications', erstelleNotificationsRouter(repo, config));
   app.use(
     '/api/v2/admin/system',

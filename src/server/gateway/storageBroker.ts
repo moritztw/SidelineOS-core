@@ -6,6 +6,7 @@ import {
   type StorageDriverAdapter,
   type StorageDriverNodeDescriptor,
   type StorageMultipartPartRef,
+  type StorageNodeOwnerScope,
   type StorageProviderAdapter,
 } from '../../sdk/plugin.ts';
 import type { BenutzerKonto, ClubKontext, TeamKontext } from '../../shared/types.ts';
@@ -23,6 +24,7 @@ export class StoragePolicyError extends Error {
       | 'NO_STORAGE_PROVIDER'
       | 'TEAM_ARCHIVED_READ_ONLY'
       | 'STORAGE_QUOTA_EXCEEDED'
+      | 'STORAGE_NODE_SCOPE_MISMATCH'
       | 'INVALID_STORAGE_INPUT',
     message: string
   ) {
@@ -254,6 +256,10 @@ export class StorageBroker {
       driverId: adapter.driverId,
       label: adapter.label,
       capabilities: { ...adapter.capabilities },
+      ...(adapter.supportsSelfService !== undefined
+        ? { supportsSelfService: Boolean(adapter.supportsSelfService) }
+        : {}),
+      ...(adapter.configSchema ? { configSchema: adapter.configSchema } : {}),
     }));
   }
 
@@ -304,6 +310,106 @@ export class StorageBroker {
     return this.activeProvider.adapter;
   }
 
+  /**
+   * Ermittelt gezielt den `ownerScope` eines Nodes (bevorzugt direkt über den betroffenen Driver).
+   * Legacy-Nodes ohne Driver-Registry oder `'default'` gelten abwärtskompatibel als `'system'`.
+   */
+  private async ermittleNodeOwnerScope(
+    rawNodeId: string
+  ): Promise<{ gefunden: boolean; ownerScope: StorageNodeOwnerScope }> {
+    const clean = rawNodeId.trim() || 'default';
+    if (clean === 'default') {
+      return { gefunden: true, ownerScope: 'system' };
+    }
+    const { driverId, nodeId } = parseQualifiedNodeId(clean);
+    if (driverId) {
+      const driver = this.drivers.get(driverId)?.adapter;
+      if (!driver) {
+        return { gefunden: false, ownerScope: 'system' };
+      }
+      const nodes = await driver.listNodes().catch(() => []);
+      const treffer = nodes.find((n) => n.qualifiedNodeId === clean || n.nodeId === nodeId);
+      if (!treffer) {
+        return { gefunden: false, ownerScope: 'system' };
+      }
+      return { gefunden: true, ownerScope: treffer.ownerScope ?? 'system' };
+    }
+
+    if (this.drivers.size === 0) {
+      return { gefunden: true, ownerScope: 'system' };
+    }
+    for (const { adapter } of this.drivers.values()) {
+      const nodes = await adapter.listNodes().catch(() => []);
+      const treffer = nodes.find((n) => n.qualifiedNodeId === clean || n.nodeId === clean);
+      if (treffer) {
+        return { gefunden: true, ownerScope: treffer.ownerScope ?? 'system' };
+      }
+    }
+    return { gefunden: false, ownerScope: 'system' };
+  }
+
+  /**
+   * Erzwingt harte Mandanten-Isolation (Handshake 2.2):
+   * Ein Scope darf ausschließlich `'system'` oder seinen exakt eigenen BYO-`ownerScope` adressieren.
+   */
+  async pruefeNodeScopeUndErmittleByo(params: {
+    nodeId: string;
+    erlaubterOwnerScope: `user:${string}` | `club:${string}`;
+  }): Promise<{ istByoNode: boolean; ownerScope: StorageNodeOwnerScope }> {
+    const { ownerScope } = await this.ermittleNodeOwnerScope(params.nodeId);
+    if (ownerScope !== 'system' && ownerScope !== params.erlaubterOwnerScope) {
+      throw new StoragePolicyError(
+        403,
+        'STORAGE_NODE_SCOPE_MISMATCH',
+        'Zugriff auf einen fremden BYO-Storage-Node wurde verweigert.'
+      );
+    }
+    return {
+      istByoNode: ownerScope === params.erlaubterOwnerScope,
+      ownerScope,
+    };
+  }
+
+  /**
+   * Validiert eine Self-Service-Node-Zuweisung (Handshake 2.4):
+   * Erlaubt ist nur `'default'` oder ein existierender Node mit exakt passendem `ownerScope`.
+   */
+  async pruefeSelfServiceNodeZuweisung(params: {
+    nodeId: string;
+    erlaubterOwnerScope: `user:${string}` | `club:${string}`;
+  }): Promise<void> {
+    const clean = params.nodeId.trim();
+    if (clean === 'default') return;
+    const { gefunden, ownerScope } = await this.ermittleNodeOwnerScope(clean);
+    if (!gefunden) {
+      throw new StoragePolicyError(
+        404,
+        'INVALID_STORAGE_INPUT',
+        `Ziel-Storage-Node "${clean}" wurde bei keinem aktiven Driver gefunden.`
+      );
+    }
+    if (ownerScope !== params.erlaubterOwnerScope) {
+      throw new StoragePolicyError(
+        403,
+        'STORAGE_NODE_SCOPE_MISMATCH',
+        'Self-Service-Zuweisung ist nur für eigene BYO-Nodes oder den Standard-System-Node ("default") zulässig.'
+      );
+    }
+  }
+
+  /** Non-throwing Hilfsmethode für Session-/Status-DTOs (z. B. UI-Anzeige BYO vs. System). */
+  async istNodeByoFuerScope(
+    nodeId: string,
+    erlaubterOwnerScope: `user:${string}` | `club:${string}`
+  ): Promise<boolean> {
+    try {
+      const { gefunden, ownerScope } = await this.ermittleNodeOwnerScope(nodeId);
+      return gefunden && ownerScope === erlaubterOwnerScope;
+    } catch {
+      return false;
+    }
+  }
+
   private async pruefeSchreibBerechtigung(params: {
     clubId: string;
     team?: TeamKontext | null;
@@ -322,14 +428,36 @@ export class StorageBroker {
       throw new StoragePolicyError(404, 'INVALID_STORAGE_INPUT', 'Verein nicht gefunden.');
     }
 
+    const { istByoNode } = await this.pruefeNodeScopeUndErmittleByo({
+      nodeId: club.speicher.nodeId,
+      erlaubterOwnerScope: `club:${club.id}`,
+    });
+
     const extra = Math.max(0, Math.floor(params.additionalBytes ?? 0));
-    if (club.speicher.quotaBytes !== null) {
+
+    // Handshake 2.3: Bei eigenem BYO-Node trägt der Verein die Kosten selbst -> System-Pool-413 überspringen
+    if (!istByoNode && club.speicher.quotaBytes !== null) {
       if (club.speicher.hardLimitErreicht || club.speicher.usedBytes + extra > club.speicher.quotaBytes) {
         throw new StoragePolicyError(
           413,
           'STORAGE_QUOTA_EXCEEDED',
           'Speicherlimit des Vereins erreicht (100 % Upload-Stopp). Lese- und Analysefunktionen bleiben verfügbar.'
         );
+      }
+    }
+
+    // Handshake 2.5: Optionales hartes Team-Unterkontingent (sofern quotaBytes !== null)
+    if (params.team) {
+      const aktuellesTeam = await this.repo.findeTeamNachId(params.team.id);
+      const teamSpeicher = aktuellesTeam?.speicher;
+      if (teamSpeicher && teamSpeicher.quotaBytes !== null) {
+        if (teamSpeicher.hardLimitErreicht || teamSpeicher.usedBytes + extra > teamSpeicher.quotaBytes) {
+          throw new StoragePolicyError(
+            413,
+            'STORAGE_QUOTA_EXCEEDED',
+            'Speicherlimit des Teams erreicht (100 % Upload-Stopp). Lese- und Analysefunktionen bleiben verfügbar.'
+          );
+        }
       }
     }
 
@@ -380,6 +508,9 @@ export class StorageBroker {
         });
         if (meta.fileSizeBytes > 0) {
           await this.repo.passeClubSpeicherVerbrauchAn(aktuellerClub.id, meta.fileSizeBytes);
+          if (params.team) {
+            await this.repo.passeTeamSpeicherVerbrauchAn(params.team.id, meta.fileSizeBytes);
+          }
         }
         return ergebnis;
       },
@@ -388,6 +519,10 @@ export class StorageBroker {
       getSignedDownloadUrl: async ({ objectPath, expiresInSeconds }) => {
         const adapter = this.holeAktivenAdapter();
         const aktuellerClub = (await this.repo.findeClubNachId(params.club.id)) ?? params.club;
+        await this.pruefeNodeScopeUndErmittleByo({
+          nodeId: aktuellerClub.speicher.nodeId,
+          erlaubterOwnerScope: `club:${aktuellerClub.id}`,
+        });
         const key = resolveKey(objectPath);
         return adapter.presignDownload({
           nodeId: aktuellerClub.speicher.nodeId,
@@ -416,6 +551,9 @@ export class StorageBroker {
         });
         if (meta.fileSizeBytes > 0) {
           await this.repo.passeClubSpeicherVerbrauchAn(aktuellerClub.id, meta.fileSizeBytes);
+          if (params.team) {
+            await this.repo.passeTeamSpeicherVerbrauchAn(params.team.id, meta.fileSizeBytes);
+          }
         }
         return {
           uploadId: init.uploadId,
@@ -464,6 +602,10 @@ export class StorageBroker {
       abortMultipartUpload: async ({ objectPath, uploadId }) => {
         const adapter = this.holeAktivenAdapter();
         const aktuellerClub = (await this.repo.findeClubNachId(params.club.id)) ?? params.club;
+        await this.pruefeNodeScopeUndErmittleByo({
+          nodeId: aktuellerClub.speicher.nodeId,
+          erlaubterOwnerScope: `club:${aktuellerClub.id}`,
+        });
         const key = resolveKey(objectPath);
         await adapter.abortMultipartUpload({
           nodeId: aktuellerClub.speicher.nodeId,
@@ -482,13 +624,21 @@ export class StorageBroker {
           );
         }
         const aktuellerClub = (await this.repo.findeClubNachId(params.club.id)) ?? params.club;
+        await this.pruefeNodeScopeUndErmittleByo({
+          nodeId: aktuellerClub.speicher.nodeId,
+          erlaubterOwnerScope: `club:${aktuellerClub.id}`,
+        });
         const key = resolveKey(objectPath);
         await adapter.deleteObject({
           nodeId: aktuellerClub.speicher.nodeId,
           key,
         });
         if (typeof estimatedBytes === 'number' && estimatedBytes > 0) {
-          await this.repo.passeClubSpeicherVerbrauchAn(aktuellerClub.id, -Math.floor(estimatedBytes));
+          const abzug = -Math.floor(estimatedBytes);
+          await this.repo.passeClubSpeicherVerbrauchAn(aktuellerClub.id, abzug);
+          if (params.team) {
+            await this.repo.passeTeamSpeicherVerbrauchAn(params.team.id, abzug);
+          }
         }
       },
     };
@@ -503,8 +653,15 @@ export class StorageBroker {
       throw new StoragePolicyError(404, 'INVALID_STORAGE_INPUT', 'Benutzerkonto nicht gefunden oder gesperrt.');
     }
     const speicher = gefunden.konto.speicher;
+    const nodeId = speicher?.nodeId ?? 'default';
+    const { istByoNode } = await this.pruefeNodeScopeUndErmittleByo({
+      nodeId,
+      erlaubterOwnerScope: `user:${gefunden.konto.uuid}`,
+    });
+
     const extra = Math.max(0, Math.floor(params.additionalBytes ?? 0));
-    if (speicher && speicher.quotaBytes !== null) {
+    // Handshake 2.3: Bei eigenem BYO-Node trägt der Benutzer die Kosten selbst -> System-0-MB/413 überspringen
+    if (!istByoNode && speicher && speicher.quotaBytes !== null) {
       if (speicher.quotaBytes === 0) {
         throw new StoragePolicyError(
           413,
@@ -544,9 +701,14 @@ export class StorageBroker {
         objectPath,
       }).key;
 
-    const holeUserNodeId = async (): Promise<string> => {
+    const holeUndPruefeUserNodeId = async (): Promise<string> => {
       const aktuell = await this.repo.findeBenutzerNachUuid(params.user.uuid);
-      return aktuell?.konto.speicher?.nodeId ?? params.user.speicher?.nodeId ?? 'default';
+      const nodeId = aktuell?.konto.speicher?.nodeId ?? params.user.speicher?.nodeId ?? 'default';
+      await this.pruefeNodeScopeUndErmittleByo({
+        nodeId,
+        erlaubterOwnerScope: `user:${params.user.uuid}`,
+      });
+      return nodeId;
     };
 
     return {
@@ -577,7 +739,7 @@ export class StorageBroker {
 
       getSignedDownloadUrl: async ({ objectPath, expiresInSeconds }) => {
         const adapter = this.holeAktivenAdapter();
-        const nodeId = await holeUserNodeId();
+        const nodeId = await holeUndPruefeUserNodeId();
         const key = resolveKey(objectPath);
         return adapter.presignDownload({
           nodeId,
@@ -646,7 +808,7 @@ export class StorageBroker {
 
       abortMultipartUpload: async ({ objectPath, uploadId }) => {
         const adapter = this.holeAktivenAdapter();
-        const nodeId = await holeUserNodeId();
+        const nodeId = await holeUndPruefeUserNodeId();
         const key = resolveKey(objectPath);
         await adapter.abortMultipartUpload({
           nodeId,
@@ -657,7 +819,7 @@ export class StorageBroker {
 
       deleteObject: async (objectPath, estimatedBytes) => {
         const adapter = this.holeAktivenAdapter();
-        const nodeId = await holeUserNodeId();
+        const nodeId = await holeUndPruefeUserNodeId();
         const key = resolveKey(objectPath);
         await adapter.deleteObject({ nodeId, key });
         if (typeof estimatedBytes === 'number' && estimatedBytes > 0) {

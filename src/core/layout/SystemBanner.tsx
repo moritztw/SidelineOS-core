@@ -38,8 +38,12 @@ export function SystemBanner({
     club?.clubRolle === 'CLUB_ADMIN' || team?.effektiveTeamRolle === 'TEAM_ADMIN';
 
   const zeigeWartungsHinweis = Boolean(istSysadmin && maintenance?.aktiv);
-  const zeigeSpeicherWarnung =
-    Boolean(istAdmin && club && (club.speicher.softLimitErreicht || club.speicher.hardLimitErreicht));
+  const zeigeSpeicherWarnung = Boolean(
+    istAdmin &&
+      club &&
+      !club.speicher.istByoNode &&
+      (club.speicher.softLimitErreicht || club.speicher.hardLimitErreicht)
+  );
   const zeigeArchivHinweis = team?.status === 'ARCHIVED';
 
   if (!zeigeWartungsHinweis && !zeigeSpeicherWarnung && !zeigeArchivHinweis) return null;

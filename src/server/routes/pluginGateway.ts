@@ -507,12 +507,18 @@ export function erstellePluginGatewayRouter(params: {
       res.status(status ? 403 : 404).json({ fehler: `Plugin "${pluginId}" ist nicht aktiv.` });
       return;
     }
-    if (!status.manifest.navigation.scopes.includes('user')) {
+    const istAccountSystemPanel =
+      status.manifest.navigation.surface === 'system' &&
+      status.manifest.permissions.includes('ui:account-panel') &&
+      Boolean(status.manifest.navigation.settingsPanels?.some((p) => p.target === 'account'));
+
+    if (!istAccountSystemPanel && !status.manifest.navigation.scopes.includes('user')) {
       res.status(403).json({ fehler: `Plugin "${pluginId}" unterstützt den persönlichen Bereich ("user") nicht.` });
       return;
     }
 
-    const aktivFuerUser = await repo.istScopeModulAktiv('user', user.uuid, pluginId);
+    const aktivFuerUser =
+      istAccountSystemPanel || (await repo.istScopeModulAktiv('user', user.uuid, pluginId));
     if (!aktivFuerUser) {
       res.status(403).json({
         fehler: `Modul "${pluginId}" ist in deinem persönlichen Bereich nicht aktiviert.`,

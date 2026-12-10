@@ -230,7 +230,7 @@ export function AccountPanel({
           </p>
         </div>
 
-        {/* Persönlicher Speicherpool (#31) */}
+        {/* Persönlicher Speicherpool (#31 & BYO-Storage) */}
         {user.speicher && (
           <div className="sl-panel space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -241,17 +241,25 @@ export function AccountPanel({
                 </h2>
               </div>
               <span className="font-mono text-xs text-sl-primary tabular-nums">
-                {formatiereBytes(user.speicher.usedBytes)} /{' '}
-                {user.speicher.quotaBytes === null
-                  ? 'Unbegrenzt'
-                  : formatiereBytes(user.speicher.quotaBytes)}
+                {user.speicher.istByoNode
+                  ? `${formatiereBytes(user.speicher.usedBytes)} · Eigener Speicher (BYO)`
+                  : `${formatiereBytes(user.speicher.usedBytes)} / ${
+                      user.speicher.quotaBytes === null
+                        ? 'Unbegrenzt'
+                        : formatiereBytes(user.speicher.quotaBytes)
+                    }`}
               </span>
             </div>
-            {user.speicher.quotaBytes === 0 ? (
+            {user.speicher.istByoNode ? (
+              <p className="text-xs text-sl-muted">
+                Eigener BYO-Node aktiv: <span className="font-mono">{user.speicher.nodeId}</span>.
+                System-Speicherlimits werden für diesen Node übersprungen.
+              </p>
+            ) : user.speicher.quotaBytes === 0 ? (
               <p className="text-xs text-sl-muted">
                 Dein persönliches Dateikontingent beträgt aktuell <span className="font-mono">0 B</span>{' '}
                 (Uploads im persönlichen Bereich sind deaktiviert). Dein System-Administrator kann
-                bei Bedarf Speicher freigeben.
+                Speicher freigeben – oder verbinde einen eigenen Speicher unter „Mein Speicher“.
               </p>
             ) : (
               <p className="text-xs text-sl-muted">

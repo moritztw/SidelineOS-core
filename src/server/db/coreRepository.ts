@@ -8,6 +8,7 @@ import { istPrivilegierteCapability } from '../../sdk/plugin.ts';
 import { normalisiereSprache } from '../../shared/i18n.ts';
 import {
   berechneClubSpeicherStatus,
+  berechneTeamSpeicherStatus,
   ermittleEffektiveTeamRolle,
   type BenutzerAccountStatus,
   type BenutzerKonto,
@@ -28,6 +29,7 @@ import {
   type TeamKontext,
   type TeamMitgliedschaft,
   type TeamRolle,
+  type TeamSpeicherStatus,
   type TeamStatus,
   type WartungsModusStatus,
 } from '../../shared/types.ts';
@@ -208,6 +210,11 @@ function mapClubRow(row: Record<string, unknown>): ClubKontext {
 
 function mapTeamRow(row: Record<string, unknown>): TeamKontext {
   const status = row.status === 'ARCHIVED' ? 'ARCHIVED' : 'ACTIVE';
+  const quotaRaw = row.storage_quota_bytes;
+  const quotaBytes =
+    quotaRaw === null || quotaRaw === undefined ? null : Number(quotaRaw);
+  const usedBytes = Number(row.storage_used_bytes ?? 0);
+  const softLimitPercent = Number(row.storage_soft_limit_percent ?? 90);
   return {
     id: String(row.id),
     clubId: String(row.club_id),
@@ -215,6 +222,11 @@ function mapTeamRow(row: Record<string, unknown>): TeamKontext {
     name: String(row.name),
     status,
     akzentFarbe: String(row.accent_color ?? '#F59E0B'),
+    speicher: berechneTeamSpeicherStatus({
+      quotaBytes,
+      usedBytes,
+      softLimitPercent,
+    }),
     metadata: parseJsonObject(row.metadata),
     erstelltAm: isoString(row.created_at),
   };
@@ -1042,6 +1054,57 @@ export class CoreRepository {
       [teamId, status]
     );
     return res.rows[0] ? mapTeamRow(res.rows[0]) : null;
+  }
+
+  /** Setzt ein optionales hartes Team-Unterkontingent (NULL = kein eigenes Limit, Handshake 2.5). */
+  async setzeTeamSpeicherQuota(
+    teamId: string,
+    params: { quotaBytes: number | null; softLimitPercent?: number }
+  ): Promise<TeamSpeicherStatus | null> {
+    const vorhanden = await this.findeTeamNachId(teamId);
+    if (!vorhanden) return null;
+    const soft =
+      params.softLimitPercent !== undefined
+        ? Math.max(50, Math.min(99, Math.floor(params.softLimitPercent)))
+        : (vorhanden.speicher?.softLimitPercent ?? 90);
+    const quota =
+      params.quotaBytes === null ? null : Math.max(0, Math.floor(params.quotaBytes));
+
+    const res = await this.db.query(
+      `UPDATE core.teams
+       SET storage_quota_bytes = $2, storage_soft_limit_percent = $3
+       WHERE id = $1
+       RETURNING *`,
+      [teamId, quota, soft]
+    );
+    return res.rows[0] ? mapTeamRow(res.rows[0]).speicher ?? null : null;
+  }
+
+  async passeTeamSpeicherVerbrauchAn(
+    teamId: string,
+    deltaBytes: number
+  ): Promise<TeamSpeicherStatus | null> {
+    const delta = Math.trunc(deltaBytes);
+    const res = await this.db.query(
+      `UPDATE core.teams
+       SET storage_used_bytes = GREATEST(0, storage_used_bytes + $2)
+       WHERE id = $1
+       RETURNING *`,
+      [teamId, delta]
+    );
+    return res.rows[0] ? mapTeamRow(res.rows[0]).speicher ?? null : null;
+  }
+
+  async setzeExaktenTeamSpeicherVerbrauch(
+    teamId: string,
+    exactUsedBytes: number
+  ): Promise<TeamSpeicherStatus | null> {
+    const bytes = Math.max(0, Math.floor(exactUsedBytes));
+    const res = await this.db.query(
+      `UPDATE core.teams SET storage_used_bytes = $2 WHERE id = $1 RETURNING *`,
+      [teamId, bytes]
+    );
+    return res.rows[0] ? mapTeamRow(res.rows[0]).speicher ?? null : null;
   }
 
   // ---- Getrennte Club- & Team-Mitgliedschaften + RBAC-Kaskade (#23, #26) ----

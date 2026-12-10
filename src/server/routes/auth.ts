@@ -4,6 +4,7 @@ import { STANDARD_THEME_REF } from '../../shared/theme.ts';
 import type { ProfilSichtbarkeit } from '../../shared/types.ts';
 import type { CoreServerConfig } from '../config.ts';
 import { hashEinladungsToken, type CoreRepository } from '../db/coreRepository.ts';
+import type { StorageBroker } from '../gateway/storageBroker.ts';
 import {
   loescheSessionCookie,
   requireAuth,
@@ -26,7 +27,11 @@ async function ladeInstanzTheme(repo: CoreRepository): Promise<string> {
   return setting?.defaultTheme?.trim() || STANDARD_THEME_REF;
 }
 
-export function erstelleAuthRouter(repo: CoreRepository, config: CoreServerConfig): Router {
+export function erstelleAuthRouter(
+  repo: CoreRepository,
+  config: CoreServerConfig,
+  storageBroker?: StorageBroker
+): Router {
   const router = Router();
   const auth = requireAuth(repo, config);
   const registerRateLimit = erstelleRateLimiter({
@@ -296,9 +301,38 @@ export function erstelleAuthRouter(repo: CoreRepository, config: CoreServerConfi
           version: p.version,
         }));
 
+      const angereicherterUser =
+        user.speicher && storageBroker
+          ? {
+              ...user,
+              speicher: {
+                ...user.speicher,
+                istByoNode: await storageBroker.istNodeByoFuerScope(
+                  user.speicher.nodeId,
+                  `user:${user.uuid}`
+                ),
+              },
+            }
+          : user;
+
+      const angereicherteClubs = storageBroker
+        ? await Promise.all(
+            kontext.clubs.map(async (c) => ({
+              ...c,
+              speicher: {
+                ...c.speicher,
+                istByoNode: await storageBroker.istNodeByoFuerScope(
+                  c.speicher.nodeId,
+                  `club:${c.id}`
+                ),
+              },
+            }))
+          )
+        : kontext.clubs;
+
       res.json({
-        user,
-        clubs: kontext.clubs,
+        user: angereicherterUser,
+        clubs: angereicherteClubs,
         teams: kontext.teams,
         scopeModules: {
           user: userModules,

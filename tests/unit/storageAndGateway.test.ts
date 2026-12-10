@@ -940,5 +940,509 @@ describe('Abstrakter StorageBroker (#21, #22, #24), Archiv-ReadOnly (#25) & Capa
     appBundle.pluginHost.entferneBackendPlugin('storage-driver-b');
     appBundle.pluginHost.entferneBackendPlugin('storage-driver-broken');
   });
+
+  it('BYO-Storage (Handshake 2.1–2.4): ownerScope-Isolation (403), BYO-Quota-Bypass, ctx.selfServiceStorage & Account-System-Panel', async () => {
+    const userA = await appBundle.repo.erstelleBenutzer(
+      { benutzername: 'byo_user_a', vollerName: 'BYO User A', email: 'byo-a@test.de' },
+      hashPasswort('Geheim1234!')
+    );
+    const userB = await appBundle.repo.erstelleBenutzer(
+      { benutzername: 'byo_user_b', vollerName: 'BYO User B', email: 'byo-b@test.de' },
+      hashPasswort('Geheim1234!')
+    );
+    const clubA = await appBundle.repo.erstelleClub({
+      slug: 'byo-club-a',
+      name: 'BYO Club A',
+      storageQuotaBytes: 1000, // winzige System-Quota
+    });
+    const clubB = await appBundle.repo.erstelleClub({
+      slug: 'byo-club-b',
+      name: 'BYO Club B',
+      storageQuotaBytes: 1000,
+    });
+    await appBundle.repo.speichereClubMitgliedschaft({
+      userUuid: userA.uuid,
+      clubId: clubA.id,
+      rolle: 'CLUB_ADMIN',
+    });
+
+    const byoNodes: StorageDriverNodeDescriptor[] = [
+      {
+        driverId: 'byo-s3',
+        nodeId: 'sys-main',
+        qualifiedNodeId: 'byo-s3:sys-main',
+        label: 'System S3',
+        status: 'ACTIVE',
+        isDefault: true,
+        ownerScope: 'system',
+      },
+      {
+        driverId: 'byo-s3',
+        nodeId: 'u-a-bucket',
+        qualifiedNodeId: 'byo-s3:u-a-bucket',
+        label: 'User A Bucket',
+        status: 'ACTIVE',
+        isDefault: false,
+        ownerScope: `user:${userA.uuid}`,
+      },
+      {
+        driverId: 'byo-s3',
+        nodeId: 'u-b-bucket',
+        qualifiedNodeId: 'byo-s3:u-b-bucket',
+        label: 'User B Bucket',
+        status: 'ACTIVE',
+        isDefault: false,
+        ownerScope: `user:${userB.uuid}`,
+      },
+      {
+        driverId: 'byo-s3',
+        nodeId: 'c-a-bucket',
+        qualifiedNodeId: 'byo-s3:c-a-bucket',
+        label: 'Club A Bucket',
+        status: 'ACTIVE',
+        isDefault: false,
+        ownerScope: `club:${clubA.id}`,
+      },
+      {
+        driverId: 'byo-s3',
+        nodeId: 'c-b-bucket',
+        qualifiedNodeId: 'byo-s3:c-b-bucket',
+        label: 'Club B Bucket',
+        status: 'ACTIVE',
+        isDefault: false,
+        ownerScope: `club:${clubB.id}`,
+      },
+    ];
+
+    const byoDriver: StorageDriverAdapter = {
+      driverId: 'byo-s3',
+      label: 'BYO S3 Driver',
+      capabilities: { directPresignedUrls: true, multipartUpload: true },
+      supportsSelfService: true,
+      configSchema: [
+        { key: 'endpoint', label: 'Endpoint', type: 'url', required: true },
+        { key: 'secretAccessKey', label: 'Secret', type: 'password', required: true, secret: true },
+      ],
+      listNodes: async () => byoNodes,
+      healthCheck: async () => ({ ok: true, nachricht: 'OK', latencyMs: 3 }),
+      statObject: async () => null,
+      listObjects: async () => ({ objects: [], isTruncated: false }),
+      readObjectStream: async () => ({ body: new Uint8Array(), size: 0 }),
+      writeObjectStream: async ({ key, body }) => ({ key, size: body.byteLength }),
+      deleteObject: async () => {},
+      testScopedNodeConfig: async () => ({ ok: true, nachricht: 'Verbunden' }),
+    };
+
+    const byoDriverPlugin = definiereBackendPlugin({
+      manifest: {
+        id: 'storage-driver-byo',
+        name: 'BYO Driver',
+        kurzbeschreibung: 'BYO Test Driver',
+        version: '1.0.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        minCoreVersion: '0.2.0',
+        icon: 'hard-drive',
+        permissions: ['storage:driver'],
+        navigation: { surface: 'headless', scopes: ['global'] },
+      },
+      storageDriver: byoDriver,
+    });
+    await appBundle.pluginHost.registriereBackendPlugin(byoDriverPlugin, ['storage:driver']);
+
+    // Storage-System-Plugin mit ui:account-panel + ui:club-panel + storage:provider
+    const storageSelfServicePlugin = definiereBackendPlugin({
+      manifest: {
+        id: 'storage-selfservice-test',
+        name: 'Storage Self-Service',
+        kurzbeschreibung: 'BYO Self-Service Panel',
+        version: '1.0.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        minCoreVersion: '0.2.0',
+        icon: 'hard-drive',
+        permissions: [
+          'storage:provider',
+          'ui:account-panel',
+          'ui:club-panel',
+          'core:storage-quota-manage',
+        ],
+        navigation: {
+          surface: 'system',
+          scopes: ['global'],
+          settingsPanels: [
+            {
+              id: 'account-storage',
+              target: 'account',
+              group: 'Speicher',
+              label: 'Mein Speicher',
+              labelEn: 'My Storage',
+              routeSegment: 'my-storage',
+            },
+            {
+              id: 'club-storage',
+              target: 'club',
+              group: 'Speicher',
+              label: 'Vereins-Speicher',
+              labelEn: 'Club Storage',
+              routeSegment: 'club-storage',
+              requiredClubRoles: ['CLUB_ADMIN'],
+            },
+          ],
+        },
+      },
+      storageProvider: erstelleMockStorageAdapter(providerAufrufe),
+      async handleRequest(req, ctx) {
+        if (!ctx.selfServiceStorage) {
+          return { status: 403, body: { fehler: 'selfServiceStorage nicht verfügbar.' } };
+        }
+        if (req.method === 'GET' && req.path === '/self-service/overview') {
+          const status = await ctx.selfServiceStorage.getOwnStorageStatus();
+          const drivers = ctx.coreAdmin?.storageDrivers?.listDrivers() ?? [];
+          return {
+            status: 200,
+            body: {
+              ownerScope: ctx.selfServiceStorage.ownerScope,
+              status,
+              selfServiceDrivers: drivers.filter((d) => d.supportsSelfService),
+            },
+          };
+        }
+        if (req.method === 'POST' && req.path === '/self-service/activate') {
+          const body = (req.body ?? {}) as { nodeId: string };
+          const updated = await ctx.selfServiceStorage.assignOwnNode(body.nodeId);
+          return { status: 200, body: { status: updated } };
+        }
+        return { status: 404, body: { fehler: 'Unbekannte Route' } };
+      },
+    });
+    await appBundle.repo.speichereInstalliertesPlugin({
+      manifest: storageSelfServicePlugin.manifest,
+      enabledGlobally: true,
+      approvedCapabilities: ['storage:provider', 'core:storage-quota-manage'],
+    });
+    await appBundle.pluginHost.registriereBackendPlugin(storageSelfServicePlugin, [
+      'storage:provider',
+      'core:storage-quota-manage',
+    ]);
+
+    const loginA = (await fetch(`${baseUrl}/api/v2/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kennung: 'byo_user_a', passwort: 'Geheim1234!' }),
+    }).then((r) => r.json())) as { token: string };
+
+    // 1) System-Plugin mit ui:account-panel ist unter /me/* direkt erreichbar (ohne Modul-Aktivierung)
+    const overviewRes = await fetch(
+      `${baseUrl}/api/v2/plugins/storage-selfservice-test/me/self-service/overview`,
+      { headers: { Authorization: `Bearer ${loginA.token}` } }
+    );
+    assert.equal(overviewRes.status, 200);
+    const overviewBody = (await overviewRes.json()) as {
+      ownerScope: string;
+      status: { istByoNode?: boolean; quotaBytes: number | null };
+      selfServiceDrivers: Array<{ driverId: string; configSchema?: unknown[] }>;
+    };
+    assert.equal(overviewBody.ownerScope, `user:${userA.uuid}`);
+    assert.equal(overviewBody.status.istByoNode, false);
+    assert.equal(overviewBody.status.quotaBytes, 0);
+    assert.equal(overviewBody.selfServiceDrivers.length, 1);
+    assert.equal(overviewBody.selfServiceDrivers[0]?.configSchema?.length, 2);
+
+    // 2) User A darf NICHT User B's BYO-Node zuweisen -> 403 STORAGE_NODE_SCOPE_MISMATCH
+    const foreignUserAssign = await fetch(
+      `${baseUrl}/api/v2/plugins/storage-selfservice-test/me/self-service/activate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${loginA.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ nodeId: 'byo-s3:u-b-bucket' }),
+      }
+    );
+    assert.equal(foreignUserAssign.status, 403);
+
+    // 3) User A darf eigenen BYO-Node aktivieren -> istByoNode=true auch in /api/v2/auth/me
+    const ownUserAssign = await fetch(
+      `${baseUrl}/api/v2/plugins/storage-selfservice-test/me/self-service/activate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${loginA.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ nodeId: 'byo-s3:u-a-bucket' }),
+      }
+    );
+    assert.equal(ownUserAssign.status, 200);
+    const ownUserBody = (await ownUserAssign.json()) as { status: { istByoNode?: boolean; nodeId: string } };
+    assert.equal(ownUserBody.status.istByoNode, true);
+    assert.equal(ownUserBody.status.nodeId, 'byo-s3:u-a-bucket');
+
+    const meBody = (await fetch(`${baseUrl}/api/v2/auth/me`, {
+      headers: { Authorization: `Bearer ${loginA.token}` },
+    }).then((r) => r.json())) as { user: { speicher?: { istByoNode?: boolean } } };
+    assert.equal(meBody.user.speicher?.istByoNode, true);
+
+    // 4) BYO-Quota-Bypass: Trotz 0 B System-Quota gelingt Upload auf eigenem BYO-Node & usedBytes wird mitgezählt
+    const userManifest: PluginManifest = {
+      id: 'user-notes',
+      name: 'Notizen',
+      kurzbeschreibung: 'User Notes',
+      version: '1.0.0',
+      sdkVersion: SIDELINE_SDK_VERSION,
+      minCoreVersion: '0.2.0',
+      icon: 'layers',
+      permissions: ['storage:user-rw'],
+      navigation: { surface: 'app', scopes: ['user'] },
+    };
+    const userScopeA = appBundle.storageBroker.erstelleUserPluginScope({
+      user: userA,
+      manifest: userManifest,
+    });
+    const byoUpload = await userScopeA.getSignedUploadUrl({
+      objectPath: 'clip.mp4',
+      fileSizeBytes: 2048,
+    });
+    assert.ok(byoUpload.url.includes('byo-s3:u-a-bucket'));
+    const userAAfter = await appBundle.repo.findeBenutzerNachUuid(userA.uuid);
+    assert.equal(userAAfter?.konto.speicher?.usedBytes, 2048);
+
+    // 5) Direkter Scope-Mismatch-Schutz im Broker (Upload, Download & Delete auf fremdem BYO-Node -> 403)
+    await appBundle.repo.setzeUserStorageNode(userA.uuid, 'byo-s3:u-b-bucket');
+    await assert.rejects(
+      () => userScopeA.getSignedUploadUrl({ objectPath: 'evil.mp4', fileSizeBytes: 512 }),
+      (err: unknown) =>
+        err instanceof StoragePolicyError &&
+        err.status === 403 &&
+        err.code === 'STORAGE_NODE_SCOPE_MISMATCH'
+    );
+    await assert.rejects(
+      () => userScopeA.getSignedDownloadUrl({ objectPath: 'clip.mp4' }),
+      (err: unknown) =>
+        err instanceof StoragePolicyError &&
+        err.status === 403 &&
+        err.code === 'STORAGE_NODE_SCOPE_MISMATCH'
+    );
+    await assert.rejects(
+      () => userScopeA.deleteObject('clip.mp4', 512),
+      (err: unknown) =>
+        err instanceof StoragePolicyError &&
+        err.status === 403 &&
+        err.code === 'STORAGE_NODE_SCOPE_MISMATCH'
+    );
+
+    // Rückwechsel auf 'default' per Self-Service klappt und sperrt bei 0 B wieder mit 413
+    const resetDefault = await fetch(
+      `${baseUrl}/api/v2/plugins/storage-selfservice-test/me/self-service/activate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${loginA.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ nodeId: 'default' }),
+      }
+    );
+    assert.equal(resetDefault.status, 200);
+    await assert.rejects(
+      () => userScopeA.getSignedUploadUrl({ objectPath: 'blocked.mp4', fileSizeBytes: 128 }),
+      (err: unknown) =>
+        err instanceof StoragePolicyError &&
+        err.status === 413 &&
+        err.code === 'STORAGE_QUOTA_EXCEEDED'
+    );
+
+    // 6) Club-Self-Service: CLUB_ADMIN darf eigenen Club-BYO-Node aktivieren, aber nicht Club B's Node
+    const foreignClubAssign = await fetch(
+      `${baseUrl}/api/v2/plugins/storage-selfservice-test/clubs/${clubA.id}/self-service/activate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${loginA.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ nodeId: 'byo-s3:c-b-bucket' }),
+      }
+    );
+    assert.equal(foreignClubAssign.status, 403);
+
+    const ownClubAssign = await fetch(
+      `${baseUrl}/api/v2/plugins/storage-selfservice-test/clubs/${clubA.id}/self-service/activate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${loginA.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ nodeId: 'byo-s3:c-a-bucket' }),
+      }
+    );
+    assert.equal(ownClubAssign.status, 200);
+
+    // Club A hat nur 1000 B System-Quota, kann auf eigenem BYO-Node aber 5000 B hochladen!
+    const clubScopeA = appBundle.storageBroker.erstellePluginScope({
+      club: clubA,
+      manifest: {
+        ...userManifest,
+        id: 'club-media',
+        permissions: ['storage:club-rw'],
+        navigation: { surface: 'app', scopes: ['club'] },
+      },
+    });
+    const clubByoUpload = await clubScopeA.getSignedUploadUrl({
+      objectPath: 'banner.png',
+      fileSizeBytes: 5000,
+    });
+    assert.ok(clubByoUpload.url.includes('byo-s3:c-a-bucket'));
+
+    // Cleanup
+    appBundle.pluginHost.entferneBackendPlugin('storage-driver-byo');
+    appBundle.pluginHost.entferneBackendPlugin('storage-selfservice-test');
+  });
+
+  it('Harte Team-Unterkontingente (Handshake 2.5): Team-413 trotz freiem Club-Pool, Doppelbuchung & SDK-Methoden', async () => {
+    const providerPlugin = definiereBackendPlugin({
+      manifest: {
+        id: 'storage-team-quota-provider',
+        name: 'Team Quota Storage',
+        kurzbeschreibung: 'Test Storage Provider',
+        version: '1.0.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        minCoreVersion: '0.2.0',
+        icon: 'hard-drive',
+        permissions: ['storage:provider', 'core:storage-quota-manage'],
+        navigation: { surface: 'system', scopes: ['global'] },
+      },
+      storageProvider: erstelleMockStorageAdapter(providerAufrufe),
+    });
+    await appBundle.pluginHost.registriereBackendPlugin(providerPlugin, [
+      'storage:provider',
+      'core:storage-quota-manage',
+    ]);
+
+    const club = await appBundle.repo.erstelleClub({
+      slug: 'sv-team-subquota',
+      name: 'SV Team Subquota',
+      storageQuotaBytes: 100_000, // 100 KB Club-Pool
+    });
+    const teamLimited = await appBundle.repo.erstelleTeam({
+      clubId: club.id,
+      slug: 'u19',
+      name: 'U19',
+    });
+    const teamUnlimited = await appBundle.repo.erstelleTeam({
+      clubId: club.id,
+      slug: 'herren',
+      name: 'Herren',
+    });
+
+    const clubAdmin = await appBundle.repo.erstelleBenutzer(
+      { benutzername: 'ca_tq', vollerName: 'Club Admin TQ', email: 'ca-tq@test.de' },
+      hashPasswort('Geheim1234!')
+    );
+    const sysadmin = await appBundle.repo.erstelleBenutzer(
+      {
+        benutzername: 'sys_tq',
+        vollerName: 'Sys TQ',
+        email: 'sys-tq@test.de',
+        istSysadmin: true,
+      },
+      hashPasswort('Geheim1234!')
+    );
+
+    const clubAdminCtx = appBundle.pluginHost.erstelleKontext({
+      plugin: providerPlugin,
+      approvedCapabilities: ['storage:provider', 'core:storage-quota-manage'],
+      user: clubAdmin,
+      club,
+      team: null,
+      clubRolle: 'CLUB_ADMIN',
+      effektiveTeamRolle: 'TEAM_ADMIN',
+      userGroups: [],
+    });
+    const sysCtx = appBundle.pluginHost.erstelleKontext({
+      plugin: providerPlugin,
+      approvedCapabilities: ['storage:provider', 'core:storage-quota-manage'],
+      user: sysadmin,
+      club: null,
+      team: null,
+      clubRolle: null,
+      effektiveTeamRolle: null,
+      userGroups: [],
+    });
+
+    // Standard: team.speicher.quotaBytes === null (nutzt Club-Pool)
+    const initialList = await clubAdminCtx.coreAdmin!.storageQuota!.listTeamStorages(club.id);
+    assert.equal(initialList.length, 2);
+    assert.equal(initialList.find((t) => t.teamId === teamLimited.id)?.speicher.quotaBytes, null);
+
+    // Club-Admin vergibt 2.000 Bytes Unterkontingent für U19
+    const gesetzt = await clubAdminCtx.coreAdmin!.storageQuota!.setTeamQuota(teamLimited.id, {
+      quotaBytes: 2000,
+      softLimitPercent: 80,
+    });
+    assert.equal(gesetzt?.quotaBytes, 2000);
+    assert.equal(gesetzt?.softLimitPercent, 80);
+
+    const videoManifest: PluginManifest = {
+      id: 'video-tq',
+      name: 'Video TQ',
+      kurzbeschreibung: 'Video',
+      version: '1.0.0',
+      sdkVersion: SIDELINE_SDK_VERSION,
+      minCoreVersion: '0.2.0',
+      icon: 'film',
+      permissions: ['storage:team-rw'],
+      navigation: { surface: 'app', scopes: ['team'] },
+    };
+
+    const u19Scope = appBundle.storageBroker.erstellePluginScope({
+      club,
+      team: teamLimited,
+      manifest: videoManifest,
+    });
+    const herrenScope = appBundle.storageBroker.erstellePluginScope({
+      club,
+      team: teamUnlimited,
+      manifest: videoManifest,
+    });
+
+    // 1.500 Bytes Upload in U19 klappt und bucht sowohl Team (1.500) als auch Club (1.500)
+    await u19Scope.getSignedUploadUrl({ objectPath: 'v1.mp4', fileSizeBytes: 1500 });
+    const u19NachUpload = await clubAdminCtx.coreAdmin!.storageQuota!.getTeamStorage(teamLimited.id);
+    assert.equal(u19NachUpload?.usedBytes, 1500);
+    const clubNachUpload = await appBundle.repo.findeClubNachId(club.id);
+    assert.equal(clubNachUpload?.speicher.usedBytes, 1500);
+
+    // Weiterer 1.000 Bytes Upload in U19 überschreitet Team-Limit (2.000) trotz 100.000 Club-Pool -> 413!
+    await assert.rejects(
+      () => u19Scope.getSignedUploadUrl({ objectPath: 'v2.mp4', fileSizeBytes: 1000 }),
+      (err: unknown) =>
+        err instanceof StoragePolicyError &&
+        err.status === 413 &&
+        err.code === 'STORAGE_QUOTA_EXCEEDED'
+    );
+
+    // Herren-Team ohne eigenes Unterkontingent darf problemlos 5.000 Bytes hochladen
+    await herrenScope.getSignedUploadUrl({ objectPath: 'h1.mp4', fileSizeBytes: 5000 });
+    const clubNachHerren = await appBundle.repo.findeClubNachId(club.id);
+    assert.equal(clubNachHerren?.speicher.usedBytes, 6500);
+
+    // Delete zieht von Team & Club ab; Reconcile korrigiert Team-Verbrauch exakt (nur Sysadmin)
+    await u19Scope.deleteObject('v1.mp4', 1000);
+    assert.equal(
+      (await clubAdminCtx.coreAdmin!.storageQuota!.getTeamStorage(teamLimited.id))?.usedBytes,
+      500
+    );
+    await assert.rejects(
+      () => clubAdminCtx.coreAdmin!.storageQuota!.reconcileTeamUsage(teamLimited.id, 1234),
+      (err: unknown) => (err as { status?: number }).status === 403
+    );
+    const reconciled = await sysCtx.coreAdmin!.storageQuota!.reconcileTeamUsage(teamLimited.id, 1234);
+    assert.equal(reconciled?.usedBytes, 1234);
+
+    appBundle.pluginHost.entferneBackendPlugin('storage-team-quota-provider');
+  });
 });
+
 
