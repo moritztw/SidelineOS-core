@@ -68,7 +68,7 @@ SidelineOS-<slug>/
 - `notifications:send` — Versand über `ctx.notifications.send(...)`
 - `notifications:channel` — Bereitstellung externer Zustellkanäle (`deliverNotification`)
 - `share:public-links` — öffentliche Routen unter `/api/v2/public/plugins/<id>/*` und `/share/<token>`
-- `theme:presets` — Bereitstellung von `--sl-*` Theme-Presets
+- `theme:presets` — Bereitstellung von `--sl-*` Theme-Presets (statisch in `manifest.themes` sowie optional dynamisch via `listThemePresets`, max. 100 Presets, 1.500-ms-Timeout-Schutz)
 - `ui:account-panel`, `ui:club-panel`, `ui:system-panel` — Einbindung eigener `settingsPanels`
 
 ### Privilegierte Capabilities (erfordern explizite Sysadmin-Freigabe)
@@ -97,7 +97,7 @@ SidelineOS-<slug>/
 
 ## 5. Backend- & Frontend-Einstiegspunkte
 
-- **Backend (`src/server.ts`):** Exportiert `definiereBackendPlugin({ manifest, migrations, storageProvider, storageDriver, notificationChannels, deliverNotification, handleRequest, handlePublicRequest })`.
+- **Backend (`src/server.ts`):** Exportiert `definiereBackendPlugin({ manifest, migrations, storageProvider, storageDriver, listThemePresets, notificationChannels, deliverNotification, handleRequest, handlePublicRequest })`.
 - **Frontend (`src/client.tsx`):** Exportiert `definierePlugin({ manifest, HauptAnsicht, SettingsPanel, OeffentlicheAnsicht, HomeWidget, ProfileTab, OeffentlicheRouteAnsicht })`.
 - **Gateway-Routen:**
   - User-Scope: `/api/v2/plugins/<id>/me/*` und `/api/v2/plugins/<id>/users/<userUuid>/*` (strikte Self-Isolation)

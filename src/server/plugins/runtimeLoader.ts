@@ -47,6 +47,7 @@ function istGueltigesPluginBackendObjekt(
     typeof obj.handleRequest === 'function' ||
     typeof obj.handlePublicRequest === 'function' ||
     typeof obj.deliverNotification === 'function' ||
+    typeof obj.listThemePresets === 'function' ||
     Boolean(obj.storageProvider) ||
     Boolean(obj.storageDriver) ||
     Array.isArray(obj.migrations)

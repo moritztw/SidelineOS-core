@@ -9,6 +9,7 @@ import type { CoreDatabaseClient } from '../db/client.ts';
 import type { CoreRepository } from '../db/coreRepository.ts';
 import type { StorageBroker } from '../gateway/storageBroker.ts';
 import { requireAuth, requireSysadmin } from '../middleware/auth.ts';
+import type { PluginBackendHost } from '../plugins/backendHost.ts';
 import type { PluginRuntimeLoader } from '../plugins/runtimeLoader.ts';
 import type { MinimalArchiveInstaller } from '../runtime/archiveInstaller.ts';
 import type { MaintenanceAndUpdateService } from '../services/maintenanceAndUpdateService.ts';
@@ -27,12 +28,21 @@ export function erstelleSystemAdminRouter(params: {
   repo: CoreRepository;
   config: CoreServerConfig;
   storageBroker: StorageBroker;
+  pluginHost?: PluginBackendHost;
   runtimeLoader: PluginRuntimeLoader;
   archiveInstaller: MinimalArchiveInstaller;
   maintenanceService: MaintenanceAndUpdateService;
 }): Router {
-  const { db, repo, config, storageBroker, runtimeLoader, archiveInstaller, maintenanceService } =
-    params;
+  const {
+    db,
+    repo,
+    config,
+    storageBroker,
+    pluginHost,
+    runtimeLoader,
+    archiveInstaller,
+    maintenanceService,
+  } = params;
   const router = Router();
   const auth = requireAuth(repo, config);
   const sysadmin = requireSysadmin();
@@ -292,7 +302,7 @@ export function erstelleSystemAdminRouter(params: {
   router.get('/theme', async (_req, res, next) => {
     try {
       const appearance = await repo.holeSystemSetting<{ defaultTheme?: string }>('appearance');
-      const pluginThemes = await listeOeffentlichePluginThemes(repo);
+      const pluginThemes = await listeOeffentlichePluginThemes(repo, pluginHost);
       res.json({
         instanzTheme: appearance?.defaultTheme?.trim() || STANDARD_THEME_REF,
         pluginThemes,
@@ -305,7 +315,9 @@ export function erstelleSystemAdminRouter(params: {
   router.put('/theme', async (req, res, next) => {
     try {
       const raw = (req.body as Record<string, unknown> | undefined)?.instanzTheme;
-      const check = await validiereThemeAuswahlFuerInstanz(repo, raw);
+      const check = await validiereThemeAuswahlFuerInstanz(repo, raw, {
+        backendHost: pluginHost,
+      });
       if (!check.ok) {
         res.status(check.status).json({ fehler: check.fehler });
         return;

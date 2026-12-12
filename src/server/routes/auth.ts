@@ -17,6 +17,7 @@ import {
   hashSessionToken,
   pruefePasswort,
 } from '../security.ts';
+import type { PluginBackendHost } from '../plugins/backendHost.ts';
 import {
   listeOeffentlichePluginThemes,
   validiereThemeAuswahlFuerInstanz,
@@ -30,7 +31,8 @@ async function ladeInstanzTheme(repo: CoreRepository): Promise<string> {
 export function erstelleAuthRouter(
   repo: CoreRepository,
   config: CoreServerConfig,
-  storageBroker?: StorageBroker
+  storageBroker?: StorageBroker,
+  pluginHost?: PluginBackendHost
 ): Router {
   const router = Router();
   const auth = requireAuth(repo, config);
@@ -52,7 +54,7 @@ export function erstelleAuthRouter(
         await Promise.all([
           repo.zaehleBenutzer(),
           ladeInstanzTheme(repo),
-          listeOeffentlichePluginThemes(repo),
+          listeOeffentlichePluginThemes(repo, pluginHost),
           repo.holeRegistrierungsModus(),
           repo.holeWartungsModus(),
         ]);
@@ -270,7 +272,7 @@ export function erstelleAuthRouter(
       ] = await Promise.all([
         repo.ladeBenutzerKontext(user.uuid),
         ladeInstanzTheme(repo),
-        listeOeffentlichePluginThemes(repo),
+        listeOeffentlichePluginThemes(repo, pluginHost),
         repo.zaehleUngeleseneNotifications(user.uuid),
         repo.listeAktiveScopeModule('user', user.uuid),
         repo.listeInstalliertePlugins(),
@@ -358,6 +360,7 @@ export function erstelleAuthRouter(
       if (body.preferredTheme !== undefined) {
         const check = await validiereThemeAuswahlFuerInstanz(repo, body.preferredTheme, {
           erlaubeLeer: true,
+          backendHost: pluginHost,
         });
         if (!check.ok) {
           res.status(check.status).json({ fehler: check.fehler });

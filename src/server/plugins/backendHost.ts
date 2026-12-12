@@ -9,6 +9,7 @@ import type {
   PluginNotificationChannelInfo,
   PluginPermission,
   PluginSelfServiceStorageScope,
+  PluginThemePreset,
   PrivilegiertePluginPermission,
   SidelineBackendPlugin,
 } from '../../sdk/plugin.ts';
@@ -40,6 +41,8 @@ export interface NotificationDispatcherBridge {
   }): Promise<NotificationDispatchErgebnis>;
   listeKanaele(kontext?: { clubId?: string; teamId?: string }): Promise<PluginNotificationChannelInfo[]>;
 }
+
+export const THEME_PRESETS_HOOK_TIMEOUT_MS = 1500;
 
 function erstelleStatusFehler(status: number, message: string): Error & { status: number } {
   const err = new Error(message) as Error & { status: number };
@@ -147,6 +150,71 @@ export class PluginBackendHost {
       schemaName: scope.schemaName,
       query: scope.query,
     };
+  }
+
+  /**
+   * Ruft optional `listThemePresets` eines registrierten Plugins mit Permission `theme:presets` ab.
+   * Schützt öffentliche Endpunkte über einen harten Timeout-Guard (Standard 1.500 ms) und fällt
+   * bei Fehlern oder Zeitüberschreitung fehlertolerant auf `null` (→ `manifest.themes`) zurück.
+   */
+  async listeDynamischePluginThemes(
+    pluginId: PluginId,
+    timeoutMs: number = THEME_PRESETS_HOOK_TIMEOUT_MS
+  ): Promise<PluginThemePreset[] | null> {
+    const plugin = this.plugins.get(pluginId);
+    if (
+      !plugin ||
+      !plugin.manifest.permissions.includes('theme:presets') ||
+      typeof plugin.listThemePresets !== 'function'
+    ) {
+      return null;
+    }
+
+    const effektiverTimeoutMs = Math.max(50, Math.floor(timeoutMs));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const db = this.erstelleDbScope(pluginId);
+      const aufruf = Promise.resolve(
+        plugin.listThemePresets({
+          pluginId,
+          manifest: plugin.manifest,
+          db,
+        })
+      );
+      // Verhindert UnhandledRejection, falls der Hook erst nach Timeout ablehnt
+      aufruf.catch(() => {});
+
+      const ergebnis = await Promise.race([
+        aufruf,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(
+              new Error(`Zeitüberschreitung nach ${effektiverTimeoutMs} ms in listThemePresets.`)
+            );
+          }, effektiverTimeoutMs);
+          if (typeof timer === 'object' && 'unref' in timer && typeof timer.unref === 'function') {
+            timer.unref();
+          }
+        }),
+      ]);
+
+      if (!Array.isArray(ergebnis)) {
+        console.warn(
+          `[SidelineOS-Core] listThemePresets() für Plugin "${pluginId}" lieferte kein Array – Fallback auf manifest.themes.`
+        );
+        return null;
+      }
+
+      return [...ergebnis];
+    } catch (err) {
+      console.warn(
+        `[SidelineOS-Core] listThemePresets() für Plugin "${pluginId}" fehlgeschlagen – Fallback auf manifest.themes:`,
+        err instanceof Error ? err.message : String(err)
+      );
+      return null;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   erstelleKontext(params: {

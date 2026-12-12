@@ -1,6 +1,6 @@
 # SidelineOS Theme Engine 2.0 – Entwickler-Referenz
 
-Die **Theme Engine 2.0** ermöglicht Theme-Plugins einen tiefgreifenden visuellen Gestaltungsspielraum bei **100 % Update-Stabilität**: Themes liefern ausschließlich typisierte, streng validierte JSON-Presets im Plugin-Manifest (`plugin.json` → `themes[]`) sowie optional lokale `.woff2`-Schriftarten. Freies Roh-CSS oder DOM-Manipulationen sind bewusst ausgeschlossen.
+Die **Theme Engine 2.0** ermöglicht Theme-Plugins einen tiefgreifenden visuellen Gestaltungsspielraum bei **100 % Update-Stabilität**: Themes liefern ausschließlich typisierte, streng validierte JSON-Presets – statisch im Plugin-Manifest (`plugin.json` → `themes[]`) und/oder dynamisch über den optionalen Backend-Hook `listThemePresets` – sowie optional lokale `.woff2`-Schriftarten. Freies Roh-CSS oder DOM-Manipulationen sind bewusst ausgeschlossen.
 
 ---
 
@@ -89,3 +89,23 @@ Fach-Plugins profitieren automatisch von allen Theme-Varianten, wenn sie die sta
 - **v1-Themes** (nur Basis-Farben) funktionieren unverändert; der Core ergänzt Hover-, Active-, Soft-Accent-, Focus-Ring- und Kontrast-Tokens deterministisch.
 - **Injection-Schutz:** Alle Token-Werte werden gegen strenge Regex- und Wertebereichs-Allowlists geprüft (`url()`, `expression()`, Pfad-Traversal `..` oder nicht-`.woff2`-Fonts werden verworfen).
 - **WCAG-Kontrast-Check:** Die Theme-Galerie in Profil und System-Administration prüft Fließtext- und Button-Kontraste und zeigt bei Unterschreitung von WCAG AA (`< 4.5:1`) einen sachlichen Hinweis an.
+
+## 5. Dynamische Theme-Presets aus Plugin-Backends (`listThemePresets`)
+
+Plugins mit der Standard-Permission `theme:presets` und eigenem Backend (`dist/server.js`) können zusätzlich zu ihren statischen `manifest.themes` (Offline-Fallback) dynamisch synchronisierte Katalog-Presets bereitstellen:
+
+```ts
+export default definiereBackendPlugin({
+  manifest,
+  async listThemePresets({ db }) {
+    const res = await db.query<{ preset_json: string }>(
+      'SELECT preset_json FROM cached_catalog_themes WHERE enabled = TRUE'
+    );
+    return res.rows.map((r) => JSON.parse(r.preset_json));
+  },
+});
+```
+
+- **Merge & Limit:** Der Core führt statische `manifest.themes` zuerst und dahinter die dynamischen Presets nach `id` dedupliziert zusammen und bereinigt bis zu **100 Presets pro Plugin** (gegenüber dem Standard-Limit von 20 für rein statische Manifeste).
+- **Fehlertoleranz & Timeout-Schutz:** Jeder Aufruf von `listThemePresets` ist durch einen harten **1.500-ms-Timeout** und `try/catch`-Fallback abgesichert. Bei Fehlern oder Zeitüberschreitung liefert der Core automatisch die statischen `manifest.themes` aus.
+- **Betriebs- & Sicherheitsregel:** Da `GET /api/v2/auth/bootstrap-status` und `GET /api/v2/plugins/runtime/themes` öffentlich ohne Login abrufbar sind, darf `listThemePresets` ausschließlich **öffentliche Theme-Presets** aus der lokalen Plugin-DB (`plugin_<slug>`) lesen und **keine** externen Live-HTTP-Requests auslösen.

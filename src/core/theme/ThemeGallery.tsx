@@ -1,11 +1,15 @@
-import { AlertTriangle, Check, Eye, RotateCcw } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { AlertTriangle, Check, Eye, RotateCcw, Search, X } from 'lucide-react';
 import {
   CORE_STANDARD_THEME_PRESET,
   STANDARD_THEME_REF,
   berechneAufgeloesteThemeVariablen,
+  type BerechnetesThemeErgebnis,
   type PluginThemePreset,
   type VerfuegbaresThemeEintrag,
 } from '../../shared/theme.ts';
+
+type ThemeModusFilter = 'all' | 'light' | 'dark';
 
 interface ThemeGalleryProps {
   /** Aktuell gewählte Referenz ("" = Instanz-Standard, sofern `zeigeInstanzOption` aktiv) */
@@ -38,13 +42,10 @@ const DENSITY_LABELS: Record<string, string> = {
 };
 
 function MiniThemeVorschau({
-  preset,
-  teamAkzentFarbe,
+  berechnet,
 }: {
-  preset: PluginThemePreset;
-  teamAkzentFarbe?: string | null;
+  berechnet: BerechnetesThemeErgebnis;
 }) {
-  const berechnet = berechneAufgeloesteThemeVariablen(preset, teamAkzentFarbe);
   const v = berechnet.cssVariablen;
   const istBrutalist = berechnet.style.cardStyle === 'brutalist';
 
@@ -179,49 +180,81 @@ export function ThemeGallery({
   onAuswaehlen,
   onVorschauVerwerfen,
 }: ThemeGalleryProps) {
-  const instanzPreset =
-    verfuegbareThemes.find((t) => t.themeRef === instanzThemeRef)?.preset ??
-    CORE_STANDARD_THEME_PRESET;
+  const [suchbegriff, setSuchbegriff] = useState('');
+  const [modusFilter, setModusFilter] = useState<ThemeModusFilter>('all');
 
-  const eintraege: Array<{
-    key: string;
-    refValue: string;
-    titel: string;
-    quelle: string;
-    beschreibung?: string;
-    preset: PluginThemePreset;
-  }> = [];
+  const alleEintraege = useMemo(() => {
+    const instanzPreset =
+      verfuegbareThemes.find((t) => t.themeRef === instanzThemeRef)?.preset ??
+      CORE_STANDARD_THEME_PRESET;
 
-  if (zeigeInstanzOption) {
-    eintraege.push({
-      key: '__instance__',
-      refValue: '',
-      titel: 'Instanz-Standard',
-      quelle: `Aktiv: ${instanzPreset.name}`,
-      beschreibung: 'Folgt automatisch dem von der Administration gesetzten Standard-Theme.',
-      preset: instanzPreset,
+    const basis: Array<{
+      key: string;
+      refValue: string;
+      titel: string;
+      quelle: string;
+      beschreibung?: string;
+      preset: PluginThemePreset;
+    }> = [];
+
+    if (zeigeInstanzOption) {
+      basis.push({
+        key: '__instance__',
+        refValue: '',
+        titel: 'Instanz-Standard',
+        quelle: `Aktiv: ${instanzPreset.name}`,
+        beschreibung: 'Folgt automatisch dem von der Administration gesetzten Standard-Theme.',
+        preset: instanzPreset,
+      });
+    }
+
+    basis.push({
+      key: STANDARD_THEME_REF,
+      refValue: STANDARD_THEME_REF,
+      titel: CORE_STANDARD_THEME_PRESET.name,
+      quelle: 'Core',
+      beschreibung: CORE_STANDARD_THEME_PRESET.beschreibung,
+      preset: CORE_STANDARD_THEME_PRESET,
     });
-  }
 
-  eintraege.push({
-    key: STANDARD_THEME_REF,
-    refValue: STANDARD_THEME_REF,
-    titel: CORE_STANDARD_THEME_PRESET.name,
-    quelle: 'Core',
-    beschreibung: CORE_STANDARD_THEME_PRESET.beschreibung,
-    preset: CORE_STANDARD_THEME_PRESET,
-  });
+    for (const eintrag of verfuegbareThemes) {
+      basis.push({
+        key: eintrag.themeRef,
+        refValue: eintrag.themeRef,
+        titel: eintrag.preset.name,
+        quelle: eintrag.pluginName ?? eintrag.pluginId ?? 'Plugin',
+        beschreibung: eintrag.preset.beschreibung,
+        preset: eintrag.preset,
+      });
+    }
 
-  for (const eintrag of verfuegbareThemes) {
-    eintraege.push({
-      key: eintrag.themeRef,
-      refValue: eintrag.themeRef,
-      titel: eintrag.preset.name,
-      quelle: eintrag.pluginName ?? eintrag.pluginId ?? 'Plugin',
-      beschreibung: eintrag.preset.beschreibung,
-      preset: eintrag.preset,
+    return basis.map((eintrag) => ({
+      ...eintrag,
+      berechnet: berechneAufgeloesteThemeVariablen(eintrag.preset, teamAkzentFarbe),
+      suchText: `${eintrag.titel} ${eintrag.quelle} ${eintrag.beschreibung ?? ''} ${eintrag.refValue}`.toLowerCase(),
+    }));
+  }, [verfuegbareThemes, instanzThemeRef, zeigeInstanzOption, teamAkzentFarbe]);
+
+  const bereinigterSuchbegriff = suchbegriff.trim().toLowerCase();
+  const filterAktiv = bereinigterSuchbegriff.length > 0 || modusFilter !== 'all';
+
+  const gefilterteEintraege = useMemo(() => {
+    return alleEintraege.filter((eintrag) => {
+      if (modusFilter !== 'all' && eintrag.preset.colorScheme !== modusFilter) {
+        return false;
+      }
+      if (bereinigterSuchbegriff && !eintrag.suchText.includes(bereinigterSuchbegriff)) {
+        return false;
+      }
+      return true;
     });
-  }
+  }, [alleEintraege, modusFilter, bereinigterSuchbegriff]);
+
+  const filterOptionen: Array<{ id: ThemeModusFilter; label: string }> = [
+    { id: 'all', label: 'Alle' },
+    { id: 'light', label: 'Hell' },
+    { id: 'dark', label: 'Dunkel' },
+  ];
 
   return (
     <div className="space-y-3">
@@ -237,7 +270,7 @@ export function ThemeGallery({
           <button
             type="button"
             onClick={onVorschauVerwerfen}
-            className="inline-flex items-center gap-1 font-medium text-sl-heading underline-offset-2 hover:underline"
+            className="inline-flex items-center gap-1 whitespace-nowrap font-medium text-sl-heading underline-offset-2 hover:underline"
           >
             <RotateCcw className="h-3 w-3" aria-hidden="true" />
             <span>Vorschau verwerfen</span>
@@ -245,69 +278,147 @@ export function ThemeGallery({
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        {eintraege.map((eintrag) => {
-          const aktiv = ausgewaehltRef === eintrag.refValue;
-          const berechnet = berechneAufgeloesteThemeVariablen(eintrag.preset, teamAkzentFarbe);
-          const metaTeile = [
-            eintrag.preset.colorScheme === 'light' ? 'Hell' : 'Dunkel',
-            CARD_STYLE_LABELS[berechnet.style.cardStyle] ?? berechnet.style.cardStyle,
-            DENSITY_LABELS[berechnet.style.density] ?? berechnet.style.density,
-          ];
+      {alleEintraege.length > 2 && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="relative min-w-[12rem] flex-1">
+            <Search
+              className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-sl-subtle"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              value={suchbegriff}
+              onChange={(e) => setSuchbegriff(e.target.value)}
+              placeholder="Themes durchsuchen…"
+              aria-label="Themes durchsuchen"
+              className="sl-input w-full py-1.5 pr-8 pl-8 text-xs"
+            />
+            {suchbegriff && (
+              <button
+                type="button"
+                onClick={() => setSuchbegriff('')}
+                aria-label="Suche leeren"
+                className="absolute top-1/2 right-2 -translate-y-1/2 rounded-sl-sm p-0.5 text-sl-subtle transition-colors hover:text-sl-heading focus-visible:outline-2 focus-visible:outline-sl-ring"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
+          </div>
 
-          return (
-            <button
-              key={eintrag.key}
-              type="button"
-              disabled={disabled}
-              aria-pressed={aktiv}
-              onClick={() => onAuswaehlen(eintrag.refValue)}
-              className={`group flex flex-col gap-2.5 rounded-sl-lg border p-3 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sl-ring disabled:opacity-60 ${
-                aktiv
-                  ? 'border-sl-accent bg-sl-active/60'
-                  : 'border-sl-border bg-sl-canvas/60 hover:border-sl-border-strong hover:bg-sl-hover/60'
-              }`}
+          <div className="flex items-center gap-3">
+            <div
+              role="group"
+              aria-label="Nach Hell oder Dunkel filtern"
+              className="inline-flex items-center gap-0.5 rounded-sl-md border border-sl-border bg-sl-canvas p-0.5"
             >
-              <MiniThemeVorschau preset={eintrag.preset} teamAkzentFarbe={teamAkzentFarbe} />
+              {filterOptionen.map((option) => {
+                const istAktiv = modusFilter === option.id;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    aria-pressed={istAktiv}
+                    onClick={() => setModusFilter(option.id)}
+                    className={`shrink-0 whitespace-nowrap rounded-sl-sm px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sl-ring ${
+                      istAktiv
+                        ? 'bg-sl-active text-sl-heading'
+                        : 'text-sl-muted hover:text-sl-heading'
+                    }`}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
 
-              <div className="min-w-0 space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="truncate font-display text-xs font-semibold text-sl-heading">
-                    {eintrag.titel}
-                  </span>
-                  {aktiv && (
-                    <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-sl-accent">
-                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Aktiv</span>
+            <span className="shrink-0 whitespace-nowrap text-xs text-sl-subtle tabular-nums">
+              {filterAktiv
+                ? `${gefilterteEintraege.length} von ${alleEintraege.length} Themes`
+                : `${alleEintraege.length} Themes`}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {gefilterteEintraege.length === 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-sl-md border border-sl-border bg-sl-canvas/60 px-4 py-4 text-xs text-sl-muted">
+          <span>Keine Themes für die aktuelle Suche gefunden.</span>
+          <button
+            type="button"
+            onClick={() => {
+              setSuchbegriff('');
+              setModusFilter('all');
+            }}
+            className="sl-btn-secondary shrink-0 whitespace-nowrap px-3 py-1.5 text-xs"
+          >
+            Filter zurücksetzen
+          </button>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          {gefilterteEintraege.map((eintrag) => {
+            const aktiv = ausgewaehltRef === eintrag.refValue;
+            const { berechnet } = eintrag;
+            const metaTeile = [
+              eintrag.preset.colorScheme === 'light' ? 'Hell' : 'Dunkel',
+              CARD_STYLE_LABELS[berechnet.style.cardStyle] ?? berechnet.style.cardStyle,
+              DENSITY_LABELS[berechnet.style.density] ?? berechnet.style.density,
+            ];
+
+            return (
+              <button
+                key={eintrag.key}
+                type="button"
+                disabled={disabled}
+                aria-pressed={aktiv}
+                onClick={() => onAuswaehlen(eintrag.refValue)}
+                className={`group flex flex-col gap-2.5 rounded-sl-lg border p-3 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sl-ring disabled:opacity-60 ${
+                  aktiv
+                    ? 'border-sl-accent bg-sl-active/60'
+                    : 'border-sl-border bg-sl-canvas/60 hover:border-sl-border-strong hover:bg-sl-hover/60'
+                }`}
+              >
+                <MiniThemeVorschau berechnet={berechnet} />
+
+                <div className="min-w-0 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-display text-xs font-semibold text-sl-heading">
+                      {eintrag.titel}
                     </span>
+                    {aktiv && (
+                      <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-sl-accent">
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Aktiv</span>
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-sl-subtle">
+                    <span>{eintrag.quelle}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{metaTeile.join(' · ')}</span>
+                  </div>
+
+                  {eintrag.beschreibung && (
+                    <p className="line-clamp-2 text-[11px] leading-relaxed text-sl-muted">
+                      {eintrag.beschreibung}
+                    </p>
+                  )}
+
+                  {!berechnet.kontrast.ok && (
+                    <div className="flex items-center gap-1 pt-0.5 text-[11px] text-sl-warning-text">
+                      <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      <span className="truncate">
+                        Kontrast-Hinweis: {berechnet.kontrast.hinweise[0]}
+                      </span>
+                    </div>
                   )}
                 </div>
-
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-sl-subtle">
-                  <span>{eintrag.quelle}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{metaTeile.join(' · ')}</span>
-                </div>
-
-                {eintrag.beschreibung && (
-                  <p className="line-clamp-2 text-[11px] leading-relaxed text-sl-muted">
-                    {eintrag.beschreibung}
-                  </p>
-                )}
-
-                {!berechnet.kontrast.ok && (
-                  <div className="flex items-center gap-1 pt-0.5 text-[11px] text-sl-warning-text">
-                    <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
-                    <span className="truncate">
-                      Kontrast-Hinweis: {berechnet.kontrast.hinweise[0]}
-                    </span>
-                  </div>
-                )}
-              </div>
-            </button>
-          );
-        })}
-      </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

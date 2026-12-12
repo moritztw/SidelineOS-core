@@ -75,7 +75,7 @@ export function erstelleCoreApp(params: {
     });
   });
 
-  app.use('/api/v2/auth', erstelleAuthRouter(repo, config, storageBroker));
+  app.use('/api/v2/auth', erstelleAuthRouter(repo, config, storageBroker, pluginHost));
   app.use('/api/v2/notifications', erstelleNotificationsRouter(repo, config));
   app.use(
     '/api/v2/admin/system',
@@ -84,12 +84,16 @@ export function erstelleCoreApp(params: {
       repo,
       config,
       storageBroker,
+      pluginHost,
       runtimeLoader,
       archiveInstaller,
       maintenanceService,
     })
   );
-  app.use('/api/v2/plugins/runtime', erstellePluginRuntimeRouter(repo, config, runtimeLoader));
+  app.use(
+    '/api/v2/plugins/runtime',
+    erstellePluginRuntimeRouter(repo, config, runtimeLoader, pluginHost)
+  );
 
   const { protectedRouter, publicRouter } = erstellePluginGatewayRouter({
     repo,

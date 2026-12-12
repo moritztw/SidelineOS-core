@@ -5,6 +5,7 @@ import { loeseSidelineUriAuf } from '../../shared/sidelineUri.ts';
 import type { CoreServerConfig } from '../config.ts';
 import type { CoreRepository } from '../db/coreRepository.ts';
 import { requireAuth } from '../middleware/auth.ts';
+import type { PluginBackendHost } from '../plugins/backendHost.ts';
 import type { PluginRuntimeLoader } from '../plugins/runtimeLoader.ts';
 import { listeOeffentlichePluginThemes } from '../services/themeService.ts';
 
@@ -142,7 +143,8 @@ async function baueSharedShimCode(shimName: string): Promise<string | null> {
 export function erstellePluginRuntimeRouter(
   repo: CoreRepository,
   config: CoreServerConfig,
-  runtimeLoader: PluginRuntimeLoader
+  runtimeLoader: PluginRuntimeLoader,
+  pluginHost?: PluginBackendHost
 ): Router {
   const router = Router();
   const auth = requireAuth(repo, config);
@@ -275,7 +277,7 @@ export function erstellePluginRuntimeRouter(
     try {
       const [appearance, plugins] = await Promise.all([
         repo.holeSystemSetting<{ defaultTheme?: string }>('appearance'),
-        listeOeffentlichePluginThemes(repo),
+        listeOeffentlichePluginThemes(repo, pluginHost),
       ]);
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.status(200).json({

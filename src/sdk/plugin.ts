@@ -1046,6 +1046,16 @@ export interface SidelineBackendPlugin {
   storageProvider?: StorageProviderAdapter;
   /** Optionaler backend-spezifischer Storage-Driver (Capability `storage:driver`). */
   storageDriver?: StorageDriverAdapter;
+  /**
+   * Optionaler Hook für Plugins mit Permission `theme:presets`: liefert zusätzlich zu den
+   * statischen `manifest.themes` dynamische Theme-Engine-2.0-Presets aus dem eigenen Plugin-Schema.
+   * Muss schnell (< 1.500 ms) aus der lokalen DB lesen und ausschließlich öffentliche Presets liefern.
+   */
+  listThemePresets?: (ctx: {
+    pluginId: PluginId;
+    manifest: PluginManifest;
+    db: PluginDbScope;
+  }) => Promise<readonly PluginThemePreset[]>;
   notificationChannels?: PluginNotificationChannelDef[];
   deliverNotification?: (
     event: NotificationDispatchEvent,
