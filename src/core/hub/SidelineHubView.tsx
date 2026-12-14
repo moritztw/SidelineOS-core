@@ -1,15 +1,25 @@
 import { Component, type ReactNode } from 'react';
 import {
+  Activity,
   ArrowRight,
+  BarChart3,
   BookOpen,
+  Building2,
+  Calendar,
   ClipboardCheck,
+  Clock,
+  FileText,
   Film,
+  FolderTree,
   GitBranch,
+  Globe,
   HardDrive,
   Layers,
   Mail,
   Puzzle,
+  Share2,
   Shield,
+  Sparkles,
   Store,
   Users,
 } from 'lucide-react';
@@ -19,8 +29,8 @@ import type {
   PluginLaufzeitKontext,
   SidelinePlugin,
 } from '../../sdk/plugin.ts';
-import type { ActiveScope, PluginId } from '../../shared/types.ts';
-import type { SessionClubDTO, SessionTeamDTO, VerfuegbaresUserModulDTO } from '../apiClient.ts';
+import { holeSpaceKindLabel, type ActiveScope, type PluginId } from '../../shared/types.ts';
+import type { SessionSpaceDTO, VerfuegbaresUserModulDTO } from '../apiClient.ts';
 
 interface WidgetErrorBoundaryProps {
   widgetTitle: string;
@@ -32,7 +42,7 @@ interface WidgetErrorBoundaryState {
 }
 
 /**
- * Isoliert einzelne Plugin-Widgets auf dem Start-Hub (#33), damit ein fehlerhaftes
+ * Isoliert einzelne Plugin-Widgets auf dem Start-Hub, damit ein fehlerhaftes
  * Drittanbieter-Widget niemals den gesamten Hub abstürzen lässt.
  */
 class WidgetErrorBoundary extends Component<WidgetErrorBoundaryProps, WidgetErrorBoundaryState> {
@@ -64,15 +74,14 @@ interface SidelineHubViewProps {
   activeScope: ActiveScope;
   aktivePlugins: SidelinePlugin[];
   homeWidgets?: HubHomeWidgetEintrag[];
-  aktiverClub: SessionClubDTO | null;
-  aktivesTeam: SessionTeamDTO | null;
+  aktiverSpace: SessionSpaceDTO | null;
   verfuegbareUserModule?: VerfuegbaresUserModulDTO[];
   aktiveUserModulIds?: PluginId[];
   istSysadmin: boolean;
-  darfClubAdmin: boolean;
+  darfSpaceAdmin: boolean;
   onModulOeffnen: (pluginId: PluginId) => void;
   onPersoenlichesModulUmschalten?: (pluginId: PluginId, enabled: boolean) => Promise<void>;
-  onClubModuleOeffnen: () => void;
+  onSpaceModuleOeffnen: () => void;
   onSystemOeffnen: () => void;
 }
 
@@ -88,27 +97,33 @@ const ICON_MAP: Record<PluginIconName, typeof Film> = {
   store: Store,
   'git-branch': GitBranch,
   shield: Shield,
+  calendar: Calendar,
+  'bar-chart-3': BarChart3,
+  activity: Activity,
+  'share-2': Share2,
+  clock: Clock,
+  'file-text': FileText,
+  globe: Globe,
+  'building-2': Building2,
+  'folder-tree': FolderTree,
+  sparkles: Sparkles,
 };
 
 /**
- * Ebene 1 — Start-Hub:
- * - Zeigt Kacheln für freigeschaltete Fach-Plugins (`surface === 'app'`) im aktiven Scope
- *   (persönlicher Bereich „Mein Bereich“, Verein oder Team).
- * - Rendert registrierte `home:widget`-Karten isoliert über ErrorBoundaries (#33).
+ * Start-Hub für Mein Bereich (`user`) und Space-Arbeitsbereiche (`space`).
  */
 export function SidelineHubView({
   activeScope,
   aktivePlugins,
   homeWidgets = [],
-  aktiverClub,
-  aktivesTeam,
+  aktiverSpace,
   verfuegbareUserModule = [],
   aktiveUserModulIds = [],
   istSysadmin,
-  darfClubAdmin,
+  darfSpaceAdmin,
   onModulOeffnen,
   onPersoenlichesModulUmschalten,
-  onClubModuleOeffnen,
+  onSpaceModuleOeffnen,
   onSystemOeffnen,
 }: SidelineHubViewProps) {
   const appPlugins = aktivePlugins.filter(
@@ -124,29 +139,27 @@ export function SidelineHubView({
           <h1 className="font-display text-xl font-semibold text-sl-heading">
             {istUserScope
               ? 'Mein Bereich'
-              : aktivesTeam
-                ? aktivesTeam.name
-                : aktiverClub
-                  ? aktiverClub.name
-                  : 'Arbeitsbereich'}
+              : aktiverSpace
+                ? aktiverSpace.name
+                : 'Arbeitsbereich'}
           </h1>
           <p className="mt-1 text-xs text-sl-muted">
             {istUserScope
               ? 'Persönlicher Arbeitsbereich · Aktivierte Module & Widgets'
-              : aktiverClub && aktivesTeam
-                ? `${aktiverClub.name} · Aktivierte Module`
+              : aktiverSpace
+                ? `${holeSpaceKindLabel(aktiverSpace.kind)} · Aktivierte Module`
                 : 'Wähle ein freigeschaltetes Modul aus.'}
           </p>
         </div>
-        {!istUserScope && aktivesTeam && (
+        {!istUserScope && aktiverSpace && (
           <div className="font-mono text-xs text-sl-subtle">
-            Rolle: {aktivesTeam.effektiveTeamRolle}
-            {aktivesTeam.groups.length > 0 ? ` · ${aktivesTeam.groups.join(', ')}` : ''}
+            Rolle: {aktiverSpace.effectiveRole}
+            {aktiverSpace.tags.length > 0 ? ` · ${aktiverSpace.tags.join(', ')}` : ''}
           </div>
         )}
       </div>
 
-      {/* Erweiterungs-Slot: home:widget (#33) */}
+      {/* Erweiterungs-Slot: home:widget */}
       {homeWidgets.length > 0 && (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           {homeWidgets.map(({ plugin, widget, ctx }) => {
@@ -198,20 +211,20 @@ export function SidelineHubView({
               ? verfuegbareUserModule.length > 0
                 ? 'Aktiviere unten ein für den persönlichen Bereich freigegebenes Modul.'
                 : 'Aktuell sind keine Module für den persönlichen Bereich installiert.'
-              : darfClubAdmin
-                ? 'Aktiviere installierte Fachmodule unter Verein → Module für diesen Verein oder einzelne Teams.'
+              : darfSpaceAdmin
+                ? 'Aktiviere installierte Fachmodule in den Space-Einstellungen für diesen Space.'
                 : istSysadmin
                   ? 'Installiere System- oder Fach-Plugins über die System-Administration oder konfiguriere CORE_BOOTSTRAP_PLUGINS.'
-                  : 'Für diesen Verein oder dieses Team wurden noch keine Module freigeschaltet.'}
+                  : 'Für diesen Space wurden noch keine Module freigeschaltet.'}
           </p>
           <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
-            {!istUserScope && darfClubAdmin && (
+            {!istUserScope && darfSpaceAdmin && (
               <button
                 type="button"
-                onClick={onClubModuleOeffnen}
+                onClick={onSpaceModuleOeffnen}
                 className="sl-btn-primary text-xs"
               >
-                <span>Module im Verein verwalten</span>
+                <span>Module im Space verwalten</span>
                 <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
             )}
@@ -270,7 +283,7 @@ export function SidelineHubView({
         </div>
       )}
 
-      {/* Persönliche Modul-Verwaltung im user-Scope (#31) */}
+      {/* Persönliche Modul-Verwaltung im user-Scope */}
       {istUserScope && verfuegbareUserModule.length > 0 && onPersoenlichesModulUmschalten && (
         <div className="sl-panel space-y-3">
           <div>

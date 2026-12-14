@@ -9,7 +9,7 @@ import {
   type StorageNodeOwnerScope,
   type StorageProviderAdapter,
 } from '../../sdk/plugin.ts';
-import type { BenutzerKonto, ClubKontext, TeamKontext } from '../../shared/types.ts';
+import type { BenutzerKonto, SpaceKontext } from '../../shared/types.ts';
 import type { CoreServerConfig } from '../config.ts';
 import type { CoreRepository } from '../db/coreRepository.ts';
 
@@ -22,7 +22,8 @@ export class StoragePolicyError extends Error {
     public readonly status: number,
     public readonly code:
       | 'NO_STORAGE_PROVIDER'
-      | 'TEAM_ARCHIVED_READ_ONLY'
+      | 'SPACE_ARCHIVED'
+      | 'SPACE_LOCKED'
       | 'STORAGE_QUOTA_EXCEEDED'
       | 'STORAGE_NODE_SCOPE_MISMATCH'
       | 'INVALID_STORAGE_INPUT',
@@ -76,16 +77,21 @@ export function validiereUploadMetadaten(params: {
   return { contentType: bereinigterTyp, fileSizeBytes: groesse };
 }
 
-export function ermittleStoragePrefix(params: {
-  clubId: string;
-  teamId?: string;
+/**
+ * Ermittelt das deterministische Storage-Präfix für einen Space:
+ * - Verlustfrei migrierte v0.2-Clubs/-Teams behalten ihr Legacy-S3-Präfix (`clubs/<c>/...` bzw. `clubs/<c>/teams/<t>/...`),
+ *   sodass keine bestehenden Objekte im Bucket umkopiert werden müssen.
+ * - Neu angelegte v0.3-Spaces nutzen kanonisch `spaces/<spaceId>/<pluginPrefix>/`.
+ */
+export function ermittleSpaceStoragePrefix(params: {
+  space: Pick<SpaceKontext, 'id' | 'legacyClubId' | 'legacyTeamId'>;
   pluginId: string;
   storagePrefix?: string;
 }): string {
-  const club = params.clubId.trim();
+  const spaceId = params.space.id.trim();
   const plugin = params.pluginId.trim();
-  if (!/^[a-zA-Z0-9_-]+$/.test(club)) {
-    throw new StoragePolicyError(400, 'INVALID_STORAGE_INPUT', 'Ungültige Club-ID.');
+  if (!/^[a-zA-Z0-9_-]+$/.test(spaceId)) {
+    throw new StoragePolicyError(400, 'INVALID_STORAGE_INPUT', 'Ungültige Space-ID.');
   }
   if (!/^[a-z0-9-]+$/.test(plugin)) {
     throw new StoragePolicyError(400, 'INVALID_STORAGE_INPUT', 'Ungültige Plugin-ID.');
@@ -94,24 +100,31 @@ export function ermittleStoragePrefix(params: {
   if (!rawPluginPrefix || rawPluginPrefix.includes('..') || rawPluginPrefix.includes('\\')) {
     throw new StoragePolicyError(400, 'INVALID_STORAGE_INPUT', 'Ungültiges Plugin-Storage-Präfix.');
   }
-  if (params.teamId) {
-    const team = params.teamId.trim();
-    if (!/^[a-zA-Z0-9_-]+$/.test(team)) {
-      throw new StoragePolicyError(400, 'INVALID_STORAGE_INPUT', 'Ungültige Team-ID.');
+
+  if (params.space.legacyClubId && params.space.legacyTeamId) {
+    const club = params.space.legacyClubId.trim();
+    const team = params.space.legacyTeamId.trim();
+    if (/^[a-zA-Z0-9_-]+$/.test(club) && /^[a-zA-Z0-9_-]+$/.test(team)) {
+      return `clubs/${club}/teams/${team}/${rawPluginPrefix}/`;
     }
-    return `clubs/${club}/teams/${team}/${rawPluginPrefix}/`;
   }
-  return `clubs/${club}/${rawPluginPrefix}/`;
+  if (params.space.legacyClubId && !params.space.legacyTeamId) {
+    const club = params.space.legacyClubId.trim();
+    if (/^[a-zA-Z0-9_-]+$/.test(club)) {
+      return `clubs/${club}/${rawPluginPrefix}/`;
+    }
+  }
+
+  return `spaces/${spaceId}/${rawPluginPrefix}/`;
 }
 
-export function normalisiereUndPruefeStorageKey(params: {
-  clubId: string;
-  teamId?: string;
+export function normalisiereUndPruefeSpaceStorageKey(params: {
+  space: Pick<SpaceKontext, 'id' | 'legacyClubId' | 'legacyTeamId'>;
   pluginId: string;
   storagePrefix?: string;
   objectPath: string;
 }): { prefix: string; key: string } {
-  const prefix = ermittleStoragePrefix(params);
+  const prefix = ermittleSpaceStoragePrefix(params);
   const roh = params.objectPath.trim().replace(/^\/+/, '');
   if (!roh || roh.includes('\\') || /[\u0000-\u001f]/.test(roh)) {
     throw new StoragePolicyError(400, 'INVALID_STORAGE_INPUT', 'Ungültiger Objektpfad.');
@@ -195,11 +208,10 @@ function clampAblaufzeit(raw: number | undefined, fallback = 900): number {
 }
 
 /**
- * Abstrakter, speicherort-agnostischer Core-Storage-Broker (v0.2.0):
- * - Keine direkten AWS-/S3-Abhängigkeiten im Core.
- * - Erzwingt Mandanten-/Plugin-Präfixe, Team-Archiv-Schreibsperre (#25)
- *   und das 100 %-Hard-Limit des Vereins-Speicherpools (#24).
- * - Routet transparent über `club.speicher.nodeId` an den registrierten Provider (#22).
+ * Abstrakter, speicherort-agnostischer Core-Storage-Broker (v0.3.0 / Unified Spaces):
+ * - Erzwingt Mandanten-/Plugin-Präfixe (inkl. Legacy-v0.2-Kompatibilität),
+ *   ARCHIVED (409) & LOCKED (423) Schreibsperren, Pool-Vererbung (`inherit_parent` -> `own`),
+ *   optionale Kind-Space-Unterkontingente und BYO-Node-Isolation (`space:<id>` / `user:<uuid>`).
  */
 export class StorageBroker {
   private activeProvider: { pluginId: string; adapter: StorageProviderAdapter } | null = null;
@@ -304,16 +316,12 @@ export class StorageBroker {
       throw new StoragePolicyError(
         503,
         'NO_STORAGE_PROVIDER',
-        'Kein Storage-Provider-Plugin (z. B. SidelineOS-storage-s3) installiert und freigegeben.'
+        'Kein Storage-Provider-Plugin (z. B. SidelineOS-storage) installiert und freigegeben.'
       );
     }
     return this.activeProvider.adapter;
   }
 
-  /**
-   * Ermittelt gezielt den `ownerScope` eines Nodes (bevorzugt direkt über den betroffenen Driver).
-   * Legacy-Nodes ohne Driver-Registry oder `'default'` gelten abwärtskompatibel als `'system'`.
-   */
   private async ermittleNodeOwnerScope(
     rawNodeId: string
   ): Promise<{ gefunden: boolean; ownerScope: StorageNodeOwnerScope }> {
@@ -348,13 +356,9 @@ export class StorageBroker {
     return { gefunden: false, ownerScope: 'system' };
   }
 
-  /**
-   * Erzwingt harte Mandanten-Isolation (Handshake 2.2):
-   * Ein Scope darf ausschließlich `'system'` oder seinen exakt eigenen BYO-`ownerScope` adressieren.
-   */
   async pruefeNodeScopeUndErmittleByo(params: {
     nodeId: string;
-    erlaubterOwnerScope: `user:${string}` | `club:${string}`;
+    erlaubterOwnerScope: `user:${string}` | `space:${string}`;
   }): Promise<{ istByoNode: boolean; ownerScope: StorageNodeOwnerScope }> {
     const { ownerScope } = await this.ermittleNodeOwnerScope(params.nodeId);
     if (ownerScope !== 'system' && ownerScope !== params.erlaubterOwnerScope) {
@@ -370,13 +374,9 @@ export class StorageBroker {
     };
   }
 
-  /**
-   * Validiert eine Self-Service-Node-Zuweisung (Handshake 2.4):
-   * Erlaubt ist nur `'default'` oder ein existierender Node mit exakt passendem `ownerScope`.
-   */
   async pruefeSelfServiceNodeZuweisung(params: {
     nodeId: string;
-    erlaubterOwnerScope: `user:${string}` | `club:${string}`;
+    erlaubterOwnerScope: `user:${string}` | `space:${string}`;
   }): Promise<void> {
     const clean = params.nodeId.trim();
     if (clean === 'default') return;
@@ -397,10 +397,9 @@ export class StorageBroker {
     }
   }
 
-  /** Non-throwing Hilfsmethode für Session-/Status-DTOs (z. B. UI-Anzeige BYO vs. System). */
   async istNodeByoFuerScope(
     nodeId: string,
-    erlaubterOwnerScope: `user:${string}` | `club:${string}`
+    erlaubterOwnerScope: `user:${string}` | `space:${string}`
   ): Promise<boolean> {
     try {
       const { gefunden, ownerScope } = await this.ermittleNodeOwnerScope(nodeId);
@@ -410,80 +409,94 @@ export class StorageBroker {
     }
   }
 
-  private async pruefeSchreibBerechtigung(params: {
-    clubId: string;
-    team?: TeamKontext | null;
+  private async pruefeSpaceSchreibBerechtigung(params: {
+    spaceId: string;
     additionalBytes?: number;
-  }): Promise<ClubKontext> {
-    if (params.team && params.team.status === 'ARCHIVED') {
+  }): Promise<{ space: SpaceKontext; poolSpace: SpaceKontext }> {
+    const space = await this.repo.findeSpaceNachId(params.spaceId);
+    if (!space) {
+      throw new StoragePolicyError(404, 'INVALID_STORAGE_INPUT', 'Space nicht gefunden.');
+    }
+    if (space.status === 'ARCHIVED') {
       throw new StoragePolicyError(
         409,
-        'TEAM_ARCHIVED_READ_ONLY',
-        'Dieses Team ist archiviert. Neue Uploads oder Löschungen sind im Lesemodus gesperrt.'
+        'SPACE_ARCHIVED',
+        'Dieser Space ist archiviert. Neue Uploads oder Löschungen sind im Lesemodus gesperrt.'
+      );
+    }
+    if (space.status === 'LOCKED') {
+      throw new StoragePolicyError(
+        423,
+        'SPACE_LOCKED',
+        'Dieser Space ist aktuell ausgecheckt und schreibgeschützt.'
       );
     }
 
-    const club = await this.repo.findeClubNachId(params.clubId);
-    if (!club) {
-      throw new StoragePolicyError(404, 'INVALID_STORAGE_INPUT', 'Verein nicht gefunden.');
-    }
-
+    const poolSpace = (await this.repo.loeseSpeicherPoolSpaceAuf(space.id)) ?? space;
     const { istByoNode } = await this.pruefeNodeScopeUndErmittleByo({
-      nodeId: club.speicher.nodeId,
-      erlaubterOwnerScope: `club:${club.id}`,
+      nodeId: poolSpace.speicher.nodeId,
+      erlaubterOwnerScope: `space:${poolSpace.id}`,
     });
 
     const extra = Math.max(0, Math.floor(params.additionalBytes ?? 0));
 
-    // Handshake 2.3: Bei eigenem BYO-Node trägt der Verein die Kosten selbst -> System-Pool-413 überspringen
-    if (!istByoNode && club.speicher.quotaBytes !== null) {
-      if (club.speicher.hardLimitErreicht || club.speicher.usedBytes + extra > club.speicher.quotaBytes) {
+    // Pool-Limit prüfen (bei eigenem BYO-Node trägt der Space die Kosten selbst)
+    if (!istByoNode && poolSpace.speicher.quotaBytes !== null) {
+      if (
+        poolSpace.speicher.hardLimitErreicht ||
+        poolSpace.speicher.usedBytes + extra > poolSpace.speicher.quotaBytes
+      ) {
         throw new StoragePolicyError(
           413,
           'STORAGE_QUOTA_EXCEEDED',
-          'Speicherlimit des Vereins erreicht (100 % Upload-Stopp). Lese- und Analysefunktionen bleiben verfügbar.'
+          'Speicherlimit des Space-Pools erreicht (100 % Upload-Stopp). Lese- und Analysefunktionen bleiben verfügbar.'
         );
       }
     }
 
-    // Handshake 2.5: Optionales hartes Team-Unterkontingent (sofern quotaBytes !== null)
-    if (params.team) {
-      const aktuellesTeam = await this.repo.findeTeamNachId(params.team.id);
-      const teamSpeicher = aktuellesTeam?.speicher;
-      if (teamSpeicher && teamSpeicher.quotaBytes !== null) {
-        if (teamSpeicher.hardLimitErreicht || teamSpeicher.usedBytes + extra > teamSpeicher.quotaBytes) {
-          throw new StoragePolicyError(
-            413,
-            'STORAGE_QUOTA_EXCEEDED',
-            'Speicherlimit des Teams erreicht (100 % Upload-Stopp). Lese- und Analysefunktionen bleiben verfügbar.'
-          );
-        }
+    // Optionales hartes Kind-Space-Unterkontingent (sofern poolSpace !== space und quotaBytes !== null)
+    if (space.id !== poolSpace.id && space.speicher.quotaBytes !== null) {
+      if (
+        space.speicher.hardLimitErreicht ||
+        space.speicher.usedBytes + extra > space.speicher.quotaBytes
+      ) {
+        throw new StoragePolicyError(
+          413,
+          'STORAGE_QUOTA_EXCEEDED',
+          'Speicher-Unterkontingent dieses Spaces erreicht (100 % Upload-Stopp).'
+        );
       }
     }
 
-    return club;
+    return { space, poolSpace };
   }
 
-  erstellePluginScope(params: {
-    club: ClubKontext;
-    team?: TeamKontext | null;
+  erstelleSpacePluginScope(params: {
+    space: SpaceKontext;
     manifest: PluginManifest;
   }): PluginStorageScope {
-    const prefix = ermittleStoragePrefix({
-      clubId: params.club.id,
-      teamId: params.team?.id,
+    const prefix = ermittleSpaceStoragePrefix({
+      space: params.space,
       pluginId: params.manifest.id,
       storagePrefix: params.manifest.storagePrefix,
     });
 
     const resolveKey = (objectPath: string) =>
-      normalisiereUndPruefeStorageKey({
-        clubId: params.club.id,
-        teamId: params.team?.id,
+      normalisiereUndPruefeSpaceStorageKey({
+        space: params.space,
         pluginId: params.manifest.id,
         storagePrefix: params.manifest.storagePrefix,
         objectPath,
       }).key;
+
+    const holePoolFuerLesen = async (): Promise<SpaceKontext> => {
+      const poolSpace = (await this.repo.loeseSpeicherPoolSpaceAuf(params.space.id)) ?? params.space;
+      await this.pruefeNodeScopeUndErmittleByo({
+        nodeId: poolSpace.speicher.nodeId,
+        erlaubterOwnerScope: `space:${poolSpace.id}`,
+      });
+      return poolSpace;
+    };
 
     return {
       prefix,
@@ -494,38 +507,33 @@ export class StorageBroker {
           fileSizeBytes,
           maxUploadBytes: this.config.maxUploadBytes,
         });
-        const aktuellerClub = await this.pruefeSchreibBerechtigung({
-          clubId: params.club.id,
-          team: params.team,
+        const { space, poolSpace } = await this.pruefeSpaceSchreibBerechtigung({
+          spaceId: params.space.id,
           additionalBytes: meta.fileSizeBytes,
         });
         const key = resolveKey(objectPath);
         const ergebnis = await adapter.presignUpload({
-          nodeId: aktuellerClub.speicher.nodeId,
+          nodeId: poolSpace.speicher.nodeId,
           key,
           contentType: meta.contentType,
           expiresInSeconds: clampAblaufzeit(expiresInSeconds),
         });
         if (meta.fileSizeBytes > 0) {
-          await this.repo.passeClubSpeicherVerbrauchAn(aktuellerClub.id, meta.fileSizeBytes);
-          if (params.team) {
-            await this.repo.passeTeamSpeicherVerbrauchAn(params.team.id, meta.fileSizeBytes);
+          await this.repo.passeSpaceSpeicherVerbrauchAn(poolSpace.id, meta.fileSizeBytes);
+          if (space.id !== poolSpace.id) {
+            await this.repo.passeSpaceSpeicherVerbrauchAn(space.id, meta.fileSizeBytes);
           }
         }
         return ergebnis;
       },
 
-      // Downloads bleiben bei 100 % Quota (#24) und archivierten Teams (#25) ausdrücklich erlaubt!
+      // Downloads bleiben bei 100 % Quota, ARCHIVED und LOCKED ausdrücklich erlaubt!
       getSignedDownloadUrl: async ({ objectPath, expiresInSeconds }) => {
         const adapter = this.holeAktivenAdapter();
-        const aktuellerClub = (await this.repo.findeClubNachId(params.club.id)) ?? params.club;
-        await this.pruefeNodeScopeUndErmittleByo({
-          nodeId: aktuellerClub.speicher.nodeId,
-          erlaubterOwnerScope: `club:${aktuellerClub.id}`,
-        });
+        const poolSpace = await holePoolFuerLesen();
         const key = resolveKey(objectPath);
         return adapter.presignDownload({
-          nodeId: aktuellerClub.speicher.nodeId,
+          nodeId: poolSpace.speicher.nodeId,
           key,
           expiresInSeconds: clampAblaufzeit(expiresInSeconds),
         });
@@ -538,21 +546,20 @@ export class StorageBroker {
           fileSizeBytes,
           maxUploadBytes: this.config.maxUploadBytes,
         });
-        const aktuellerClub = await this.pruefeSchreibBerechtigung({
-          clubId: params.club.id,
-          team: params.team,
+        const { space, poolSpace } = await this.pruefeSpaceSchreibBerechtigung({
+          spaceId: params.space.id,
           additionalBytes: meta.fileSizeBytes,
         });
         const key = resolveKey(objectPath);
         const init = await adapter.initiateMultipartUpload({
-          nodeId: aktuellerClub.speicher.nodeId,
+          nodeId: poolSpace.speicher.nodeId,
           key,
           contentType: meta.contentType,
         });
         if (meta.fileSizeBytes > 0) {
-          await this.repo.passeClubSpeicherVerbrauchAn(aktuellerClub.id, meta.fileSizeBytes);
-          if (params.team) {
-            await this.repo.passeTeamSpeicherVerbrauchAn(params.team.id, meta.fileSizeBytes);
+          await this.repo.passeSpaceSpeicherVerbrauchAn(poolSpace.id, meta.fileSizeBytes);
+          if (space.id !== poolSpace.id) {
+            await this.repo.passeSpaceSpeicherVerbrauchAn(space.id, meta.fileSizeBytes);
           }
         }
         return {
@@ -567,13 +574,12 @@ export class StorageBroker {
         if (!uploadId?.trim() || !Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10_000) {
           throw new StoragePolicyError(400, 'INVALID_STORAGE_INPUT', 'Ungültige Multipart-Parameter.');
         }
-        const aktuellerClub = await this.pruefeSchreibBerechtigung({
-          clubId: params.club.id,
-          team: params.team,
+        const { poolSpace } = await this.pruefeSpaceSchreibBerechtigung({
+          spaceId: params.space.id,
         });
         const key = resolveKey(objectPath);
         return adapter.presignMultipartPart({
-          nodeId: aktuellerClub.speicher.nodeId,
+          nodeId: poolSpace.speicher.nodeId,
           key,
           uploadId: uploadId.trim(),
           partNumber,
@@ -586,13 +592,12 @@ export class StorageBroker {
         if (!uploadId?.trim() || !Array.isArray(parts) || parts.length === 0) {
           throw new StoragePolicyError(400, 'INVALID_STORAGE_INPUT', 'Multipart-Parts fehlen.');
         }
-        const aktuellerClub = await this.pruefeSchreibBerechtigung({
-          clubId: params.club.id,
-          team: params.team,
+        const { poolSpace } = await this.pruefeSpaceSchreibBerechtigung({
+          spaceId: params.space.id,
         });
         const key = resolveKey(objectPath);
         return adapter.completeMultipartUpload({
-          nodeId: aktuellerClub.speicher.nodeId,
+          nodeId: poolSpace.speicher.nodeId,
           key,
           uploadId: uploadId.trim(),
           parts: parts as StorageMultipartPartRef[],
@@ -601,14 +606,10 @@ export class StorageBroker {
 
       abortMultipartUpload: async ({ objectPath, uploadId }) => {
         const adapter = this.holeAktivenAdapter();
-        const aktuellerClub = (await this.repo.findeClubNachId(params.club.id)) ?? params.club;
-        await this.pruefeNodeScopeUndErmittleByo({
-          nodeId: aktuellerClub.speicher.nodeId,
-          erlaubterOwnerScope: `club:${aktuellerClub.id}`,
-        });
+        const poolSpace = await holePoolFuerLesen();
         const key = resolveKey(objectPath);
         await adapter.abortMultipartUpload({
-          nodeId: aktuellerClub.speicher.nodeId,
+          nodeId: poolSpace.speicher.nodeId,
           key,
           uploadId: uploadId.trim(),
         });
@@ -616,28 +617,24 @@ export class StorageBroker {
 
       deleteObject: async (objectPath, estimatedBytes) => {
         const adapter = this.holeAktivenAdapter();
-        if (params.team && params.team.status === 'ARCHIVED') {
-          throw new StoragePolicyError(
-            409,
-            'TEAM_ARCHIVED_READ_ONLY',
-            'Archivierte Teams sind schreibgeschützt.'
-          );
+        const aktuell = await this.repo.findeSpaceNachId(params.space.id);
+        if (aktuell?.status === 'ARCHIVED') {
+          throw new StoragePolicyError(409, 'SPACE_ARCHIVED', 'Archivierte Spaces sind schreibgeschützt.');
         }
-        const aktuellerClub = (await this.repo.findeClubNachId(params.club.id)) ?? params.club;
-        await this.pruefeNodeScopeUndErmittleByo({
-          nodeId: aktuellerClub.speicher.nodeId,
-          erlaubterOwnerScope: `club:${aktuellerClub.id}`,
-        });
+        if (aktuell?.status === 'LOCKED') {
+          throw new StoragePolicyError(423, 'SPACE_LOCKED', 'Ausgecheckte Spaces sind schreibgeschützt.');
+        }
+        const poolSpace = await holePoolFuerLesen();
         const key = resolveKey(objectPath);
         await adapter.deleteObject({
-          nodeId: aktuellerClub.speicher.nodeId,
+          nodeId: poolSpace.speicher.nodeId,
           key,
         });
         if (typeof estimatedBytes === 'number' && estimatedBytes > 0) {
           const abzug = -Math.floor(estimatedBytes);
-          await this.repo.passeClubSpeicherVerbrauchAn(aktuellerClub.id, abzug);
-          if (params.team) {
-            await this.repo.passeTeamSpeicherVerbrauchAn(params.team.id, abzug);
+          await this.repo.passeSpaceSpeicherVerbrauchAn(poolSpace.id, abzug);
+          if (params.space.id !== poolSpace.id) {
+            await this.repo.passeSpaceSpeicherVerbrauchAn(params.space.id, abzug);
           }
         }
       },
@@ -660,7 +657,6 @@ export class StorageBroker {
     });
 
     const extra = Math.max(0, Math.floor(params.additionalBytes ?? 0));
-    // Handshake 2.3: Bei eigenem BYO-Node trägt der Benutzer die Kosten selbst -> System-0-MB/413 überspringen
     if (!istByoNode && speicher && speicher.quotaBytes !== null) {
       if (speicher.quotaBytes === 0) {
         throw new StoragePolicyError(
@@ -680,9 +676,6 @@ export class StorageBroker {
     return gefunden.konto;
   }
 
-  /**
-   * Persönlicher Benutzer-Storage-Scope (`storage:user-rw`, #31) mit eigenem Quota- & Node-Enforcement.
-   */
   erstelleUserPluginScope(params: {
     user: BenutzerKonto;
     manifest: PluginManifest;

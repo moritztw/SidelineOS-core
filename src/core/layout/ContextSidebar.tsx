@@ -1,5 +1,5 @@
 import { ArrowLeft, X } from 'lucide-react';
-import type { SessionClubDTO, SessionTeamDTO } from '../apiClient.ts';
+import type { SessionSpaceDTO } from '../apiClient.ts';
 import type { CoreBereich } from '../../shared/types.ts';
 import { BrandWortmarke } from '../i18n/I18nContext.tsx';
 
@@ -18,13 +18,11 @@ export interface SidebarNavGruppe {
 
 interface ContextSidebarProps {
   bereich: CoreBereich;
-  darfClubAdmin: boolean;
+  darfSpaceAdmin: boolean;
   istSysadmin: boolean;
-  clubs: SessionClubDTO[];
-  teams: SessionTeamDTO[];
-  scopeModus: 'user' | 'club';
-  aktiverClub: SessionClubDTO | null;
-  aktivesTeam: SessionTeamDTO | null;
+  spaces: SessionSpaceDTO[];
+  scopeModus: 'user' | 'space';
+  aktiverSpace: SessionSpaceDTO | null;
   archivSichtbar: boolean;
   bereichTitel?: string;
   bereichUntertitel?: string;
@@ -35,26 +33,22 @@ interface ContextSidebarProps {
   onMobilSchliessen: () => void;
   onArchivSichtbarWechseln: (sichtbar: boolean) => void;
   onMeinBereichWaehlen: () => void;
-  onKontextWechseln: (clubId: string, teamId: string | null) => void;
+  onSpaceWechseln: (spaceId: string) => void;
   onBereichWechseln: (bereich: CoreBereich) => void;
   onSegmentWaehlen: (routeSegment: string) => void;
   onZurueckZumHub: () => void;
 }
 
 /**
- * Ebene 2 — Einheitliche linke Kontext-Sidebar (Desktop 248px, sticky)
- * + Einheitliches mobiles Burger-Menü (Drawer mit globaler Navigation,
- *   Bereichs-/Club-/Team-Wechsler und Bereichs-Navigation für #27/#31).
+ * Einheitliche linke Kontext-Sidebar + mobiles Burger-Menü (Phase-1-Bridge für Unified Spaces).
  */
 export function ContextSidebar({
   bereich,
-  darfClubAdmin,
+  darfSpaceAdmin,
   istSysadmin,
-  clubs,
-  teams,
+  spaces,
   scopeModus,
-  aktiverClub,
-  aktivesTeam,
+  aktiverSpace,
   archivSichtbar,
   bereichTitel,
   bereichUntertitel,
@@ -65,23 +59,20 @@ export function ContextSidebar({
   onMobilSchliessen,
   onArchivSichtbarWechseln,
   onMeinBereichWaehlen,
-  onKontextWechseln,
+  onSpaceWechseln,
   onBereichWechseln,
   onSegmentWaehlen,
   onZurueckZumHub,
 }: ContextSidebarProps) {
   const hatKontextSidebar = gruppen.length > 0 && Boolean(bereichTitel);
 
-  const darfArchivSehen =
-    aktiverClub?.clubRolle === 'CLUB_ADMIN' ||
-    teams.some(
-      (t) =>
-        t.status === 'ARCHIVED' &&
-        (t.effektiveTeamRolle === 'TEAM_ADMIN' || t.effektiveTeamRolle === 'STAFF')
-    );
+  const darfArchivSehen = spaces.some(
+    (s) =>
+      s.status === 'ARCHIVED' && (s.effectiveRole === 'SPACE_ADMIN' || s.effectiveRole === 'STAFF')
+  );
 
-  const sichtbareTeamsFuerClub = (clubId: string) =>
-    teams.filter((t) => t.clubId === clubId && (archivSichtbar || t.status === 'ACTIVE'));
+  const sichtbareSpaces = spaces.filter((s) => archivSichtbar || s.status !== 'ARCHIVED');
+  const istStartAktiv = bereich === 'me-hub' || bereich === 'space-hub';
 
   const renderBereichsNavigation = () => (
     <nav aria-label="Bereichsnavigation" className="space-y-5">
@@ -121,7 +112,6 @@ export function ContextSidebar({
 
   return (
     <>
-      {/* Desktop (>= lg): Feste 248px Kontext-Sidebar (komplett ausblendbar für breite Ansichten) */}
       {hatKontextSidebar && !desktopEingeklappt && (
         <aside className="sl-sidebar hidden lg:sticky lg:top-20 lg:block lg:w-[248px] lg:shrink-0">
           <div className="flex flex-col justify-between gap-6">
@@ -151,7 +141,6 @@ export function ContextSidebar({
         </aside>
       )}
 
-      {/* Mobil & Tablet (< lg): Einheitliches Burger-Menü (Drawer) */}
       {mobilOffen && (
         <div className="fixed inset-0 z-40 flex lg:hidden">
           <div
@@ -175,39 +164,40 @@ export function ContextSidebar({
             </div>
 
             <div className="mt-4 flex-1 space-y-6 overflow-y-auto pr-0.5">
-              {/* Ebene 0 (mobil < md): Globale Hauptnavigation */}
               <nav aria-label="Mobile Hauptnavigation" className="space-y-1 md:hidden">
                 <div className="px-2.5 text-[11px] font-semibold text-sl-subtle">Navigation</div>
                 <button
                   type="button"
                   onClick={() => {
-                    onBereichWechseln('hub');
+                    onBereichWechseln(
+                      scopeModus === 'space' && aktiverSpace ? 'space-hub' : 'me-hub'
+                    );
                     onMobilSchliessen();
                   }}
-                  aria-current={bereich === 'hub' ? 'page' : undefined}
+                  aria-current={istStartAktiv ? 'page' : undefined}
                   className={`flex w-full items-center rounded-md px-2.5 py-2 text-left text-xs font-medium transition-colors ${
-                    bereich === 'hub'
+                    istStartAktiv
                       ? 'bg-sl-elevated text-sl-heading'
                       : 'text-sl-muted hover:bg-sl-canvas/60 hover:text-sl-primary'
                   }`}
                 >
                   Start
                 </button>
-                {darfClubAdmin && (
+                {darfSpaceAdmin && (
                   <button
                     type="button"
                     onClick={() => {
-                      onBereichWechseln('club-admin');
+                      onBereichWechseln('space-settings');
                       onMobilSchliessen();
                     }}
-                    aria-current={bereich === 'club-admin' ? 'page' : undefined}
+                    aria-current={bereich === 'space-settings' ? 'page' : undefined}
                     className={`flex w-full items-center rounded-md px-2.5 py-2 text-left text-xs font-medium transition-colors ${
-                      bereich === 'club-admin'
+                      bereich === 'space-settings'
                         ? 'bg-sl-elevated text-sl-heading'
                         : 'text-sl-muted hover:bg-sl-canvas/60 hover:text-sl-primary'
                     }`}
                   >
-                    Verein
+                    Space
                   </button>
                 )}
                 {istSysadmin && (
@@ -229,7 +219,6 @@ export function ContextSidebar({
                 )}
               </nav>
 
-              {/* Ebene 2: Kontext-Sidebar des aktuellen Bereichs / Moduls */}
               {hatKontextSidebar && (
                 <div className="space-y-3 border-t border-sl-border pt-4 md:border-t-0 md:pt-0">
                   <div className="px-2.5">
@@ -246,7 +235,6 @@ export function ContextSidebar({
                 </div>
               )}
 
-              {/* Mobil (< md): Bereichs- & Club-/Team-Wechsler */}
               <div className="space-y-3 border-t border-sl-border pt-4 md:hidden">
                 <div className="px-2.5 text-[11px] font-semibold text-sl-subtle">
                   Arbeitsbereich
@@ -266,54 +254,43 @@ export function ContextSidebar({
                   <span>Mein Bereich</span>
                 </button>
 
-                {clubs.length > 0 && (
-                  <div className="space-y-3 border-t border-sl-border pt-3">
-                    {clubs.map((club) => {
-                      const clubTeams = sichtbareTeamsFuerClub(club.id);
+                {sichtbareSpaces.length > 0 && (
+                  <div className="space-y-1 border-t border-sl-border pt-3">
+                    <div className="px-2.5 text-[11px] font-medium text-sl-muted">Spaces</div>
+                    {sichtbareSpaces.map((sp) => {
+                      const aktiv = scopeModus === 'space' && aktiverSpace?.id === sp.id;
+                      const einrueckung =
+                        sp.depth === 0
+                          ? 'pl-2.5'
+                          : sp.depth === 1
+                            ? 'pl-5'
+                            : sp.depth === 2
+                              ? 'pl-8'
+                              : 'pl-10';
                       return (
-                        <div key={club.id} className="space-y-1">
-                          <div className="px-2.5 text-[11px] font-medium text-sl-muted">
-                            {club.name}
-                          </div>
-                          {clubTeams.length === 0 ? (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onKontextWechseln(club.id, null);
-                                onMobilSchliessen();
-                              }}
-                              className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs text-sl-muted hover:bg-sl-canvas hover:text-sl-heading"
-                            >
-                              <span>Vereinskontext öffnen</span>
-                            </button>
-                          ) : (
-                            clubTeams.map((team) => {
-                              const aktiv = scopeModus === 'club' && aktivesTeam?.id === team.id;
-                              return (
-                                <button
-                                  key={team.id}
-                                  type="button"
-                                  onClick={() => {
-                                    onKontextWechseln(club.id, team.id);
-                                    onMobilSchliessen();
-                                  }}
-                                  className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
-                                    aktiv
-                                      ? 'bg-sl-elevated font-semibold text-sl-heading'
-                                      : 'text-sl-muted hover:bg-sl-canvas/60 hover:text-sl-primary'
-                                  }`}
-                                >
-                                  <span className="truncate">{team.name}</span>
-                                  {team.status === 'ARCHIVED' && (
-                                    <span className="font-mono text-[10px] text-sl-subtle">
-                                      Archiv
-                                    </span>
-                                  )}
-                                </button>
-                              );
-                            })
+                        <button
+                          key={sp.id}
+                          type="button"
+                          onClick={() => {
+                            onSpaceWechseln(sp.id);
+                            onMobilSchliessen();
+                          }}
+                          className={`flex w-full items-center justify-between rounded-md py-1.5 pr-2.5 ${einrueckung} text-left text-xs transition-colors ${
+                            aktiv
+                              ? 'bg-sl-elevated font-semibold text-sl-heading'
+                              : 'text-sl-muted hover:bg-sl-canvas/60 hover:text-sl-primary'
+                          }`}
+                        >
+                          <span className="truncate">{sp.name}</span>
+                          {sp.status === 'ARCHIVED' && (
+                            <span className="font-mono text-[10px] text-sl-subtle">Archiv</span>
                           )}
-                        </div>
+                          {sp.status === 'LOCKED' && (
+                            <span className="font-mono text-[10px] text-sl-warning-text">
+                              Gesperrt
+                            </span>
+                          )}
+                        </button>
                       );
                     })}
                   </div>
@@ -321,7 +298,7 @@ export function ContextSidebar({
 
                 {darfArchivSehen && (
                   <label className="flex cursor-pointer items-center justify-between px-2.5 pt-1 text-xs text-sl-muted">
-                    <span>Archivierte Teams zeigen</span>
+                    <span>Archivierte Spaces zeigen</span>
                     <input
                       type="checkbox"
                       checked={archivSichtbar}
@@ -333,7 +310,7 @@ export function ContextSidebar({
               </div>
             </div>
 
-            {bereich !== 'hub' && (
+            {!istStartAktiv && (
               <div className="mt-4 border-t border-sl-border pt-3">
                 <button
                   type="button"

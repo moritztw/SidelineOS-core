@@ -19,7 +19,7 @@ import { loadCoreConfig } from '../../src/server/config.ts';
 import { erstelleDatenbankClient, type CoreDatabaseClient } from '../../src/server/db/client.ts';
 import {
   pruefeSichereArchivUrl,
-  validierePluginManifestV2,
+  validierePluginManifestV3,
 } from '../../src/server/runtime/archiveInstaller.ts';
 import { hashPasswort } from '../../src/server/security.ts';
 
@@ -52,13 +52,13 @@ function erstelleTarGz(dateien: Array<{ pfad: string; inhalt: string }>): Buffer
   return zlib.gzipSync(Buffer.concat(bloecke));
 }
 
-describe('MinimalArchiveInstaller, Notification-Channels & 4-Ebenen-Navigation', () => {
+describe('MinimalArchiveInstaller (SDK 3.0), Notification-Channels & Space-Navigation', () => {
   let db: CoreDatabaseClient;
   let tempDir: string;
   let appBundle: ReturnType<typeof erstelleCoreApp>;
 
   before(async () => {
-    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sideline-v2-test-'));
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sideline-v3-test-'));
     const config = loadCoreConfig({
       NODE_ENV: 'test',
       DATABASE_URL: '',
@@ -76,28 +76,41 @@ describe('MinimalArchiveInstaller, Notification-Channels & 4-Ebenen-Navigation',
     await fs.rm(tempDir, { recursive: true, force: true });
   });
 
-  it('lehnt SDK-v1.0-Manifeste, >3 Sidebar-Gruppen und unsichere URLs (SSRF) strikt ab', () => {
+  it('lehnt SDK-v2.0-Manifeste, fehlende catalogCategory, >3 Sidebar-Gruppen und unsichere URLs (SSRF) strikt ab', () => {
     assert.throws(() =>
-      validierePluginManifestV2({
+      validierePluginManifestV3({
         id: 'alt-plugin',
         name: 'Alt',
-        version: '1.0.0',
-        sdkVersion: '1.0',
+        version: '2.0.0',
+        sdkVersion: '2.0',
+        catalogCategory: 'tactics',
         permissions: [],
-        navigation: { surface: 'app', scopes: ['team'] },
+        navigation: { surface: 'app', scopes: ['space'] },
       })
     );
 
     assert.throws(() =>
-      validierePluginManifestV2({
+      validierePluginManifestV3({
+        id: 'ohne-kategorie',
+        name: 'Ohne Kat',
+        version: '3.0.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        permissions: [],
+        navigation: { surface: 'app', scopes: ['space'] },
+      })
+    );
+
+    assert.throws(() =>
+      validierePluginManifestV3({
         id: 'zu-viele-gruppen',
         name: 'Ueberladen',
-        version: '2.0.0',
+        version: '3.0.0',
         sdkVersion: SIDELINE_SDK_VERSION,
+        catalogCategory: 'tactics',
         permissions: [],
         navigation: {
           surface: 'app',
-          scopes: ['team'],
+          scopes: ['space'],
           sidebarGroups: [
             { id: 'g1', label: '1', items: [] },
             { id: 'g2', label: '2', items: [] },
@@ -112,19 +125,22 @@ describe('MinimalArchiveInstaller, Notification-Channels & 4-Ebenen-Navigation',
     assert.throws(() => pruefeSichereArchivUrl('https://127.0.0.1/plugin.tar.gz'));
     assert.throws(() => pruefeSichereArchivUrl('https://169.254.169.254/latest/meta-data'));
     assert.equal(
-      pruefeSichereArchivUrl('https://github.com/moritztw/SidelineOS-org-admin/releases/latest/download/org-admin.tar.gz').hostname,
+      pruefeSichereArchivUrl(
+        'https://github.com/moritztw/SidelineOS-org-admin/releases/latest/download/org-admin.tar.gz'
+      ).hostname,
       'github.com'
     );
   });
 
-  it('installiert ein gültiges SDK-v2.0-.tar.gz-Archiv und blockiert Path-Traversal-Einträge', async () => {
+  it('installiert ein gültiges SDK-v3.0-.tar.gz-Archiv und blockiert Path-Traversal-Einträge', async () => {
     const manifest = {
       id: 'demo-theme',
       name: 'Demo Theme',
       kurzbeschreibung: 'Headless Theme-Pack',
-      version: '2.0.0',
+      version: '3.0.0',
       sdkVersion: SIDELINE_SDK_VERSION,
-      minCoreVersion: '0.2.0',
+      minCoreVersion: '0.3.0',
+      catalogCategory: 'core',
       icon: 'layers',
       permissions: ['theme:presets'],
       navigation: { surface: 'headless', scopes: ['global'] },
@@ -132,7 +148,10 @@ describe('MinimalArchiveInstaller, Notification-Channels & 4-Ebenen-Navigation',
 
     const tarGz = erstelleTarGz([
       { pfad: 'demo-theme/plugin.json', inhalt: JSON.stringify(manifest) },
-      { pfad: 'demo-theme/dist/client.js', inhalt: 'export default { manifest: { id: "demo-theme" } };' },
+      {
+        pfad: 'demo-theme/dist/client.js',
+        inhalt: 'export default { manifest: { id: "demo-theme" } };',
+      },
       { pfad: '../../ausbruch.txt', inhalt: 'darf nicht geschrieben werden' },
     ]);
 
@@ -141,22 +160,22 @@ describe('MinimalArchiveInstaller, Notification-Channels & 4-Ebenen-Navigation',
       autoEnable: true,
     });
     assert.equal(installiert.pluginId, 'demo-theme');
-    assert.equal(installiert.version, '2.0.0');
+    assert.equal(installiert.version, '3.0.0');
 
-    // Path-Traversal-Datei wurde ignoriert und existiert nicht
     await assert.rejects(() => fs.access(path.join(tempDir, 'ausbruch.txt')));
   });
 
-  it('verteilt Benachrichtigungen an In-App + externe notifications:channel-Plugins', async () => {
+  it('verteilt Benachrichtigungen an In-App + externe notifications:channel-Plugins für Space-Mitglieder', async () => {
     const zugestellt: Array<{ channelId: string; empfaenger: number }> = [];
     const smtpMockPlugin = definiereBackendPlugin({
       manifest: {
         id: 'channel-smtp',
         name: 'SMTP Mock',
         kurzbeschreibung: 'E-Mail-Kanal',
-        version: '1.0.0',
+        version: '3.0.0',
         sdkVersion: SIDELINE_SDK_VERSION,
-        minCoreVersion: '0.2.0',
+        minCoreVersion: '0.3.0',
+        catalogCategory: 'core',
         icon: 'mail',
         permissions: ['notifications:channel'],
         navigation: { surface: 'system', scopes: ['global'] },
@@ -175,25 +194,29 @@ describe('MinimalArchiveInstaller, Notification-Channels & 4-Ebenen-Navigation',
     });
     await appBundle.pluginHost.registriereBackendPlugin(smtpMockPlugin, []);
 
-    const club = await appBundle.repo.erstelleClub({ slug: 'sc-notify', name: 'SC Notify' });
+    const space = await appBundle.repo.erstelleSpace({
+      slug: 'sc-notify',
+      name: 'SC Notify',
+      kind: 'club',
+    });
     const empfaenger = await appBundle.repo.erstelleBenutzer(
       { benutzername: 'empf1', vollerName: 'Empfänger Eins', email: 'e1@test.de' },
       hashPasswort('Geheim1234!')
     );
-    await appBundle.repo.speichereClubMitgliedschaft({
+    await appBundle.repo.speichereSpaceMitgliedschaft({
       userUuid: empfaenger.uuid,
-      clubId: club.id,
-      rolle: 'CLUB_MEMBER',
+      spaceId: space.id,
+      rolle: 'MEMBER',
     });
 
     const ergebnis = await appBundle.notificationService.dispatch({
       sourcePluginId: 'video',
-      clubId: club.id,
+      spaceId: space.id,
       payload: {
         eventType: 'video.uploaded',
         title: 'Neues Spielvideo',
         message: 'SC Notify vs. SV Test steht bereit.',
-        linkPath: '/modules/video/library',
+        linkPath: `/spaces/${space.id}/modules/video/library`,
       },
     });
 
@@ -204,14 +227,18 @@ describe('MinimalArchiveInstaller, Notification-Channels & 4-Ebenen-Navigation',
     assert.equal(zugestellt[0]?.empfaenger, 1);
   });
 
-  it('parst und serialisiert alle 4-Ebenen-Routen verlustfrei (Roundtrip)', () => {
+  it('parst und serialisiert alle Unified-Space- und Gast-Routen verlustfrei (Roundtrip)', () => {
     const pfade = [
       '/',
+      '/spaces/new',
+      '/spaces/sp-herren-1',
+      '/spaces/sp-herren-1/members',
+      '/spaces/sp-herren-1/settings',
+      '/spaces/sp-herren-1/settings/modules',
+      '/spaces/sp-herren-1/modules/video-analyse/playlists',
       '/modules/video-analyse/playlists',
       '/settings/account',
       '/settings/account/security',
-      '/admin/club',
-      '/admin/club/teams',
       '/admin/system',
       '/admin/system/storage',
     ];
@@ -227,51 +254,63 @@ describe('MinimalArchiveInstaller, Notification-Channels & 4-Ebenen-Navigation',
 
     const share = parseBrowserPfad('/share/vid-999');
     assert.deepEqual(share.routeModus, { art: 'share', token: 'vid-999' });
+
+    const guest = parseBrowserPfad('/guest/attendance/tok-abc12345/rsvp');
+    assert.deepEqual(guest.routeModus, {
+      art: 'guest',
+      pluginId: 'attendance',
+      token: 'tok-abc12345',
+      subPath: 'rsvp',
+    });
   });
 
   it('validiert optionale Sidebar-Layout-Hints (defaultSidebarCollapsed / layout) und persistiert den Zustand', () => {
-    // Abwärtskompatibles Manifest mit layout: 'wide' & defaultSidebarCollapsed
-    const okWide = validierePluginManifestV2({
+    const okWide = validierePluginManifestV3({
       id: 'playbook-editor',
       name: 'Playbook Editor',
       kurzbeschreibung: 'Taktik-Editor',
-      version: '1.0.0',
+      version: '3.0.0',
       sdkVersion: SIDELINE_SDK_VERSION,
-      minCoreVersion: '0.2.0',
+      minCoreVersion: '0.3.0',
+      catalogCategory: 'creation',
       icon: 'book-open',
       permissions: [],
       navigation: {
         surface: 'app',
-        scopes: ['team'],
+        scopes: ['space'],
+        section: 'creation',
         layout: 'wide',
         defaultSidebarCollapsed: true,
       },
     });
     assert.equal(okWide.navigation.layout, 'wide');
     assert.equal(okWide.navigation.defaultSidebarCollapsed, true);
+    assert.equal(okWide.navigation.section, 'creation');
 
-    // Ungültige Werte werden abgelehnt
     assert.throws(() =>
-      validierePluginManifestV2({
+      validierePluginManifestV3({
         id: 'bad-layout',
         name: 'Bad Layout',
-        version: '1.0.0',
+        version: '3.0.0',
         sdkVersion: SIDELINE_SDK_VERSION,
+        catalogCategory: 'creation',
         permissions: [],
         navigation: {
           surface: 'app',
-          scopes: ['team'],
+          scopes: ['space'],
           layout: 'ultra-wide' as 'wide',
         },
       })
     );
 
     assert.equal(ermittlePluginSidebarHint({ layout: 'wide' }), true);
-    assert.equal(ermittlePluginSidebarHint({ layout: 'wide', defaultSidebarCollapsed: false }), false);
+    assert.equal(
+      ermittlePluginSidebarHint({ layout: 'wide', defaultSidebarCollapsed: false }),
+      false
+    );
     assert.equal(ermittlePluginSidebarHint({ defaultSidebarCollapsed: true }), true);
     assert.equal(ermittlePluginSidebarHint({}), false);
 
-    // In-Memory-Mock für localStorage (Reload-Verhalten)
     const daten = new Map<string, string>();
     const storage: SidebarStorageLike = {
       getItem: (k) => daten.get(k) ?? null,
@@ -280,7 +319,6 @@ describe('MinimalArchiveInstaller, Notification-Channels & 4-Ebenen-Navigation',
       },
     };
 
-    // Standard-Ansicht startet ausgeklappt, merkt sich aber Einklappen über Reloads
     assert.equal(
       ermittleEffektivenSidebarZustand({ pluginId: null, pluginDefaultCollapsed: false, storage }),
       false
@@ -296,7 +334,6 @@ describe('MinimalArchiveInstaller, Notification-Channels & 4-Ebenen-Navigation',
       true
     );
 
-    // Wide-Plugin startet eingeklappt, merkt sich aber individuelles Aufklappen separat
     assert.equal(
       ermittleEffektivenSidebarZustand({
         pluginId: 'playbook-editor',
@@ -319,7 +356,6 @@ describe('MinimalArchiveInstaller, Notification-Channels & 4-Ebenen-Navigation',
       }),
       false
     );
-    // Globaler Zustand bleibt davon unberührt
     assert.equal(
       ermittleEffektivenSidebarZustand({ pluginId: null, pluginDefaultCollapsed: false, storage }),
       true

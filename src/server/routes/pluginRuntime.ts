@@ -185,12 +185,13 @@ export function erstellePluginRuntimeRouter(
     }
   });
 
-  // Generische Extension-Points (home:widget, profile:tab, entityRoutes, #33)
+  // Generische Extension-Points (home:widget, profile:tab, entitySlots, entityRoutes)
   router.get('/extensions', auth, async (_req, res, next) => {
     try {
       const installierte = await repo.listeInstalliertePlugins();
       const homeWidgets = [];
       const profileTabs = [];
+      const entitySlots = [];
       const entityRoutes = [];
 
       for (const p of installierte) {
@@ -205,6 +206,11 @@ export function erstellePluginRuntimeRouter(
             profileTabs.push({ pluginId: p.pluginId, pluginName: p.manifest.name, tab });
           }
         }
+        if (p.manifest.permissions.includes('ui:entity-slot')) {
+          for (const slot of p.manifest.entitySlots ?? []) {
+            entitySlots.push({ pluginId: p.pluginId, pluginName: p.manifest.name, slot });
+          }
+        }
         for (const route of p.manifest.entityRoutes ?? []) {
           entityRoutes.push({ pluginId: p.pluginId, route });
         }
@@ -212,19 +218,21 @@ export function erstellePluginRuntimeRouter(
 
       homeWidgets.sort((a, b) => (a.widget.order ?? 100) - (b.widget.order ?? 100));
       profileTabs.sort((a, b) => (a.tab.order ?? 100) - (b.tab.order ?? 100));
+      entitySlots.sort((a, b) => (a.slot.order ?? 100) - (b.slot.order ?? 100));
 
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-      res.json({ homeWidgets, profileTabs, entityRoutes });
+      res.json({ homeWidgets, profileTabs, entitySlots, entityRoutes });
     } catch (err) {
       next(err);
     }
   });
 
-  // Öffentliche Routen-Registry (nur für Sysadmin-freigegebene `public:routes`-Plugins, #33)
+  // Öffentliche Routen- & Gast-Routen-Registry
   router.get('/public-routes', async (_req, res, next) => {
     try {
       const installierte = await repo.listeInstalliertePlugins();
       const routes = [];
+      const guestRoutes = [];
       const profileTabs = [];
 
       for (const p of installierte) {
@@ -242,6 +250,13 @@ export function erstellePluginRuntimeRouter(
             });
           }
         }
+        if (p.manifest.guestRoute?.enabled) {
+          guestRoutes.push({
+            pluginId: p.pluginId,
+            pluginName: p.manifest.name,
+            label: p.manifest.guestRoute.label ?? p.manifest.name,
+          });
+        }
         if (p.manifest.permissions.includes('ui:profile-tab')) {
           for (const tab of p.manifest.profileTabs ?? []) {
             profileTabs.push({ pluginId: p.pluginId, pluginName: p.manifest.name, tab });
@@ -251,7 +266,7 @@ export function erstellePluginRuntimeRouter(
 
       profileTabs.sort((a, b) => (a.tab.order ?? 100) - (b.tab.order ?? 100));
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-      res.json({ routes, profileTabs });
+      res.json({ routes, guestRoutes, profileTabs });
     } catch (err) {
       next(err);
     }

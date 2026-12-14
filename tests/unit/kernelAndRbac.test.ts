@@ -23,11 +23,12 @@ async function starteTestServer(app: ReturnType<typeof erstelleCoreApp>['app']) 
   if (!addr || typeof addr === 'string') throw new Error('Test-Server-Adresse ungültig.');
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
-    close: () => new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve()))),
+    close: () =>
+      new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve()))),
   };
 }
 
-describe('Core v0.2.0 Kernel, Club->Team RBAC (#23), Archivierung (#25) & Onboarding (#26)', () => {
+describe('Core v0.3.0 Kernel, Unified Space RBAC, Archivierung, Onboarding & Migrationen', () => {
   let db: CoreDatabaseClient;
   let repo: CoreRepository;
 
@@ -47,85 +48,102 @@ describe('Core v0.2.0 Kernel, Club->Team RBAC (#23), Archivierung (#25) & Onboar
     await db.close();
   });
 
-  it('erzwingt Club 1:n Team und kaskadiert CLUB_ADMIN unveränderlich zu TEAM_ADMIN (#23)', async () => {
-    const club = await repo.erstelleClub({ slug: 'sc-nord', name: 'SC Nord' });
-    const teamA = await repo.erstelleTeam({ clubId: club.id, slug: 'herren-1', name: 'Herren 1' });
-    const teamB = await repo.erstelleTeam({ clubId: club.id, slug: 'u19', name: 'U19' });
+  it('erzwingt Space-Hierarchie und vererbt SPACE_ADMIN nach unten bei inheritParentAdmins=true', async () => {
+    const club = await repo.erstelleSpace({ slug: 'sc-nord', name: 'SC Nord', kind: 'club' });
+    const teamA = await repo.erstelleSpace({
+      parentSpaceId: club.id,
+      slug: 'herren-1',
+      name: 'Herren 1',
+      kind: 'team',
+    });
+    const teamB = await repo.erstelleSpace({
+      parentSpaceId: club.id,
+      slug: 'u19',
+      name: 'U19',
+      kind: 'team',
+    });
 
     const adminUser = await repo.erstelleBenutzer(
       { benutzername: 'clubchef', vollerName: 'Club Chef', email: 'chef@scnord.de' },
       hashPasswort('Geheim1234!')
     );
-    await repo.speichereClubMitgliedschaft({
+    await repo.speichereSpaceMitgliedschaft({
       userUuid: adminUser.uuid,
-      clubId: club.id,
-      rolle: 'CLUB_ADMIN',
+      spaceId: club.id,
+      rolle: 'SPACE_ADMIN',
     });
 
-    // Selbst ohne explizite team_membership ist der CLUB_ADMIN überall TEAM_ADMIN
-    const berechtigungA = await repo.ermittleEffektiveTeamBerechtigung(adminUser.uuid, teamA.id);
+    // Selbst ohne explizite Mitgliedschaft im Kind-Space ist der Parent-SPACE_ADMIN geerbt SPACE_ADMIN
+    const berechtigungA = await repo.ermittleEffektiveSpaceBerechtigung(adminUser.uuid, teamA.id);
     assert.ok(berechtigungA);
-    assert.equal(berechtigungA.clubRolle, 'CLUB_ADMIN');
-    assert.equal(berechtigungA.effektiveTeamRolle, 'TEAM_ADMIN');
-    assert.equal(berechtigungA.istKaskadiertVonClubAdmin, true);
+    assert.equal(berechtigungA.effektiveRolle, 'SPACE_ADMIN');
+    assert.equal(berechtigungA.istGeerbtVonParentAdmin, true);
 
-    // Selbst bei expliziter MEMBER-Rolle im Team bleibt die Kaskade auf TEAM_ADMIN bestehen
-    await repo.speichereTeamMitgliedschaft({
+    // Selbst bei expliziter MEMBER-Rolle im Kind-Space bleibt geerbter SPACE_ADMIN erhalten (mit Tags)
+    await repo.speichereSpaceMitgliedschaft({
       userUuid: adminUser.uuid,
-      teamId: teamB.id,
+      spaceId: teamB.id,
       rolle: 'MEMBER',
-      groups: ['offense', 'kapitaen'],
+      tags: ['offense', 'kapitaen'],
     });
-    const berechtigungB = await repo.ermittleEffektiveTeamBerechtigung(adminUser.uuid, teamB.id);
+    const berechtigungB = await repo.ermittleEffektiveSpaceBerechtigung(adminUser.uuid, teamB.id);
     assert.ok(berechtigungB);
-    assert.equal(berechtigungB.effektiveTeamRolle, 'TEAM_ADMIN');
-    assert.equal(berechtigungB.istKaskadiertVonClubAdmin, true);
-    assert.deepEqual(berechtigungB.groups, ['offense', 'kapitaen']);
+    assert.equal(berechtigungB.effektiveRolle, 'SPACE_ADMIN');
+    assert.equal(berechtigungB.istGeerbtVonParentAdmin, true);
+    assert.deepEqual(berechtigungB.tags, ['offense', 'kapitaen']);
   });
 
-  it('unterstützt Team-Archivierung im Read-Only-Modus (#25)', async () => {
-    const club = await repo.erstelleClub({ slug: 'sc-archiv', name: 'SC Archiv' });
-    const team = await repo.erstelleTeam({ clubId: club.id, slug: 'saison-2024', name: 'Saison 2024' });
+  it('unterstützt Space-Archivierung im Read-Only-Modus', async () => {
+    const club = await repo.erstelleSpace({ slug: 'sc-archiv', name: 'SC Archiv', kind: 'club' });
+    const team = await repo.erstelleSpace({
+      parentSpaceId: club.id,
+      slug: 'saison-2024',
+      name: 'Saison 2024',
+      kind: 'team',
+    });
     const mitglied = await repo.erstelleBenutzer(
       { benutzername: 'archivar', vollerName: 'Archiv Nutzer', email: 'archivar@test.de' },
       hashPasswort('Geheim1234!')
     );
-    await repo.speichereClubMitgliedschaft({
+    await repo.speichereSpaceMitgliedschaft({
       userUuid: mitglied.uuid,
-      clubId: club.id,
-      rolle: 'CLUB_MEMBER',
-    });
-    await repo.speichereTeamMitgliedschaft({
-      userUuid: mitglied.uuid,
-      teamId: team.id,
+      spaceId: team.id,
       rolle: 'STAFF',
-      groups: ['video'],
+      tags: ['video'],
     });
 
-    const archiviert = await repo.setzeTeamStatus(team.id, 'ARCHIVED');
+    const archiviert = await repo.setzeSpaceStatus(team.id, 'ARCHIVED');
     assert.equal(archiviert?.status, 'ARCHIVED');
 
-    const aktiveListe = await repo.listeTeamsNachClub(club.id, { includeArchived: false });
+    const aktiveListe = await repo.listeKindSpaces(club.id, { includeArchived: false });
     assert.equal(aktiveListe.length, 0);
 
-    const alleListe = await repo.listeTeamsNachClub(club.id, { includeArchived: true });
+    const alleListe = await repo.listeKindSpaces(club.id, { includeArchived: true });
     assert.equal(alleListe.length, 1);
 
-    const berechtigung = await repo.ermittleEffektiveTeamBerechtigung(mitglied.uuid, team.id);
-    assert.equal(berechtigung?.teamStatus, 'ARCHIVED');
+    const berechtigung = await repo.ermittleEffektiveSpaceBerechtigung(mitglied.uuid, team.id);
+    assert.equal(berechtigung?.spaceStatus, 'ARCHIVED');
     assert.equal(berechtigung?.istLesemodus, true);
   });
 
-  it('löst eine Team-Einladung atomar in Club- + Team-Mitgliedschaft inklusive Gruppen auf (#26)', async () => {
-    const club = await repo.erstelleClub({ slug: 'sv-onboarding', name: 'SV Onboarding' });
-    const team = await repo.erstelleTeam({ clubId: club.id, slug: 'damen-1', name: 'Damen 1' });
+  it('löst eine Space-Einladung atomar in Space- + optionale Root-Mitgliedschaft inklusive Tags auf', async () => {
+    const club = await repo.erstelleSpace({
+      slug: 'sv-onboarding',
+      name: 'SV Onboarding',
+      kind: 'club',
+    });
+    const team = await repo.erstelleSpace({
+      parentSpaceId: club.id,
+      slug: 'damen-1',
+      name: 'Damen 1',
+      kind: 'team',
+    });
 
     const { token } = await repo.erstelleEinladung({
-      clubId: club.id,
-      teamId: team.id,
-      clubRolle: 'CLUB_MEMBER',
-      teamRolle: 'MEMBER',
-      groups: ['defense', 'neuzugang'],
+      spaceId: team.id,
+      rolle: 'MEMBER',
+      tags: ['defense', 'neuzugang'],
+      alsoJoinRoot: true,
       gueltigBis: new Date(Date.now() + 86_400_000).toISOString(),
     });
 
@@ -140,14 +158,14 @@ describe('Core v0.2.0 Kernel, Club->Team RBAC (#23), Archivierung (#25) & Onboar
       userUuid: neu.uuid,
       einladung: aktiv,
     });
-    assert.equal(ergebnis.clubMitgliedschaft.clubId, club.id);
-    assert.equal(ergebnis.clubMitgliedschaft.rolle, 'CLUB_MEMBER');
-    assert.equal(ergebnis.teamMitgliedschaft?.teamId, team.id);
-    assert.equal(ergebnis.teamMitgliedschaft?.rolle, 'MEMBER');
-    assert.deepEqual(ergebnis.teamMitgliedschaft?.groups, ['defense', 'neuzugang']);
+    assert.equal(ergebnis.spaceMitgliedschaft.spaceId, team.id);
+    assert.equal(ergebnis.spaceMitgliedschaft.rolle, 'MEMBER');
+    assert.deepEqual(ergebnis.spaceMitgliedschaft.tags, ['defense', 'neuzugang']);
+    assert.equal(ergebnis.rootMitgliedschaft?.spaceId, club.id);
+    assert.equal(ergebnis.rootMitgliedschaft?.rolle, 'MEMBER');
   });
 
-  it('erlaubt einmalige Ersteinrichtung per /api/v2/auth/bootstrap-admin und sperrt danach', async () => {
+  it('erlaubt einmalige Ersteinrichtung per /api/v3/auth/bootstrap-admin und sperrt danach', async () => {
     const config = loadCoreConfig({
       NODE_ENV: 'test',
       DATABASE_URL: '',
@@ -160,12 +178,12 @@ describe('Core v0.2.0 Kernel, Club->Team RBAC (#23), Archivierung (#25) & Onboar
     const srv = await starteTestServer(app);
 
     try {
-      const statusVorher = await fetch(`${srv.baseUrl}/api/v2/auth/bootstrap-status`).then((r) =>
+      const statusVorher = (await fetch(`${srv.baseUrl}/api/v3/auth/bootstrap-status`).then((r) =>
         r.json()
-      );
+      )) as { ersteinrichtungOffen: boolean };
       assert.equal(statusVorher.ersteinrichtungOffen, true);
 
-      const angelegt = await fetch(`${srv.baseUrl}/api/v2/auth/bootstrap-admin`, {
+      const angelegt = await fetch(`${srv.baseUrl}/api/v3/auth/bootstrap-admin`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -177,7 +195,7 @@ describe('Core v0.2.0 Kernel, Club->Team RBAC (#23), Archivierung (#25) & Onboar
       });
       assert.equal(angelegt.status, 201);
 
-      const zweiterVersuch = await fetch(`${srv.baseUrl}/api/v2/auth/bootstrap-admin`, {
+      const zweiterVersuch = await fetch(`${srv.baseUrl}/api/v3/auth/bootstrap-admin`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -194,7 +212,7 @@ describe('Core v0.2.0 Kernel, Club->Team RBAC (#23), Archivierung (#25) & Onboar
     }
   });
 
-  it('migriert ein bestehendes v0.1-Schema atomar und verlustfrei nach v0.2.0 (#29)', async () => {
+  it('migriert ein bestehendes v0.1-Schema atomar und verlustfrei über v0.2 in v0.3 Unified Spaces', async () => {
     const config = loadCoreConfig({
       NODE_ENV: 'test',
       DATABASE_URL: '',
@@ -350,7 +368,6 @@ describe('Core v0.2.0 Kernel, Club->Team RBAC (#23), Archivierung (#25) & Onboar
         `INSERT INTO core.team_modules (team_id, plugin_id, enabled) VALUES ('team-herren-1', 'video', TRUE)`
       );
 
-      // 1. Automatische Migration beim Bootstrap
       const ergebnis = await bootstrapCoreInstance(legacyDb, config);
       assert.equal(ergebnis.migrationen.legacyV1Migriert?.ausgefuehrt, true);
       assert.equal(ergebnis.migrationen.legacyV1Migriert?.benutzerMigriert, 2);
@@ -358,52 +375,57 @@ describe('Core v0.2.0 Kernel, Club->Team RBAC (#23), Archivierung (#25) & Onboar
       assert.equal(ergebnis.migrationen.legacyV1Migriert?.mitgliedschaftenMigriert, 2);
 
       const migRepo = new CoreRepository(legacyDb);
-      const club = await migRepo.findeClubNachId(MIGRATED_V1_CLUB_ID);
-      assert.ok(club);
-      assert.equal(club.speicher.quotaBytes, 25 * 1024 * 1024 * 1024);
+      const clubSpace = await migRepo.findeSpaceNachId(MIGRATED_V1_CLUB_ID);
+      assert.ok(clubSpace);
+      assert.equal(clubSpace.kind, 'club');
+      assert.equal(clubSpace.depth, 0);
+      assert.equal(clubSpace.speicher.quotaBytes, 25 * 1024 * 1024 * 1024);
 
-      const team = await migRepo.findeTeamNachId('team-herren-1');
-      assert.ok(team);
-      assert.equal(team.clubId, MIGRATED_V1_CLUB_ID);
-      assert.equal(team.akzentFarbe, '#10B981');
-      assert.deepEqual(team.metadata.seasons, ['2025', '2026']);
+      const teamSpace = await migRepo.findeSpaceNachId('team-herren-1');
+      assert.ok(teamSpace);
+      assert.equal(teamSpace.parentSpaceId, MIGRATED_V1_CLUB_ID);
+      assert.equal(teamSpace.kind, 'team');
+      assert.equal(teamSpace.depth, 1);
+      assert.equal(teamSpace.accentColor, '#10B981');
+      assert.equal(teamSpace.legacyClubId, MIGRATED_V1_CLUB_ID);
+      assert.equal(teamSpace.legacyTeamId, 'team-herren-1');
+      assert.deepEqual(teamSpace.metadata.seasons, ['2025', '2026']);
 
       const coach = await migRepo.findeBenutzerNachUuid('u-coach');
       assert.equal(coach?.konto.vollerName, 'Max Trainer');
       assert.equal(coach?.konto.preferredLocale, 'en');
       assert.equal((coach?.konto.metadata.v1Profile as { phone?: string })?.phone, '01701234');
 
-      const coachClub = await migRepo.findeClubMitgliedschaft('u-coach', MIGRATED_V1_CLUB_ID);
-      assert.equal(coachClub?.rolle, 'CLUB_ADMIN');
-      const playerTeam = await migRepo.findeTeamMitgliedschaft('u-player', 'team-herren-1');
+      const coachClub = await migRepo.findeSpaceMitgliedschaft('u-coach', MIGRATED_V1_CLUB_ID);
+      assert.equal(coachClub?.rolle, 'SPACE_ADMIN');
+      const playerTeam = await migRepo.findeSpaceMitgliedschaft('u-player', 'team-herren-1');
       assert.equal(playerTeam?.rolle, 'MEMBER');
-      assert.deepEqual(playerTeam?.groups, ['DEFENSE']);
+      assert.deepEqual(playerTeam?.tags, ['DEFENSE']);
 
       const einladung = await migRepo.findeAktiveEinladungNachToken('legacy-invite-token');
       assert.ok(einladung);
-      assert.equal(einladung.teamRolle, 'STAFF');
+      assert.equal(einladung.spaceId, 'team-herren-1');
+      assert.equal(einladung.rolle, 'STAFF');
 
       const setting = await migRepo.holeSystemSetting<{ defaultTheme: string }>('appearance');
       assert.equal(setting?.defaultTheme, 'core:dark');
 
       const ntfs = await migRepo.listeNotificationsFuerUser('u-coach');
       assert.equal(ntfs.length, 1);
-      assert.equal(ntfs[0].clubId, MIGRATED_V1_CLUB_ID);
+      assert.equal(ntfs[0].spaceId, 'team-herren-1');
 
-      // Altes SDK-v1.0-Plugin bleibt zur Sicherheit deaktiviert, Plugin-Schema bleibt intakt
       const plg = await migRepo.findePlugin('video');
       assert.equal(plg?.enabledGlobally, false);
       assert.match(plg?.lastError ?? '', /SDK v1\.0/);
       const clips = await legacyDb.query<{ title: string }>(`SELECT title FROM plugin_video.clips`);
       assert.equal(clips.rows[0]?.title, 'Spieltag 1');
 
-      // 2. Zweiter Start überspringt bereits angewendete Migrationen und unterstützt neue inkrementelle Migrationen
       const basisMigrationen = ladeCoreMigrationen().map((m) => m.name);
       const zweiterLauf = await fuehreCoreMigrationenAus(legacyDb, config, [
         ...ladeCoreMigrationen(),
         {
           name: '999_test_incremental.sql',
-          sql: `ALTER TABLE core.clubs ADD COLUMN IF NOT EXISTS test_flag BOOLEAN NOT NULL DEFAULT FALSE;`,
+          sql: `ALTER TABLE core.spaces ADD COLUMN IF NOT EXISTS test_flag BOOLEAN NOT NULL DEFAULT FALSE;`,
         },
       ]);
       assert.deepEqual(zweiterLauf.uebersprungeneMigrationen, basisMigrationen);
@@ -413,7 +435,7 @@ describe('Core v0.2.0 Kernel, Club->Team RBAC (#23), Archivierung (#25) & Onboar
         ...ladeCoreMigrationen(),
         {
           name: '999_test_incremental.sql',
-          sql: `ALTER TABLE core.clubs ADD COLUMN IF NOT EXISTS test_flag BOOLEAN NOT NULL DEFAULT FALSE;`,
+          sql: `ALTER TABLE core.spaces ADD COLUMN IF NOT EXISTS test_flag BOOLEAN NOT NULL DEFAULT FALSE;`,
         },
       ]);
       assert.deepEqual(dritterLauf.ausgefuehrteMigrationen, []);
@@ -426,7 +448,7 @@ describe('Core v0.2.0 Kernel, Club->Team RBAC (#23), Archivierung (#25) & Onboar
     }
   });
 
-  it('nutzt standardmäßig ein persistentes PGLITE_DATA_DIR statt RAM und verweigert memory:// außerhalb von Tests (#29)', async () => {
+  it('nutzt standardmäßig ein persistentes PGLITE_DATA_DIR statt RAM und verweigert memory:// außerhalb von Tests', async () => {
     const defaultCfg = loadCoreConfig({ DATABASE_URL: '' });
     assert.equal(defaultCfg.pgliteDataDir, DEFAULT_PGLITE_DATA_DIR);
 
@@ -452,14 +474,17 @@ describe('Core v0.2.0 Kernel, Club->Team RBAC (#23), Archivierung (#25) & Onboar
       const db1 = await erstelleDatenbankClient(cfg);
       await bootstrapCoreInstance(db1, cfg);
       const repo1 = new CoreRepository(db1);
-      const verein = await repo1.erstelleClub({ slug: 'sv-persist', name: 'SV Persistenz' });
+      const space = await repo1.erstelleSpace({
+        slug: 'sv-persist',
+        name: 'SV Persistenz',
+        kind: 'club',
+      });
       await db1.close();
 
-      // Neustart auf demselben Verzeichnis: Verein muss weiterhin vorhanden sein
       const db2 = await erstelleDatenbankClient(cfg);
       await bootstrapCoreInstance(db2, cfg);
       const repo2 = new CoreRepository(db2);
-      const geladen = await repo2.findeClubNachId(verein.id);
+      const geladen = await repo2.findeSpaceNachId(space.id);
       assert.equal(geladen?.name, 'SV Persistenz');
       await db2.close();
     } finally {

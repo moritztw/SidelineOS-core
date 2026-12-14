@@ -1,26 +1,38 @@
-import type { ComponentType } from 'react';
+import type { ComponentType, ReactNode } from 'react';
 import type { UnterstuetzteSprache } from '../shared/i18n.ts';
 import type { PluginThemePreset } from '../shared/theme.ts';
 import type {
   ActiveScope,
+  AnalyticsRollupPunkt,
   BenutzerAccountStatus,
   BenutzerKonto,
   BenutzerSpeicherStatus,
-  ClubKontext,
-  ClubMitgliedschaft,
-  ClubRolle,
-  ClubSpeicherStatus,
+  EffektiveSpaceBerechtigung,
   EinladungEintrag,
+  GrantPermission,
+  MemberSpaceSummary,
+  MitgliedschaftStatus,
   NotificationPrioritaet,
   PluginId,
+  PrincipalRef,
   ProfilSichtbarkeit,
   RegistrierungsModus,
+  ResourceGrantRecord,
   ScopeTyp,
-  TeamKontext,
-  TeamMitgliedschaft,
-  TeamRolle,
-  TeamSpeicherStatus,
-  TeamStatus,
+  SpaceBreadcrumbEintrag,
+  SpaceDepth,
+  SpaceJoinPolicy,
+  SpaceKind,
+  SpaceKontext,
+  SpaceLockInfo,
+  SpaceMemberListVisibility,
+  SpaceMitgliedschaft,
+  SpaceRolle,
+  SpaceSpeicherStatus,
+  SpaceStatus,
+  SpaceStorageMode,
+  SpaceVisibility,
+  SpeicherStatus,
   WartungsModusStatus,
 } from '../shared/types.ts';
 
@@ -52,30 +64,53 @@ export type {
   ThemeShadowPreset,
   ThemeSidebarStyle,
 } from '../shared/theme.ts';
+export {
+  GRANT_PERMISSION_RANG,
+  MAX_SPACE_DEPTH,
+  SPACE_ROLLEN_RANG,
+  berechneSpeicherStatus,
+  hatMindestensGrantPermission,
+  hatMindestensSpaceRolle,
+  holeSpaceKindLabel,
+  holeSpaceRollenLabel,
+  istGueltigerPrincipalRef,
+} from '../shared/types.ts';
 export type {
   ActiveScope,
+  AnalyticsRollupPunkt,
   BenutzerAccountStatus,
   BenutzerKonto,
   BenutzerSpeicherStatus,
-  ClubKontext,
-  ClubMitgliedschaft,
-  ClubRolle,
-  ClubSpeicherStatus,
+  EffektiveSpaceBerechtigung,
   EinladungEintrag,
+  GrantPermission,
+  MemberSpaceSummary,
+  MitgliedschaftStatus,
   NotificationPrioritaet,
   PluginId,
+  PrincipalRef,
   ProfilSichtbarkeit,
   RegistrierungsModus,
+  ResourceGrantRecord,
   ScopeTyp,
-  TeamKontext,
-  TeamMitgliedschaft,
-  TeamRolle,
-  TeamSpeicherStatus,
-  TeamStatus,
+  SpaceBreadcrumbEintrag,
+  SpaceDepth,
+  SpaceJoinPolicy,
+  SpaceKind,
+  SpaceKontext,
+  SpaceLockInfo,
+  SpaceMemberListVisibility,
+  SpaceMitgliedschaft,
+  SpaceRolle,
+  SpaceSpeicherStatus,
+  SpaceStatus,
+  SpaceStorageMode,
+  SpaceVisibility,
+  SpeicherStatus,
   WartungsModusStatus,
 } from '../shared/types.ts';
 
-export const SIDELINE_SDK_VERSION = '2.0' as const;
+export const SIDELINE_SDK_VERSION = '3.0' as const;
 export type PluginSdkVersion = typeof SIDELINE_SDK_VERSION;
 
 export type PluginIconName =
@@ -89,22 +124,74 @@ export type PluginIconName =
   | 'mail'
   | 'store'
   | 'git-branch'
-  | 'shield';
+  | 'shield'
+  | 'calendar'
+  | 'bar-chart-3'
+  | 'activity'
+  | 'share-2'
+  | 'clock'
+  | 'file-text'
+  | 'globe'
+  | 'building-2'
+  | 'folder-tree'
+  | 'sparkles';
+
+/** Katalog-Kategorie für Store, zentralen Katalog (`moritztw/SidelineOS`) und Dokumentation. */
+export type PluginCatalogCategory =
+  | 'core'
+  | 'dev'
+  | 'tactics'
+  | 'creation'
+  | 'organisation'
+  | 'community'
+  | 'data';
+
+export const ERLAUBTE_CATALOG_CATEGORIES: readonly PluginCatalogCategory[] = [
+  'core',
+  'dev',
+  'tactics',
+  'creation',
+  'organisation',
+  'community',
+  'data',
+];
+
+/** Fachliche Endnutzer-Sektion in der Kontext-Sidebar (Zone 2B) & Mobile Bottom-Tabs. */
+export type PluginNavigationSection =
+  | 'overview'
+  | 'organisation'
+  | 'tactics'
+  | 'creation'
+  | 'members'
+  | 'community'
+  | 'tools';
+
+export const ERLAUBTE_NAVIGATION_SECTIONS: readonly PluginNavigationSection[] = [
+  'overview',
+  'organisation',
+  'tactics',
+  'creation',
+  'members',
+  'community',
+  'tools',
+];
 
 /** Standard-Berechtigungen (sofort mit Installation verfügbar). */
 export type StandardPluginPermission =
   | 'db:plugin-schema'
   | 'storage:user-rw'
-  | 'storage:team-rw'
-  | 'storage:club-rw'
+  | 'storage:space-rw'
   | 'notifications:send'
   | 'notifications:channel'
   | 'share:public-links'
+  | 'grants:manage'
+  | 'metrics:emit'
   | 'theme:presets'
   | 'ui:home-widget'
   | 'ui:profile-tab'
+  | 'ui:entity-slot'
   | 'ui:account-panel'
-  | 'ui:club-panel'
+  | 'ui:space-panel'
   | 'ui:system-panel';
 
 /**
@@ -119,6 +206,8 @@ export type PrivilegiertePluginPermission =
   | 'core:plugins-manage'
   | 'core:storage-quota-manage'
   | 'core:storage-nodes-manage'
+  | 'core:analytics-read'
+  | 'core:space-lock'
   | 'public:routes'
   | 'dev:git-install';
 
@@ -132,6 +221,8 @@ export const PRIVILEGIERTE_CAPABILITIES: readonly PrivilegiertePluginPermission[
   'core:plugins-manage',
   'core:storage-quota-manage',
   'core:storage-nodes-manage',
+  'core:analytics-read',
+  'core:space-lock',
   'public:routes',
   'dev:git-install',
 ];
@@ -149,8 +240,8 @@ export const PRIVILEGIERTE_CAPABILITY_BESCHREIBUNGEN: Record<
     en: 'Backend-specific storage driver (e.g. S3/R2/Garage) in the multi-driver pool',
   },
   'core:org-manage': {
-    de: 'Verwaltung von Vereinen, Teams, Mitgliedschaften, Einladungen & Scope-Modulen',
-    en: 'Management of clubs, teams, memberships, invitations & scope modules',
+    de: 'Verwaltung von Spaces, Unter-Spaces, Mitgliedschaften, Einladungen & Scope-Modulen',
+    en: 'Management of spaces, child spaces, memberships, invitations & scope modules',
   },
   'core:users-manage': {
     de: 'Globale Benutzerverwaltung (Sysadmin-Kontext)',
@@ -161,16 +252,24 @@ export const PRIVILEGIERTE_CAPABILITY_BESCHREIBUNGEN: Record<
     en: 'Global plugin installation, upgrade, rollback, activation & uninstallation',
   },
   'core:storage-quota-manage': {
-    de: 'Verwaltung von Vereins- & Benutzer-Speicherquoten, Verbrauchsabgleich & Standard-Quotas',
-    en: 'Management of club & user storage quotas, usage reconciliation & default quotas',
+    de: 'Verwaltung von Space- & Benutzer-Speicherquoten, Verbrauchsabgleich & Standard-Quotas',
+    en: 'Management of space & user storage quotas, usage reconciliation & default quotas',
   },
   'core:storage-nodes-manage': {
-    de: 'Zuweisung von Storage-Nodes an Vereine und Benutzer',
-    en: 'Assignment of storage nodes to clubs and users',
+    de: 'Zuweisung von Storage-Nodes an Spaces und Benutzer',
+    en: 'Assignment of storage nodes to spaces and users',
+  },
+  'core:analytics-read': {
+    de: 'Lesezugriff auf DSGVO-konforme, k-anonymisierte Nutzungsstatistiken (k >= 5)',
+    en: 'Read access to GDPR-compliant k-anonymized usage rollups (k >= 5)',
+  },
+  'core:space-lock': {
+    de: 'Checkout-/Lock-Steuerung (HTTP 423 LOCKED) für Föderation & Camp-Mirroring',
+    en: 'Checkout/lock control (HTTP 423 LOCKED) for federation & camp mirroring',
   },
   'public:routes': {
-    de: 'Öffentliche, nicht-authentifizierte Gast-Routen & Lese-APIs (z. B. /u/:username für Social-Plugins)',
-    en: 'Public, unauthenticated guest routes & read-only APIs (e.g. /u/:username for social plugins)',
+    de: 'Öffentliche, nicht-authentifizierte Gast-Routen & Lese-APIs (z. B. /u/:username, /guest/:pluginId/:token)',
+    en: 'Public, unauthenticated guest routes & read-only APIs (e.g. /u/:username, /guest/:pluginId/:token)',
   },
   'dev:git-install': {
     de: 'Entwicklungs-Installationen aus Git-Repositories (nur bei ALLOW_DEV_PLUGINS=true)',
@@ -185,20 +284,19 @@ export function istPrivilegierteCapability(
 }
 
 // ============================================================================
-// Verbindlicher 4-Ebenen-Navigations- & Menü-Vertrag (SDK v2.0)
+// Verbindlicher Navigations-, Slot- & Menü-Vertrag (SDK v3.0)
 // ============================================================================
 
 export type PluginSurfaceTyp = 'app' | 'headless' | 'system';
-export type PluginScopeEbene = 'user' | 'club' | 'team' | 'global';
-export type SettingsPanelZiel = 'account' | 'club' | 'system';
+export type PluginScopeEbene = 'user' | 'space' | 'global';
+export type SettingsPanelZiel = 'account' | 'space' | 'system';
 
 /** Ebene-2-Eintrag in der einheitlichen linken Kontext-Sidebar. */
 export interface PluginSidebarItem {
   id: string;
   label: string;
   routeSegment: string;
-  requiredClubRoles?: ClubRolle[];
-  requiredTeamRoles?: TeamRolle[];
+  requiredRoles?: SpaceRolle[];
   badgeKey?: string;
 }
 
@@ -209,7 +307,7 @@ export interface PluginSidebarGroup {
   items: PluginSidebarItem[];
 }
 
-/** Registrierung eines Panels in /settings/account/*, /admin/club/* oder /admin/system/*. */
+/** Registrierung eines Panels in /settings/account/*, /settings/space/:spaceId/* oder /settings/system/*. */
 export interface PluginSettingsPanelDef {
   id: string;
   target: SettingsPanelZiel;
@@ -217,13 +315,12 @@ export interface PluginSettingsPanelDef {
   label: string;
   labelEn?: string;
   routeSegment: string;
-  requiredClubRoles?: ClubRolle[];
-  requiredTeamRoles?: TeamRolle[];
+  requiredRoles?: SpaceRolle[];
 }
 
 export type PluginNavigationLayout = 'standard' | 'wide';
 
-/** Start-Hub-Widget-Deklaration (`home:widget`, #33). */
+/** Start-Hub-Widget-Deklaration (`ui:home-widget`). */
 export interface PluginHomeWidgetDef {
   id: string;
   title: string;
@@ -234,43 +331,54 @@ export interface PluginHomeWidgetDef {
   routeSegment?: string;
 }
 
-/** Profil-Tab-Deklaration (`profile:tab`, #33) – wird von externen Profil-/Social-Plugins eingebettet. */
+/** Profil-Tab-Deklaration (`ui:profile-tab`). */
 export interface PluginProfileTabDef {
   id: string;
   label: string;
   routeSegment: string;
   order?: number;
-  /** Wenn true, darf der Tab nur für Profile mit `profileVisibility === 'public'` für Gäste geladen werden. */
   requiresPublicProfile?: boolean;
 }
 
-/** Generisches Ziel-Routing für `sideline://<pluginSlug>/<entityType>/<id>` (#33). */
+/** Generischer Entity-Slot (`ui:entity-slot`) zur Einbettung in Detail-Ansichten anderer Plugins. */
+export interface PluginEntitySlotDef {
+  id: string;
+  /** Ziel-Entitätstyp, z. B. 'event', 'space', 'video', 'playbook'. */
+  targetEntityType: string;
+  label: string;
+  labelEn?: string;
+  order?: number;
+  placement?: 'tab' | 'card';
+}
+
+/** Generisches Ziel-Routing für `sideline://<pluginSlug>/<entityType>/<id>`. */
 export interface PluginEntityRouteDef {
   entityType: string;
-  /** Relatives Route-Segment innerhalb des Plugins, z. B. `editor/:id`. */
   routeTemplate: string;
 }
 
-/** Deklaration öffentlicher Gast-Routen (erfordert zusätzlich Capability `public:routes` + Sysadmin-Freigabe). */
+/** Deklaration öffentlicher Gast-Routen (erfordert Capability `public:routes` + Sysadmin-Freigabe). */
 export interface PluginPublicRouteDef {
-  /** Öffentlicher Pfad-Präfix, z. B. `/u` (für `/u/:username`) oder `/p/social`. */
   pathPrefix: string;
   label?: string;
   allowUnauthenticatedApi?: boolean;
 }
 
+/** Ablenkungsfreie Token-Gast-Route `/guest/:pluginId/:token/*` (z. B. QR-Scouting, Mobile App Clip). */
+export interface PluginGuestRouteDef {
+  enabled: boolean;
+  label?: string;
+}
+
 export interface PluginNavigationManifest {
-  /** 'app' = Kachel auf Start-Hub; 'headless'/'system' = kein Hub-Eintrag. */
   surface: PluginSurfaceTyp;
-  /** Auf welcher Ebene das Plugin aktiviert und geöffnet wird. */
   scopes: PluginScopeEbene[];
-  /** Ebene-2-Navigation in der einheitlichen Kontext-Sidebar (echte URL-Routen). */
+  /** Pflicht für `surface === 'app'`: fachliche Sektion in Zone 2B & Mobile-Tabs. */
+  section?: PluginNavigationSection;
+  order?: number;
   sidebarGroups?: PluginSidebarGroup[];
-  /** Panels für Konto-, Vereins- oder System-Administration. */
   settingsPanels?: PluginSettingsPanelDef[];
-  /** Optional: startet standardmäßig mit ausgeblendeter linker Core-Menüleiste (z. B. für Editoren). */
   defaultSidebarCollapsed?: boolean;
-  /** Optional: 'wide' nutzt die volle Viewport-Breite ohne max-w-Grenze und klappt die Sidebar standardmäßig ein. */
   layout?: PluginNavigationLayout;
 }
 
@@ -281,6 +389,7 @@ export interface PluginManifest {
   version: string;
   sdkVersion: PluginSdkVersion;
   minCoreVersion: string;
+  catalogCategory: PluginCatalogCategory;
   icon: PluginIconName;
   permissions: PluginPermission[];
   navigation: PluginNavigationManifest;
@@ -288,18 +397,16 @@ export interface PluginManifest {
   repositoryUrl?: string;
   author?: string;
   themes?: PluginThemePreset[];
-  /** Optionale Start-Hub-Widgets (`ui:home-widget`, #33). */
   widgets?: PluginHomeWidgetDef[];
-  /** Optionale Profil-Tabs (`ui:profile-tab`, #33) für externe Profil-/Social-Plugins. */
   profileTabs?: PluginProfileTabDef[];
-  /** Optionale Entitätsrouten für den `sideline://`-URI-Resolver (#33). */
+  entitySlots?: PluginEntitySlotDef[];
   entityRoutes?: PluginEntityRouteDef[];
-  /** Optionale öffentliche Gast-Routen (erfordert Sysadmin-freigegebene Capability `public:routes`, #33). */
   publicRoutes?: PluginPublicRouteDef[];
+  guestRoute?: PluginGuestRouteDef;
 }
 
 // ============================================================================
-// Virtueller Storage-Broker & Multi-Node Storage-Provider (#21, #22, #24)
+// Virtueller Storage-Broker & Multi-Node Storage-Provider (Unified Space)
 // ============================================================================
 
 export interface StorageMultipartPartRef {
@@ -319,7 +426,6 @@ export interface StoragePresignDownloadParams {
   expiresInSeconds?: number;
 }
 
-/** Speicherort-agnostischer Scope für Fach-Plugins (Core erzwingt Präfix, Archiv- & Quota-Regeln). */
 export interface PluginStorageScope {
   readonly prefix: string;
   getSignedUploadUrl(
@@ -348,10 +454,6 @@ export interface PluginStorageScope {
   deleteObject(objectPath: string, estimatedBytes?: number): Promise<void>;
 }
 
-/**
- * Provider-Interface für ein `storage:provider`-Plugin (z. B. `SidelineOS-storage-s3`).
- * Unterstützt virtuelles Multi-Node-Routing über `nodeId` (#22).
- */
 export interface StorageProviderAdapter {
   readonly providerId: string;
   readonly label: string;
@@ -391,24 +493,17 @@ export interface StorageProviderAdapter {
   }): Promise<void>;
   deleteObject(params: { nodeId: string; key: string }): Promise<void>;
   healthCheck?(nodeId?: string): Promise<{ ok: boolean; nachricht: string }>;
-  /**
-   * Optionaler Core-Lifecycle-Hook: wird bei Registrierung eines freigegebenen `storage:provider`
-   * unmittelbar aufgerufen, damit die Driver-Registry (und optional der eigene DB-Scope) bereits
-   * vor dem ersten HTTP-Request an das Provider-Plugin verfügbar ist (vermeidet Cold-Start-Fehler).
-   */
   attachStorageDrivers?(storageDrivers: PluginCoreStorageDriversScope, db?: PluginDbScope): void;
 }
 
 export type StorageDriverNodeStatus = 'ACTIVE' | 'DRAINING' | 'READONLY';
 
 export interface StorageDriverCapabilities {
-  /** Unterstützt direkte signierte Upload-/Download-URLs (z. B. S3/R2/MinIO/Garage). */
   directPresignedUrls: boolean;
-  /** Unterstützt mehrteilige Uploads über Presigned Part-URLs. */
   multipartUpload: boolean;
 }
 
-export type StorageNodeOwnerScope = 'system' | `club:${string}` | `user:${string}`;
+export type StorageNodeOwnerScope = 'system' | `space:${string}` | `user:${string}`;
 
 export interface StorageDriverConfigField {
   key: string;
@@ -428,7 +523,6 @@ export interface StorageDriverNodeDescriptor {
   label: string;
   status: StorageDriverNodeStatus;
   isDefault: boolean;
-  /** Default bei bestehenden Drivern: 'system'. BYO-Nodes tragen 'club:<id>' oder 'user:<uuid>'. */
   ownerScope?: StorageNodeOwnerScope;
   endpoint?: string;
   region?: string;
@@ -449,20 +543,13 @@ export interface StorageDriverListObjectsResult {
   isTruncated: boolean;
 }
 
-/**
- * Verbindlicher Vertrag für ein `storage:driver`-Plugin (z. B. `SidelineOS-storage-s3`).
- * Wird durch das Basis-Provider-Plugin (`SidelineOS-storage`) über `ctx.coreAdmin.storageDrivers` orchestriert.
- */
 export interface StorageDriverAdapter {
   readonly driverId: string;
   readonly label: string;
   readonly capabilities: StorageDriverCapabilities;
-  /** Optional: True, wenn der Driver mandantenisolierte BYO-Storage-Nodes unterstützt. */
   readonly supportsSelfService?: boolean;
-  /** Deklaratives Konfigurationsschema für den Self-Service-Assistenten in SidelineOS-storage. */
   readonly configSchema?: readonly StorageDriverConfigField[];
 
-  // ---- Pflicht-Datenhandling (für alle Backends) ----
   listNodes(): Promise<StorageDriverNodeDescriptor[]>;
   healthCheck(nodeId?: string): Promise<{ ok: boolean; nachricht: string; latencyMs?: number }>;
   statObject(params: { nodeId: string; key: string }): Promise<StorageDriverObjectMeta | null>;
@@ -484,23 +571,21 @@ export interface StorageDriverAdapter {
   }): Promise<{ key: string; size: number; etag?: string }>;
   deleteObject(params: { nodeId: string; key: string }): Promise<void>;
 
-  // ---- Optionale Self-Service-BYO-Operationen (Handshake 2.1) ----
   testScopedNodeConfig?(params: {
-    ownerScope: `club:${string}` | `user:${string}`;
+    ownerScope: `space:${string}` | `user:${string}`;
     config: Record<string, unknown>;
   }): Promise<{ ok: boolean; nachricht: string; latencyMs?: number }>;
   upsertScopedNode?(params: {
-    ownerScope: `club:${string}` | `user:${string}`;
+    ownerScope: `space:${string}` | `user:${string}`;
     nodeId?: string;
     label: string;
     config: Record<string, unknown>;
   }): Promise<StorageDriverNodeDescriptor>;
   deleteScopedNode?(params: {
-    ownerScope: `club:${string}` | `user:${string}`;
+    ownerScope: `space:${string}` | `user:${string}`;
     nodeId: string;
   }): Promise<void>;
 
-  // ---- Optionale Direkt-Transfer-Operationen (Presigned URLs & Multipart) ----
   presignUpload?(params: {
     nodeId: string;
     key: string;
@@ -537,9 +622,6 @@ export interface StorageDriverAdapter {
   }): Promise<void>;
 }
 
-/**
- * Zerlegt eine qualifizierte Storage-Node-ID (`<driverId>:<nodeId>`) oder Legacy-Node-ID (`default`, `garage-eu-1`).
- */
 export function parseQualifiedNodeId(rawNodeId: string): { driverId: string | null; nodeId: string } {
   const bereinigt = rawNodeId.trim();
   const trenner = bereinigt.indexOf(':');
@@ -553,7 +635,7 @@ export function parseQualifiedNodeId(rawNodeId: string): { driverId: string | nu
 }
 
 // ============================================================================
-// Notification-Dispatcher & Channel-Plugins (`SidelineOS-channel-smtp`, etc.)
+// Notification-Dispatcher & Channel-Plugins
 // ============================================================================
 
 export interface NotificationEmpfaengerInfo {
@@ -582,8 +664,7 @@ export interface NotificationDispatchEvent {
   linkPath?: string;
   priority: NotificationPrioritaet;
   sourcePluginId: string;
-  clubId?: string;
-  teamId?: string;
+  spaceId?: string;
   recipients: NotificationEmpfaengerInfo[];
   metadata: Record<string, unknown>;
   createdAt: string;
@@ -607,7 +688,6 @@ export interface PluginNotificationChannelDef {
   id: string;
   label: string;
   description?: string;
-  /** Wenn true, wird der Kanal nur versendet, wenn er explizit angefordert wird oder für System-Events aktiv ist. */
   explicitOnly?: boolean;
 }
 
@@ -625,6 +705,47 @@ export interface PluginNotificationScope {
 }
 
 // ============================================================================
+// Principal-Grants, DSGVO-Metriken & Globale Suche (SDK v3.0)
+// ============================================================================
+
+export interface PluginGrantsScope {
+  grant(input: {
+    resourceType: string;
+    resourceId: string;
+    grantee: PrincipalRef;
+    permission?: GrantPermission;
+    expiresAt?: string | null;
+  }): Promise<ResourceGrantRecord>;
+  revoke(input: {
+    resourceType: string;
+    resourceId: string;
+    grantee: PrincipalRef;
+  }): Promise<boolean>;
+  listForResource(resourceType: string, resourceId: string): Promise<ResourceGrantRecord[]>;
+  listAccessibleForCurrentUser(resourceType?: string): Promise<ResourceGrantRecord[]>;
+  canCurrentUserAccess(
+    resourceType: string,
+    resourceId: string,
+    minPermission?: GrantPermission
+  ): Promise<boolean>;
+}
+
+export interface PluginMetricsScope {
+  /** Erfasst einen anonymisierten Tageszähler (Crypto-Shredding für Unique-Actors). */
+  increment(metricKey: string, amount?: number): Promise<void>;
+}
+
+export interface PluginSearchResultItem {
+  id: string;
+  entityType: string;
+  title: string;
+  subtitle?: string;
+  uri: string;
+  spaceId?: string | null;
+  badge?: string;
+}
+
+// ============================================================================
 // Privilegierte Core-Admin-Scopes (ersetzen direkten Zugriff auf core.*)
 // ============================================================================
 
@@ -635,58 +756,65 @@ export interface VerfuegbaresFachModulInfo {
 }
 
 export interface PluginCoreOrgScope {
-  listClubs(): Promise<ClubKontext[]>;
-  createClub(input: { slug: string; name: string; metadata?: Record<string, unknown> }): Promise<ClubKontext>;
-  updateClub(clubId: string, patch: { name?: string; metadata?: Record<string, unknown> }): Promise<ClubKontext | null>;
-  listTeams(clubId: string, optionen?: { includeArchived?: boolean }): Promise<TeamKontext[]>;
-  createTeam(input: {
-    clubId: string;
+  listSpaces(optionen?: {
+    parentSpaceId?: string | null;
+    rootSpaceId?: string;
+    includeArchived?: boolean;
+  }): Promise<SpaceKontext[]>;
+  getSpace(spaceId: string): Promise<SpaceKontext | null>;
+  getSpaceBreadcrumbs(spaceId: string): Promise<SpaceBreadcrumbEintrag[]>;
+  createSpace(input: {
+    parentSpaceId?: string | null;
     slug: string;
     name: string;
-    akzentFarbe?: string;
+    kind?: SpaceKind;
+    description?: string;
+    accentColor?: string;
+    visibility?: SpaceVisibility;
+    joinPolicy?: SpaceJoinPolicy;
+    memberListVisibility?: SpaceMemberListVisibility;
+    inheritParentAdmins?: boolean;
+    storageMode?: SpaceStorageMode;
     metadata?: Record<string, unknown>;
-  }): Promise<TeamKontext>;
-  updateTeam(
-    teamId: string,
-    patch: { name?: string; akzentFarbe?: string; metadata?: Record<string, unknown> }
-  ): Promise<TeamKontext | null>;
-  setTeamStatus(teamId: string, status: TeamStatus): Promise<TeamKontext | null>;
-  listClubMembers(clubId: string): Promise<Array<ClubMitgliedschaft & { user: BenutzerKonto }>>;
-  upsertClubMembership(input: {
+  }): Promise<SpaceKontext>;
+  updateSpace(
+    spaceId: string,
+    patch: {
+      name?: string;
+      kind?: SpaceKind;
+      description?: string;
+      accentColor?: string;
+      visibility?: SpaceVisibility;
+      joinPolicy?: SpaceJoinPolicy;
+      memberListVisibility?: SpaceMemberListVisibility;
+      inheritParentAdmins?: boolean;
+      storageMode?: SpaceStorageMode;
+      metadata?: Record<string, unknown>;
+    }
+  ): Promise<SpaceKontext | null>;
+  setSpaceStatus(spaceId: string, status: 'ACTIVE' | 'ARCHIVED'): Promise<SpaceKontext | null>;
+  listSpaceMembers(spaceId: string): Promise<Array<SpaceMitgliedschaft & { user: BenutzerKonto }>>;
+  upsertSpaceMembership(input: {
     userUuid: string;
-    clubId: string;
-    rolle: ClubRolle;
-    status?: 'ACTIVE' | 'PENDING' | 'SUSPENDED';
-  }): Promise<ClubMitgliedschaft>;
-  /** Entfernt Vereinsmitgliedschaft inkl. aller zugehörigen Teammitgliedschaften im Verein (Konto bleibt erhalten). */
-  removeClubMembership(clubId: string, userUuid: string): Promise<boolean>;
-  listTeamMembers(teamId: string): Promise<Array<TeamMitgliedschaft & { user: BenutzerKonto }>>;
-  upsertTeamMembership(input: {
-    userUuid: string;
-    teamId: string;
-    rolle: TeamRolle;
-    groups?: string[];
-    status?: 'ACTIVE' | 'PENDING' | 'SUSPENDED';
-  }): Promise<TeamMitgliedschaft>;
-  /** Entfernt ausschließlich die Zuordnung zum angegebenen Team (Vereinsmitgliedschaft & Konto bleiben erhalten). */
-  removeTeamMembership(teamId: string, userUuid: string): Promise<boolean>;
+    spaceId: string;
+    rolle: SpaceRolle;
+    tags?: string[];
+    status?: MitgliedschaftStatus;
+  }): Promise<SpaceMitgliedschaft>;
+  removeSpaceMembership(spaceId: string, userUuid: string): Promise<boolean>;
   createInvitation(input: {
-    clubId: string;
-    teamId?: string | null;
-    clubRolle?: ClubRolle;
-    teamRolle?: TeamRolle;
-    groups?: string[];
+    spaceId: string;
+    rolle?: SpaceRolle;
+    tags?: string[];
+    alsoJoinRoot?: boolean;
     zielEmail?: string;
     bestaetigungErforderlich?: boolean;
     gueltigBis: string;
   }): Promise<{ einladung: EinladungEintrag; token: string; pfad: string }>;
-  listInvitations(clubId: string): Promise<EinladungEintrag[]>;
+  listInvitations(spaceId: string): Promise<EinladungEintrag[]>;
   revokeInvitation(invitationId: string): Promise<boolean>;
-  /** Liefert ausschließlich global aktivierte Fachmodule (`surface === 'app'`) für Vereinsadmins (#28). */
   listAvailableModules(): Promise<VerfuegbaresFachModulInfo[]>;
-  /** Liest freigeschaltete Module für den eigenen Verein oder eigene Teams (#28). */
   listScopeModules(scopeTyp: ScopeTyp, scopeId: string): Promise<PluginId[]>;
-  /** Schaltet ein global aktives Fachmodul für den eigenen Verein oder ein eigenes Team frei/aus (#28). */
   setScopeModuleEnabled(
     scopeTyp: ScopeTyp,
     scopeId: string,
@@ -716,16 +844,12 @@ export interface PluginCoreUsersScope {
       metadata?: Record<string, unknown>;
     }
   ): Promise<BenutzerKonto | null>;
-  /** Erzeugt einen einmaligen Passwort-Reset-Token (Standard: 24h gültig), einlösbar unter `/api/v2/auth/reset-password`. */
   createPasswordResetToken(
     userUuid: string,
     expiresInHours?: number
   ): Promise<{ token: string; gueltigBis: string }>;
-  /** DSGVO-konforme Löschung (Core schützt aktives Eigenkonto und letzten aktiven Sysadmin). */
   deleteUser(userUuid: string): Promise<boolean>;
-  /** Liest den globalen Registrierungs-Modus (`open` | `invite_only` | `closed`). */
   getRegistrationMode(): Promise<RegistrierungsModus>;
-  /** Setzt den globalen Registrierungs-Modus (`open` | `invite_only` | `closed`). */
   setRegistrationMode(mode: RegistrierungsModus): Promise<RegistrierungsModus>;
 }
 
@@ -764,22 +888,17 @@ export interface PluginCorePluginsScope {
   listScopeModules(scopeTyp: ScopeTyp, scopeId: string): Promise<PluginId[]>;
   installArchiveBuffer(archiveBuffer: Uint8Array, sourceLabel?: string): Promise<{ pluginId: PluginId; version: string }>;
   installArchiveUrl(archiveUrl: string): Promise<{ pluginId: PluginId; version: string }>;
-  /** Atomares Blue/Green-Upgrade: behält bestehende Daten, Scope-Aktivierungen und bisherige Freigaben (#32). */
   upgradePlugin(
     pluginId: PluginId,
     source: { archiveUrl?: string; archiveBuffer?: Uint8Array; sourceLabel?: string }
   ): Promise<PluginUpgradeErgebnis>;
-  /** Sofortiger Rollback auf die vorherige installierte Version (#32). */
   rollbackPlugin(pluginId: PluginId): Promise<PluginRollbackErgebnis>;
   uninstall(pluginId: PluginId): Promise<boolean>;
 }
 
 export interface CoreStorageDefaultQuota {
-  /** Standard-Limit für neu angelegte Vereine/Benutzer in Bytes (`null` = unbegrenzt, `0` = Uploads deaktiviert). */
   defaultQuotaBytes: number | null;
-  /** Standard-Soft-Limit in Prozent (50..99, Default 90). */
   defaultSoftLimitPercent: number;
-  /** Optionaler Standard-Node (z. B. `default` oder `s3:garage-eu-1`). */
   defaultNodeId?: string;
 }
 
@@ -790,35 +909,30 @@ export interface UserSpeicherUebersichtEintrag {
   speicher: BenutzerSpeicherStatus;
 }
 
-export interface TeamSpeicherUebersichtEintrag {
-  teamId: string;
-  clubId: string;
+export interface SpaceSpeicherUebersichtEintrag {
+  spaceId: string;
+  parentSpaceId: string | null;
+  rootSpaceId: string;
+  depth: SpaceDepth;
   slug: string;
   name: string;
-  status: TeamStatus;
-  speicher: TeamSpeicherStatus;
+  kind: SpaceKind;
+  status: SpaceStatus;
+  storageMode: SpaceStorageMode;
+  speicher: SpaceSpeicherStatus;
 }
 
 export interface PluginCoreStorageQuotaScope {
-  getClubStorage(clubId: string): Promise<ClubSpeicherStatus | null>;
-  setClubQuota(
-    clubId: string,
+  getSpaceStorage(spaceId: string): Promise<SpaceSpeicherStatus | null>;
+  setSpaceQuota(
+    spaceId: string,
     params: { quotaBytes: number | null; softLimitPercent?: number }
-  ): Promise<ClubSpeicherStatus | null>;
-  reconcileClubUsage(clubId: string, exactUsedBytes: number): Promise<ClubSpeicherStatus | null>;
+  ): Promise<SpaceSpeicherStatus | null>;
+  reconcileSpaceUsage(spaceId: string, exactUsedBytes: number): Promise<SpaceSpeicherStatus | null>;
+  listChildSpaceStorages(parentSpaceId: string): Promise<SpaceSpeicherUebersichtEintrag[]>;
   getDefaultQuota(): Promise<CoreStorageDefaultQuota>;
   setDefaultQuota(params: CoreStorageDefaultQuota): Promise<CoreStorageDefaultQuota>;
-  /** Optionale harte Team-Unterkontingente innerhalb eines Vereins-Pools (Handshake 2.5). */
-  listTeamStorages(clubId: string): Promise<TeamSpeicherUebersichtEintrag[]>;
-  getTeamStorage(teamId: string): Promise<TeamSpeicherStatus | null>;
-  setTeamQuota(
-    teamId: string,
-    params: { quotaBytes: number | null; softLimitPercent?: number }
-  ): Promise<TeamSpeicherStatus | null>;
-  reconcileTeamUsage(teamId: string, exactUsedBytes: number): Promise<TeamSpeicherStatus | null>;
-  /** Datensparsame Speicher-Metadaten aller Benutzer (ohne E-Mail/Rollen) für SidelineOS-storage. */
   listUserStorages(): Promise<UserSpeicherUebersichtEintrag[]>;
-  /** Persönlicher User-Speicherpool (#31, Startwert 0 MB). */
   getUserStorage(userUuid: string): Promise<BenutzerSpeicherStatus | null>;
   setUserQuota(
     userUuid: string,
@@ -830,22 +944,16 @@ export interface PluginCoreStorageQuotaScope {
 }
 
 export interface PluginCoreStorageNodesScope {
-  getClubNode(clubId: string): Promise<string | null>;
-  assignClubNode(clubId: string, nodeId: string): Promise<ClubSpeicherStatus | null>;
+  getSpaceNode(spaceId: string): Promise<string | null>;
+  assignSpaceNode(spaceId: string, nodeId: string): Promise<SpaceSpeicherStatus | null>;
   getUserNode(userUuid: string): Promise<string | null>;
   assignUserNode(userUuid: string, nodeId: string): Promise<BenutzerSpeicherStatus | null>;
 }
 
-/**
- * Dedizierter Self-Service-Storage-Scope (Handshake 2.4, Option A):
- * Verfügbar für freigegebene `storage:provider`-Plugins im `user`-Scope (jeder Benutzer für sich)
- * sowie im `club`-Scope (für `CLUB_ADMIN` dieses Vereins / Sysadmin).
- * Erlaubt ausschließlich das Umschalten zwischen eigenen BYO-Nodes (`ownerScope` passend) und `'default'`.
- */
 export interface PluginSelfServiceStorageScope {
-  readonly ownerScope: `user:${string}` | `club:${string}`;
-  getOwnStorageStatus(): Promise<BenutzerSpeicherStatus | ClubSpeicherStatus | null>;
-  assignOwnNode(nodeId: string): Promise<BenutzerSpeicherStatus | ClubSpeicherStatus | null>;
+  readonly ownerScope: `user:${string}` | `space:${string}`;
+  getOwnStorageStatus(): Promise<SpeicherStatus | null>;
+  assignOwnNode(nodeId: string): Promise<SpeicherStatus | null>;
 }
 
 export interface RegisteredStorageDriverInfo {
@@ -858,12 +966,24 @@ export interface RegisteredStorageDriverInfo {
 }
 
 export interface PluginCoreStorageDriversScope {
-  /** Listet alle aktiv registrierten und freigegebenen Storage-Driver-Plugins. */
   listDrivers(): RegisteredStorageDriverInfo[];
-  /** Gibt den Adapter eines bestimmten Drivers zurück (oder `null`). */
   getDriver(driverId: string): StorageDriverAdapter | null;
-  /** Aggregiert `listNodes()` über alle registrierten Driver. */
   listAllNodes(): Promise<StorageDriverNodeDescriptor[]>;
+}
+
+export interface PluginCoreAnalyticsScope {
+  queryRollups(params: {
+    scopeKey?: string;
+    pluginId?: string;
+    fromDate: string;
+    toDate: string;
+  }): Promise<AnalyticsRollupPunkt[]>;
+  isEnabled(): Promise<boolean>;
+}
+
+export interface PluginCoreSpaceLockScope {
+  lockSpace(spaceId: string, params: { ownerNode: string; expiresAt?: string | null }): Promise<SpaceKontext | null>;
+  unlockSpace(spaceId: string, ownerNode?: string): Promise<SpaceKontext | null>;
 }
 
 export interface PluginCoreAdminScope {
@@ -873,27 +993,36 @@ export interface PluginCoreAdminScope {
   storageQuota?: PluginCoreStorageQuotaScope;
   storageNodes?: PluginCoreStorageNodesScope;
   storageDrivers?: PluginCoreStorageDriversScope;
+  analytics?: PluginCoreAnalyticsScope;
+  spaceLock?: PluginCoreSpaceLockScope;
 }
 
 // ============================================================================
-// Frontend- & Backend-Plugin-Definitionen (SDK v2.0)
+// Frontend- & Backend-Plugin-Definitionen (SDK v3.0)
 // ============================================================================
+
+export interface RenderEntitySlotsOptions {
+  entityType: string;
+  entityUri: string;
+  entityMeta?: Record<string, unknown>;
+  placement?: 'tab' | 'card' | 'all';
+}
 
 export interface PluginLaufzeitKontext {
   pluginId: PluginId;
-  /** Aktiver Multi-Scope-Kontext (`user`, `club` oder `team`, #31). */
   activeScope: ActiveScope;
-  club: ClubKontext | null;
-  team: TeamKontext | null;
+  space: SpaceKontext | null;
+  spaceBreadcrumbs: SpaceBreadcrumbEintrag[];
+  effectiveRole: SpaceRolle | null;
   isReadOnly: boolean;
-  clubRolle: ClubRolle | null;
-  effektiveTeamRolle: TeamRolle | null;
+  lockInfo: SpaceLockInfo | null;
   user: BenutzerKonto;
-  userGroups: string[];
+  userTags: string[];
+  memberSpaces: readonly MemberSpaceSummary[];
   activeView: string;
   navigateToView: (routeSegment: string) => void;
-  /** Löst eine `sideline://`-URI im Core auf und navigiert bei Erfolg dorthin (#33). */
   navigateToUri?: (sidelineUri: string) => boolean;
+  renderEntitySlots?: (options: RenderEntitySlotsOptions) => ReactNode;
   locale: UnterstuetzteSprache;
   apiBaseUrl: string;
   apiFetch: (subPfad: string, init?: RequestInit) => Promise<Response>;
@@ -907,6 +1036,14 @@ export interface PluginHomeWidgetProps {
   widgetId: string;
   ctx: PluginLaufzeitKontext;
   openPlugin: (routeSegment?: string) => void;
+}
+
+export interface PluginEntitySlotProps {
+  slotId: string;
+  entityType: string;
+  entityUri: string;
+  entityMeta?: Record<string, unknown>;
+  ctx: PluginLaufzeitKontext;
 }
 
 export interface PluginProfileTabProps {
@@ -930,7 +1067,6 @@ export interface PluginPublicRouteProps {
   viewer: BenutzerKonto | null;
   publicApiFetch: (subPfad: string, init?: RequestInit) => Promise<Response>;
   navigate: (path: string) => void;
-  /** Alle registrierten `profile:tab`-Plugins, die das öffentliche Plugin einbetten kann (#33). */
   registeredProfileTabs: Array<{
     pluginId: PluginId;
     tab: PluginProfileTabDef;
@@ -938,11 +1074,18 @@ export interface PluginPublicRouteProps {
   }>;
 }
 
+export interface PluginGuestViewProps {
+  pluginId: PluginId;
+  token: string;
+  subPath: string;
+  locale: UnterstuetzteSprache;
+  guestApiFetch: (subPfad: string, init?: RequestInit) => Promise<Response>;
+}
+
 export interface PluginSettingsPanelProps {
   panelId: string;
   target: SettingsPanelZiel;
-  club: ClubKontext | null;
-  team: TeamKontext | null;
+  space: SpaceKontext | null;
   user: BenutzerKonto;
   locale: UnterstuetzteSprache;
   apiFetch: (subPfad: string, init?: RequestInit) => Promise<Response>;
@@ -953,12 +1096,11 @@ export interface SidelinePlugin {
   manifest: PluginManifest;
   HauptAnsicht?: ComponentType<PluginAnsichtProps>;
   OeffentlicheAnsicht?: ComponentType<{ token: string; locale: UnterstuetzteSprache }>;
-  /** Optionale Start-Hub-Widget-Komponente (`ui:home-widget`, #33). */
   HomeWidget?: ComponentType<PluginHomeWidgetProps>;
-  /** Optionale Profil-Tab-Komponente (`ui:profile-tab`, #33). */
   ProfileTab?: ComponentType<PluginProfileTabProps>;
-  /** Optionale öffentliche Gast-Route-Komponente (Capability `public:routes`, #33). */
+  EntitySlot?: ComponentType<PluginEntitySlotProps>;
   OeffentlicheRouteAnsicht?: ComponentType<PluginPublicRouteProps>;
+  GuestAnsicht?: ComponentType<PluginGuestViewProps>;
   SettingsPanel?: ComponentType<PluginSettingsPanelProps>;
 }
 
@@ -975,7 +1117,7 @@ export interface PluginDbScope {
 export interface PluginBackendAnfrage {
   method: string;
   path: string;
-  scope: 'user' | 'team' | 'club' | 'system';
+  scope: 'user' | 'space' | 'system';
   params: Record<string, string>;
   query: Record<string, unknown>;
   body: unknown;
@@ -991,20 +1133,21 @@ export interface PluginBackendKontext {
   manifest: PluginManifest;
   db: PluginDbScope;
   storage?: PluginStorageScope;
-  /** Mandantenisolierter Self-Service-Storage-Scope (nur für freigegebene `storage:provider`-Plugins). */
   selfServiceStorage?: PluginSelfServiceStorageScope;
   notifications?: PluginNotificationScope;
+  grants?: PluginGrantsScope;
+  metrics?: PluginMetricsScope;
   coreAdmin?: PluginCoreAdminScope;
   user: BenutzerKonto;
   locale: UnterstuetzteSprache;
-  /** Aktiver Multi-Scope-Kontext (`user`, `club` oder `team`, #31). */
   activeScope: ActiveScope;
-  club: ClubKontext | null;
-  team: TeamKontext | null;
+  space: SpaceKontext | null;
+  spaceBreadcrumbs: SpaceBreadcrumbEintrag[];
+  effectiveRole: SpaceRolle | null;
   isReadOnly: boolean;
-  clubRolle: ClubRolle | null;
-  effektiveTeamRolle: TeamRolle | null;
-  userGroups: string[];
+  lockInfo: SpaceLockInfo | null;
+  userTags: string[];
+  memberSpaces: readonly MemberSpaceSummary[];
   hasPermission(permission: PluginPermission): boolean;
   hasApprovedCapability(capability: PrivilegiertePluginPermission): boolean;
 }
@@ -1020,16 +1163,14 @@ export interface OeffentlichesBenutzerProfilBasis {
 export interface PluginPublicKontext {
   pluginId: PluginId;
   manifest: PluginManifest;
-  /** True, wenn über Sysadmin-freigegebene Capability `public:routes` angesprochen (#33). */
   isPublicRoute?: boolean;
-  /** Eingeloggter Betrachter (falls gültige Session vorhanden), ansonsten `null` für Gäste. */
+  isGuestRoute?: boolean;
+  guestToken?: string;
   viewer?: BenutzerKonto | null;
-  /** Sichere, datensparsame Profil-Abfrage für Social-/Profil-Plugins (respektiert Kontostatus & Sichtbarkeit). */
   findUserByUsername?: (username: string) => Promise<OeffentlichesBenutzerProfilBasis | null>;
-  /** Liefert alle global aktiven `profile:tab`-Definitionen anderer Plugins. */
   listProfileTabs?: () => Promise<Array<{ pluginId: PluginId; tab: PluginProfileTabDef }>>;
-  getSignedDownloadUrlForTeam?: (params: {
-    teamId: string;
+  getSignedDownloadUrlForSpace?: (params: {
+    spaceId: string;
     objectPath: string;
     expiresInSeconds?: number;
   }) => Promise<{ url: string; key: string; expiresIn: number }>;
@@ -1044,18 +1185,25 @@ export interface SidelineBackendPlugin {
   manifest: PluginManifest;
   migrations?: readonly PluginSqlMigration[];
   storageProvider?: StorageProviderAdapter;
-  /** Optionaler backend-spezifischer Storage-Driver (Capability `storage:driver`). */
   storageDriver?: StorageDriverAdapter;
-  /**
-   * Optionaler Hook für Plugins mit Permission `theme:presets`: liefert zusätzlich zu den
-   * statischen `manifest.themes` dynamische Theme-Engine-2.0-Presets aus dem eigenen Plugin-Schema.
-   * Muss schnell (< 1.500 ms) aus der lokalen DB lesen und ausschließlich öffentliche Presets liefern.
-   */
   listThemePresets?: (ctx: {
     pluginId: PluginId;
     manifest: PluginManifest;
     db: PluginDbScope;
   }) => Promise<readonly PluginThemePreset[]>;
+  searchEntities?: (
+    query: string,
+    ctx: {
+      pluginId: PluginId;
+      manifest: PluginManifest;
+      db: PluginDbScope;
+      user: BenutzerKonto;
+      activeScope: ActiveScope;
+      space: SpaceKontext | null;
+      memberSpaces: readonly MemberSpaceSummary[];
+      grants?: PluginGrantsScope;
+    }
+  ) => Promise<readonly PluginSearchResultItem[]>;
   notificationChannels?: PluginNotificationChannelDef[];
   deliverNotification?: (
     event: NotificationDispatchEvent,
@@ -1067,6 +1215,11 @@ export interface SidelineBackendPlugin {
   ) => Promise<PluginBackendAntwort>;
   handlePublicRequest?: (
     req: Omit<PluginBackendAnfrage, 'params' | 'scope'>,
+    db: PluginDbScope,
+    publicCtx: PluginPublicKontext
+  ) => Promise<PluginBackendAntwort>;
+  handleGuestRequest?: (
+    req: Omit<PluginBackendAnfrage, 'params' | 'scope'> & { token: string },
     db: PluginDbScope,
     publicCtx: PluginPublicKontext
   ) => Promise<PluginBackendAntwort>;

@@ -90,7 +90,7 @@ function erstelleMockStorageProvider(): StorageProviderAdapter {
   };
 }
 
-describe('Phasen 1–4: Blue/Green-Upgrade (#32), Wartung & Self-Update (#34), Multi-Scope (#31) & Extension-Points (#33)', () => {
+describe('Core-Funktionen (SDK v3.0): Blue/Green-Upgrade, Wartung & Self-Update, User-Scope, Extension-Points & Space-Mitgliedschaften', () => {
   let db: CoreDatabaseClient;
   let tempDir: string;
   let baseUrl: string;
@@ -134,7 +134,7 @@ describe('Phasen 1–4: Blue/Green-Upgrade (#32), Wartung & Self-Update (#34), M
     closeServer = () =>
       new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
 
-    const login = (await fetch(`${baseUrl}/api/v2/auth/login`, {
+    const login = (await fetch(`${baseUrl}/api/v3/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ kennung: 'sys_ops', passwort: 'Geheim1234!' }),
@@ -148,17 +148,18 @@ describe('Phasen 1–4: Blue/Green-Upgrade (#32), Wartung & Self-Update (#34), M
     await fs.rm(tempDir, { recursive: true, force: true });
   });
 
-  it('Phase 1 (#32): führt Blue/Green-Plugin-Upgrade atomar aus, behält Freigaben, merkt neue Capabilities und unterstützt Rollback', async () => {
+  it('Blue/Green-Plugin-Upgrade: führt Upgrade atomar aus, behält Freigaben, merkt neue Capabilities und unterstützt Rollback', async () => {
     const manifestV1: PluginManifest = {
       id: 'notes-bg',
       name: 'Notizen',
       kurzbeschreibung: 'Blue/Green-Testplugin v1',
       version: '1.0.0',
       sdkVersion: SIDELINE_SDK_VERSION,
-      minCoreVersion: '0.2.0',
+      minCoreVersion: '0.3.0',
+      catalogCategory: 'creation',
       icon: 'layers',
       permissions: ['db:plugin-schema', 'core:org-manage'],
-      navigation: { surface: 'app', scopes: ['user'] },
+      navigation: { surface: 'app', scopes: ['user'], section: 'creation' },
     };
 
     const serverV1 = `
@@ -220,7 +221,7 @@ export default {
       { pfad: 'notes-bg/dist/server.mjs', inhalt: serverV2 },
     ]);
 
-    const upgradeRes = await fetch(`${baseUrl}/api/v2/admin/system/plugins/notes-bg/upgrade`, {
+    const upgradeRes = await fetch(`${baseUrl}/api/v3/admin/system/plugins/notes-bg/upgrade`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${sysadminToken}`,
@@ -249,7 +250,7 @@ export default {
     assert.notEqual(upgradeBody.plugin.activeInstallDir, upgradeBody.plugin.previousInstallDir);
 
     // 3) Rollback stellt v1 inkl. Backend-Handler wieder her
-    const rollbackRes = await fetch(`${baseUrl}/api/v2/admin/system/plugins/notes-bg/rollback`, {
+    const rollbackRes = await fetch(`${baseUrl}/api/v3/admin/system/plugins/notes-bg/rollback`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${sysadminToken}` },
     });
@@ -262,7 +263,7 @@ export default {
 
     // Aktiviertes Plugin im user-Scope liefert über Gateway wieder v1
     await appBundle.repo.setzeScopeModulAktiv('user', sysadminUuid, 'notes-bg', true);
-    const gwRes = await fetch(`${baseUrl}/api/v2/plugins/notes-bg/me/ping`, {
+    const gwRes = await fetch(`${baseUrl}/api/v3/plugins/notes-bg/me/ping`, {
       headers: { Authorization: `Bearer ${sysadminToken}` },
     });
     assert.equal(gwRes.status, 200);
@@ -270,17 +271,15 @@ export default {
     assert.equal(gwBody.version, '1.0.0');
   });
 
-  it('Phase 1 & 4 (#34): Wartungsmodus sperrt normale Nutzer mit 503, lässt Sysadmin durch; Self-Update prüft Ref & Pre-Flight', async () => {
-    // 1) Strenge Ref-Validierung & SemVer-Vergleich
+  it('Wartung & Self-Update: sperrt normale Nutzer mit 503, lässt Sysadmin durch; prüft Ref & Pre-Flight', async () => {
     assert.equal(validiereUpdateZielRef('v0.3.0'), 'v0.3.0');
     assert.equal(validiereUpdateZielRef('dev'), 'dev');
     assert.throws(() => validiereUpdateZielRef('--exec=sh'));
     assert.throws(() => validiereUpdateZielRef('v0.3.0; rm -rf /'));
     assert.throws(() => validiereUpdateZielRef('../main'));
-    assert.ok(vergleicheSemver('0.2.0', 'v0.3.0') > 0);
-    assert.equal(vergleicheSemver('0.2.0', 'v0.2.0'), 0);
+    assert.ok(vergleicheSemver('0.3.0', 'v0.4.0') > 0);
+    assert.equal(vergleicheSemver('0.3.0', 'v0.3.0'), 0);
 
-    // 2) ETag-Caching bei pruefeGitHubRelease
     let fetchAufrufe = 0;
     const mockFetch: typeof fetch = async (_url, init) => {
       fetchAufrufe += 1;
@@ -311,28 +310,25 @@ export default {
     assert.equal(rel1.latestTag, 'v0.4.0');
     assert.equal(rel1.cached, false);
 
-    // Zweiter Aufruf ohne force kommt aus TTL-Cache
     const rel2 = await testMaintService.pruefeGitHubRelease();
     assert.equal(rel2.cached, true);
     assert.equal(fetchAufrufe, 1);
 
-    // Force mit ETag -> 304 Not Modified -> cached: true
     const rel3 = await testMaintService.pruefeGitHubRelease({ force: true });
     assert.equal(rel3.cached, true);
     assert.equal(fetchAufrufe, 2);
 
-    // 3) Wartungsmodus sperrt normale Benutzer mit 503 + Retry-After, lässt Sysadmin & Health durch
     const normalUser = await appBundle.repo.erstelleBenutzer(
       { benutzername: 'maint_user', vollerName: 'Maint User', email: 'maint@test.de' },
       hashPasswort('Geheim1234!')
     );
-    const userLogin = (await fetch(`${baseUrl}/api/v2/auth/login`, {
+    const userLogin = (await fetch(`${baseUrl}/api/v3/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ kennung: 'maint_user', passwort: 'Geheim1234!' }),
     }).then((r) => r.json())) as { token: string };
 
-    await fetch(`${baseUrl}/api/v2/admin/system/maintenance`, {
+    await fetch(`${baseUrl}/api/v3/admin/system/maintenance`, {
       method: 'PUT',
       headers: {
         Authorization: `Bearer ${sysadminToken}`,
@@ -344,64 +340,60 @@ export default {
     const healthRes = await fetch(`${baseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
 
-    const blockedRes = await fetch(`${baseUrl}/api/v2/notifications`, {
+    const blockedRes = await fetch(`${baseUrl}/api/v3/notifications`, {
       headers: { Authorization: `Bearer ${userLogin.token}` },
     });
     assert.equal(blockedRes.status, 503);
     assert.equal(blockedRes.headers.get('retry-after'), '120');
 
-    const sysAllowedRes = await fetch(`${baseUrl}/api/v2/notifications`, {
+    const sysAllowedRes = await fetch(`${baseUrl}/api/v3/notifications`, {
       headers: { Authorization: `Bearer ${sysadminToken}` },
     });
     assert.equal(sysAllowedRes.status, 200);
 
-    // 4) clear-maintenance.flag (vom systemd-Helper nach erfolgreichem Healthcheck) hebt Wartung auf
     const maintDir = path.join(tempDir, 'maintenance');
     await fs.mkdir(maintDir, { recursive: true });
     await fs.writeFile(path.join(maintDir, 'clear-maintenance.flag'), 'ok\n', 'utf8');
 
-    const afterClear = await fetch(`${baseUrl}/api/v2/notifications`, {
+    const afterClear = await fetch(`${baseUrl}/api/v3/notifications`, {
       headers: { Authorization: `Bearer ${userLogin.token}` },
     });
     assert.equal(afterClear.status, 200);
 
-    // 5) Core-Update Pre-Flight: ohne .updater-ready -> 409; mit .updater-ready -> 202 + request.json + Wartung an
-    const noHelperRes = await fetch(`${baseUrl}/api/v2/admin/system/updates/trigger`, {
+    const noHelperRes = await fetch(`${baseUrl}/api/v3/admin/system/updates/trigger`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${sysadminToken}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ targetRef: 'v0.3.0' }),
+      body: JSON.stringify({ targetRef: 'v0.4.0' }),
     });
     assert.equal(noHelperRes.status, 409);
 
     await fs.writeFile(path.join(maintDir, '.updater-ready'), 'ready\n', 'utf8');
-    const triggerRes = await fetch(`${baseUrl}/api/v2/admin/system/updates/trigger`, {
+    const triggerRes = await fetch(`${baseUrl}/api/v3/admin/system/updates/trigger`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${sysadminToken}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ targetRef: 'v0.3.0' }),
+      body: JSON.stringify({ targetRef: 'v0.4.0' }),
     });
     assert.equal(triggerRes.status, 202);
     const reqJson = JSON.parse(await fs.readFile(path.join(maintDir, 'request.json'), 'utf8')) as {
       targetRef: string;
     };
-    assert.equal(reqJson.targetRef, 'v0.3.0');
+    assert.equal(reqJson.targetRef, 'v0.4.0');
 
-    // Wartung wieder deaktivieren für nachfolgende Tests
     await appBundle.maintenanceService.setzeWartungsModus({ aktiv: false, nachricht: '' });
     assert.ok(normalUser.uuid);
   });
 
-  it('Phase 2 (#31): Multi-Scope (user), User-Storage via SidelineOS-storage & Benutzer/Registrierung via SidelineOS-org-admin', async () => {
-    // 0) Entfernte Core-Notfall-Routen liefern 404 (Verwaltung gehört in org-admin / storage)
+  it('Multi-Scope (user), User-Storage via Storage-Plugin & Benutzer/Registrierung via Org-Admin-Plugin', async () => {
     for (const entfernterPfad of [
-      '/api/v2/admin/system/users',
-      '/api/v2/admin/system/registration-mode',
-      '/api/v2/admin/system/users-storage/default-quota',
+      '/api/v3/admin/system/users',
+      '/api/v3/admin/system/registration-mode',
+      '/api/v3/admin/system/users-storage/default-quota',
     ]) {
       const res404 = await fetch(`${baseUrl}${entfernterPfad}`, {
         headers: { Authorization: `Bearer ${sysadminToken}` },
@@ -409,7 +401,6 @@ export default {
       assert.equal(res404.status, 404);
     }
 
-    // 1) Mock-System-Plugins (SidelineOS-org-admin & SidelineOS-storage) mit SDK-Scopes registrieren
     const mockOrgAdminPlugin = definiereBackendPlugin({
       manifest: {
         id: 'mock-org-admin-p2',
@@ -417,7 +408,8 @@ export default {
         kurzbeschreibung: 'Test Org-Admin Plugin',
         version: '1.0.0',
         sdkVersion: SIDELINE_SDK_VERSION,
-        minCoreVersion: '0.2.0',
+        minCoreVersion: '0.3.0',
+        catalogCategory: 'core',
         icon: 'users',
         permissions: ['core:users-manage'],
         navigation: { surface: 'system', scopes: ['global'] },
@@ -477,7 +469,8 @@ export default {
         kurzbeschreibung: 'Test Storage Plugin',
         version: '1.0.0',
         sdkVersion: SIDELINE_SDK_VERSION,
-        minCoreVersion: '0.2.0',
+        minCoreVersion: '0.3.0',
+        catalogCategory: 'core',
         icon: 'hard-drive',
         permissions: [
           'storage:provider',
@@ -554,13 +547,12 @@ export default {
       'core:storage-nodes-manage',
     ]);
 
-    // 2) Standard-Registrierungsmodus ist invite_only -> /register liefert 403
-    const bootRes = (await fetch(`${baseUrl}/api/v2/auth/bootstrap-status`).then((r) =>
+    const bootRes = (await fetch(`${baseUrl}/api/v3/auth/bootstrap-status`).then((r) =>
       r.json()
     )) as { registrationMode: string };
     assert.equal(bootRes.registrationMode, 'invite_only');
 
-    const regBlocked = await fetch(`${baseUrl}/api/v2/auth/register`, {
+    const regBlocked = await fetch(`${baseUrl}/api/v3/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -572,9 +564,8 @@ export default {
     });
     assert.equal(regBlocked.status, 403);
 
-    // 3) Org-Admin-Plugin schaltet auf 'open' -> Selbstregistrierung klappt (0 Vereine, private, 0 B Quota)
     const setModeRes = await fetch(
-      `${baseUrl}/api/v2/plugins/mock-org-admin-p2/system/registration-mode`,
+      `${baseUrl}/api/v3/plugins/mock-org-admin-p2/system/registration-mode`,
       {
         method: 'PUT',
         headers: {
@@ -586,7 +577,7 @@ export default {
     );
     assert.equal(setModeRes.status, 200);
 
-    const regOk = await fetch(`${baseUrl}/api/v2/auth/register`, {
+    const regOk = await fetch(`${baseUrl}/api/v3/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -608,7 +599,6 @@ export default {
     assert.equal(regBody.user.profileVisibility, 'private');
     assert.equal(regBody.user.speicher.quotaBytes, 0);
 
-    // 4) Persönliches user-Scope-Plugin mit storage:user-rw
     const userVaultPlugin = definiereBackendPlugin({
       manifest: {
         id: 'personal-vault',
@@ -616,7 +606,8 @@ export default {
         kurzbeschreibung: 'User-Scope Testmodul',
         version: '1.0.0',
         sdkVersion: SIDELINE_SDK_VERSION,
-        minCoreVersion: '0.2.0',
+        minCoreVersion: '0.3.0',
+        catalogCategory: 'creation',
         icon: 'layers',
         permissions: ['storage:user-rw'],
         storagePrefix: 'vault',
@@ -640,8 +631,7 @@ export default {
     });
     await appBundle.pluginHost.registriereBackendPlugin(userVaultPlugin, []);
 
-    // Benutzer aktiviert das Modul für seinen eigenen "Mein Bereich"
-    const enableRes = await fetch(`${baseUrl}/api/v2/auth/me/modules/personal-vault`, {
+    const enableRes = await fetch(`${baseUrl}/api/v3/auth/me/modules/personal-vault`, {
       method: 'PUT',
       headers: {
         Authorization: `Bearer ${regBody.token}`,
@@ -651,23 +641,20 @@ export default {
     });
     assert.equal(enableRes.status, 200);
 
-    // Zugriff auf fremde User-UUID wird strikt mit 403 blockiert
     const fremdZugriff = await fetch(
-      `${baseUrl}/api/v2/plugins/personal-vault/users/${sysadminUuid}/info`,
+      `${baseUrl}/api/v3/plugins/personal-vault/users/${sysadminUuid}/info`,
       { headers: { Authorization: `Bearer ${regBody.token}` } }
     );
     assert.equal(fremdZugriff.status, 403);
 
-    // Upload scheitert bei Default-Quota 0 MB mit HTTP 413
-    const uploadBlocked = await fetch(`${baseUrl}/api/v2/plugins/personal-vault/me/upload`, {
+    const uploadBlocked = await fetch(`${baseUrl}/api/v3/plugins/personal-vault/me/upload`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${regBody.token}` },
     });
     assert.equal(uploadBlocked.status, 413);
 
-    // 5) Storage-Plugin listet User-Storages (datensparsam ohne E-Mail), setzt Quota & prüft Reconcile/Node
     const storageListBody = (await fetch(
-      `${baseUrl}/api/v2/plugins/mock-s3-p2/system/user-storages`,
+      `${baseUrl}/api/v3/plugins/mock-s3-p2/system/user-storages`,
       { headers: { Authorization: `Bearer ${sysadminToken}` } }
     ).then((r) => r.json())) as {
       users: Array<Record<string, unknown>>;
@@ -677,7 +664,7 @@ export default {
     assert.equal('email' in soloEntry, false);
 
     const setQuotaRes = await fetch(
-      `${baseUrl}/api/v2/plugins/mock-s3-p2/system/users/${regBody.user.uuid}/quota`,
+      `${baseUrl}/api/v3/plugins/mock-s3-p2/system/users/${regBody.user.uuid}/quota`,
       {
         method: 'PUT',
         headers: {
@@ -689,7 +676,7 @@ export default {
     );
     assert.equal(setQuotaRes.status, 200);
 
-    const uploadOk = await fetch(`${baseUrl}/api/v2/plugins/personal-vault/me/upload`, {
+    const uploadOk = await fetch(`${baseUrl}/api/v3/plugins/personal-vault/me/upload`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${regBody.token}` },
     });
@@ -703,7 +690,7 @@ export default {
     assert.ok(uploadBody.url.includes(`users/${regBody.user.uuid}/vault/notiz.pdf`));
 
     const reconcileBody = (await fetch(
-      `${baseUrl}/api/v2/plugins/mock-s3-p2/system/users/${regBody.user.uuid}/reconcile`,
+      `${baseUrl}/api/v3/plugins/mock-s3-p2/system/users/${regBody.user.uuid}/reconcile`,
       {
         method: 'POST',
         headers: {
@@ -716,14 +703,13 @@ export default {
     assert.equal(reconcileBody.speicher.usedBytes, 2048);
 
     const nodeBody = (await fetch(
-      `${baseUrl}/api/v2/plugins/mock-s3-p2/system/users/${regBody.user.uuid}/node`,
+      `${baseUrl}/api/v3/plugins/mock-s3-p2/system/users/${regBody.user.uuid}/node`,
       { headers: { Authorization: `Bearer ${sysadminToken}` } }
     ).then((r) => r.json())) as { nodeId: string };
     assert.equal(nodeBody.nodeId, 'default');
 
-    // 6) Sperrung über Org-Admin entzieht aktive Session sofort; Einmal-Reset-Token funktioniert genau einmal
     const suspendRes = await fetch(
-      `${baseUrl}/api/v2/plugins/mock-org-admin-p2/system/users/${regBody.user.uuid}`,
+      `${baseUrl}/api/v3/plugins/mock-org-admin-p2/system/users/${regBody.user.uuid}`,
       {
         method: 'PATCH',
         headers: {
@@ -735,13 +721,12 @@ export default {
     );
     assert.equal(suspendRes.status, 200);
 
-    const nachSperre = await fetch(`${baseUrl}/api/v2/auth/me`, {
+    const nachSperre = await fetch(`${baseUrl}/api/v3/auth/me`, {
       headers: { Authorization: `Bearer ${regBody.token}` },
     });
     assert.equal(nachSperre.status, 401);
 
-    // Reaktivieren + Einmal-Passwort-Reset-Token erzeugen
-    await fetch(`${baseUrl}/api/v2/plugins/mock-org-admin-p2/system/users/${regBody.user.uuid}`, {
+    await fetch(`${baseUrl}/api/v3/plugins/mock-org-admin-p2/system/users/${regBody.user.uuid}`, {
       method: 'PATCH',
       headers: {
         Authorization: `Bearer ${sysadminToken}`,
@@ -751,7 +736,7 @@ export default {
     });
 
     const resetTokenRes = (await fetch(
-      `${baseUrl}/api/v2/plugins/mock-org-admin-p2/system/users/${regBody.user.uuid}/reset-password-token`,
+      `${baseUrl}/api/v3/plugins/mock-org-admin-p2/system/users/${regBody.user.uuid}/reset-password-token`,
       {
         method: 'POST',
         headers: { Authorization: `Bearer ${sysadminToken}` },
@@ -759,24 +744,22 @@ export default {
     ).then((r) => r.json())) as { token: string };
     assert.ok(resetTokenRes.token.length >= 20);
 
-    const resetFirst = await fetch(`${baseUrl}/api/v2/auth/reset-password`, {
+    const resetFirst = await fetch(`${baseUrl}/api/v3/auth/reset-password`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: resetTokenRes.token, neuesPasswort: 'NeuGeheim99!' }),
     });
     assert.equal(resetFirst.status, 200);
 
-    // Einmal-Token ist danach verbraucht -> 404
-    const resetSecond = await fetch(`${baseUrl}/api/v2/auth/reset-password`, {
+    const resetSecond = await fetch(`${baseUrl}/api/v3/auth/reset-password`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: resetTokenRes.token, neuesPasswort: 'NochEinmal99!' }),
     });
     assert.equal(resetSecond.status, 404);
 
-    // Letzter Sysadmin darf weder gelöscht noch gesperrt werden -> 409
     const suspendSelf = await fetch(
-      `${baseUrl}/api/v2/plugins/mock-org-admin-p2/system/users/${sysadminUuid}`,
+      `${baseUrl}/api/v3/plugins/mock-org-admin-p2/system/users/${sysadminUuid}`,
       {
         method: 'PATCH',
         headers: {
@@ -789,7 +772,7 @@ export default {
     assert.equal(suspendSelf.status, 409);
 
     const delSelf = await fetch(
-      `${baseUrl}/api/v2/plugins/mock-org-admin-p2/system/users/${sysadminUuid}`,
+      `${baseUrl}/api/v3/plugins/mock-org-admin-p2/system/users/${sysadminUuid}`,
       {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${sysadminToken}` },
@@ -797,9 +780,8 @@ export default {
     );
     assert.equal(delSelf.status, 409);
 
-    // DSGVO-Löschung normaler Benutzer -> 200
     const delUser = await fetch(
-      `${baseUrl}/api/v2/plugins/mock-org-admin-p2/system/users/${regBody.user.uuid}`,
+      `${baseUrl}/api/v3/plugins/mock-org-admin-p2/system/users/${regBody.user.uuid}`,
       {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${sysadminToken}` },
@@ -808,8 +790,7 @@ export default {
     assert.equal(delUser.status, 200);
   });
 
-  it('Phase 3 (#33): sideline://-Resolver, Extension-Points (home:widget, profile:tab) & Social-Plugin-Voraussetzungen (public:routes + profileVisibility)', async () => {
-    // 1) sideline:// Parser, Formatter & Resolver
+  it('Extension-Points: sideline://-Resolver, home:widget, profile:tab, entity:slot & public:routes + profileVisibility', async () => {
     const uri = formatSidelineUri({ pluginSlug: 'playbook', entityType: 'play', id: 'p-42' });
     assert.equal(uri, 'sideline://playbook/play/p-42');
     assert.equal(parseSidelineUri('https://evil.test/x'), null);
@@ -822,12 +803,22 @@ export default {
         kurzbeschreibung: 'Öffentliche Profile & Feed',
         version: '1.0.0',
         sdkVersion: SIDELINE_SDK_VERSION,
-        minCoreVersion: '0.2.0',
+        minCoreVersion: '0.3.0',
+        catalogCategory: 'community',
         icon: 'users',
-        permissions: ['public:routes', 'ui:home-widget', 'ui:profile-tab'],
-        navigation: { surface: 'app', scopes: ['user'] },
+        permissions: ['public:routes', 'ui:home-widget', 'ui:profile-tab', 'ui:entity-slot'],
+        navigation: { surface: 'app', scopes: ['user', 'space'], section: 'community' },
         widgets: [
-          { id: 'feed', title: 'Mein Feed', scopes: ['user', 'club'], order: 10 },
+          { id: 'feed', title: 'Mein Feed', scopes: ['user', 'space'], order: 10 },
+        ],
+        entitySlots: [
+          {
+            id: 'event-comments',
+            targetEntityType: 'calendar:event',
+            placement: 'tab',
+            label: 'Kommentare',
+            order: 10,
+          },
         ],
         profileTabs: [
           {
@@ -861,7 +852,6 @@ export default {
     });
     await appBundle.pluginHost.registriereBackendPlugin(socialPlugin, []);
 
-    // sideline://-Auflösung gegen Manifest inkl. entityRoutes
     const resolved = loeseSidelineUriAuf('sideline://social-profiles/post/99', [
       {
         pluginId: 'social-profiles',
@@ -874,7 +864,6 @@ export default {
       assert.equal(resolved.href, '/modules/social-profiles/feed/99');
     }
 
-    // Navigation erkennt dynamische /u/... Pfade als public-plugin & passt Präfixe sicher an
     const navParsed = parseBrowserPfad('/u/max_muster');
     assert.deepEqual(navParsed.routeModus, { art: 'public-plugin', path: '/u/max_muster' });
     assert.equal(passtOeffentlicheRoutePraefix('/u/max_muster', '/u'), true);
@@ -884,29 +873,32 @@ export default {
       '/modules/social-profiles/feed/99'
     );
 
-    // 2) Ohne Sysadmin-Freigabe für public:routes ist die öffentliche Route gesperrt (403)
     const blockedPublic = await fetch(
-      `${baseUrl}/api/v2/public/plugins/social-profiles/profile/privat_user`
+      `${baseUrl}/api/v3/public/plugins/social-profiles/profile/privat_user`
     );
     assert.equal(blockedPublic.status, 403);
 
-    // 3) Sysadmin gibt public:routes frei
     await appBundle.repo.aktualisierePluginStatus('social-profiles', {
       approvedCapabilities: ['public:routes'],
     });
     await appBundle.pluginHost.registriereBackendPlugin(socialPlugin, ['public:routes']);
 
-    // Authentifizierter Extensions-Endpunkt listet homeWidgets & profileTabs
-    const extRes = await fetch(`${baseUrl}/api/v2/plugins/runtime/extensions`, {
+    const extRes = await fetch(`${baseUrl}/api/v3/plugins/runtime/extensions`, {
       headers: { Authorization: `Bearer ${sysadminToken}` },
     });
     assert.equal(extRes.status, 200);
     const extBody = (await extRes.json()) as {
       homeWidgets: Array<{ pluginId: string; widget: { id: string } }>;
+      entitySlots: Array<{ pluginId: string; slot: { id: string } }>;
       profileTabs: Array<{ pluginId: string; tab: { id: string } }>;
     };
     assert.ok(
       extBody.homeWidgets.some((w) => w.pluginId === 'social-profiles' && w.widget.id === 'feed')
+    );
+    assert.ok(
+      extBody.entitySlots.some(
+        (s) => s.pluginId === 'social-profiles' && s.slot.id === 'event-comments'
+      )
     );
     assert.ok(
       extBody.profileTabs.some(
@@ -914,8 +906,7 @@ export default {
       )
     );
 
-    // Unauthentifizierter Public-Routes-Endpunkt liefert freigegebene Gast-Routen & Profile-Tabs
-    const pubRoutesRes = await fetch(`${baseUrl}/api/v2/plugins/runtime/public-routes`);
+    const pubRoutesRes = await fetch(`${baseUrl}/api/v3/plugins/runtime/public-routes`);
     assert.equal(pubRoutesRes.status, 200);
     const pubRoutesBody = (await pubRoutesRes.json()) as {
       routes: Array<{ pluginId: string; pathPrefix: string }>;
@@ -925,7 +916,6 @@ export default {
       pubRoutesBody.routes.some((r) => r.pluginId === 'social-profiles' && r.pathPrefix === '/u')
     );
 
-    // 4) profileVisibility: private vs authenticated vs public + kein E-Mail-Leak
     await appBundle.repo.erstelleBenutzer(
       {
         benutzername: 'priv_user',
@@ -954,19 +944,18 @@ export default {
       hashPasswort('Geheim1234!')
     );
 
-    // Gast sieht private & authenticated NICHT (404), public aber SCHON (200 ohne email!)
     const guestPrivate = await fetch(
-      `${baseUrl}/api/v2/public/plugins/social-profiles/profile/priv_user`
+      `${baseUrl}/api/v3/public/plugins/social-profiles/profile/priv_user`
     );
     assert.equal(guestPrivate.status, 404);
 
     const guestAuth = await fetch(
-      `${baseUrl}/api/v2/public/plugins/social-profiles/profile/auth_user`
+      `${baseUrl}/api/v3/public/plugins/social-profiles/profile/auth_user`
     );
     assert.equal(guestAuth.status, 404);
 
     const guestPublic = await fetch(
-      `${baseUrl}/api/v2/public/plugins/social-profiles/profile/pub_user`
+      `${baseUrl}/api/v3/public/plugins/social-profiles/profile/pub_user`
     );
     assert.equal(guestPublic.status, 200);
     const pubBody = (await guestPublic.json()) as {
@@ -977,66 +966,60 @@ export default {
     assert.equal(pubBody.profil.email, undefined);
     assert.equal(pubBody.viewerUuid, null);
 
-    // Eingeloggter Benutzer darf 'authenticated'-Profil sehen, aber weiterhin nicht 'private' fremder Nutzer
     const loggedInAuth = await fetch(
-      `${baseUrl}/api/v2/public/plugins/social-profiles/profile/auth_user`,
+      `${baseUrl}/api/v3/public/plugins/social-profiles/profile/auth_user`,
       { headers: { Authorization: `Bearer ${sysadminToken}` } }
     );
     assert.equal(loggedInAuth.status, 200);
 
     const loggedInOtherPrivate = await fetch(
-      `${baseUrl}/api/v2/public/plugins/social-profiles/profile/priv_user`,
+      `${baseUrl}/api/v3/public/plugins/social-profiles/profile/priv_user`,
       { headers: { Authorization: `Bearer ${sysadminToken}` } }
     );
     assert.equal(loggedInOtherPrivate.status, 404);
 
-    // Unauthentifizierte Schreibzugriffe (POST) auf public:routes sind blockiert (405)
     const guestPost = await fetch(
-      `${baseUrl}/api/v2/public/plugins/social-profiles/profile/pub_user`,
+      `${baseUrl}/api/v3/public/plugins/social-profiles/profile/pub_user`,
       { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }
     );
     assert.equal(guestPost.status, 405);
   });
 
-  it('SDK-Erweiterung: removeClubMembership, removeTeamMembership & Last-CLUB_ADMIN-Schutz (mit Sysadmin-Bypass)', async () => {
+  it('Unified Spaces Membership Management: removeSpaceMembership, Subtree-Kaskade & Last-SPACE_ADMIN-Schutz (mit Sysadmin-Bypass)', async () => {
     const orgPlugin = definiereBackendPlugin({
       manifest: {
         id: 'mock-org-members-mgmt',
         name: 'Mock Org Members',
-        kurzbeschreibung: 'Test-Plugin für Mitgliedschafts-Entfernung',
-        version: '1.1.0',
+        kurzbeschreibung: 'Test-Plugin für Space-Mitgliedschafts-Verwaltung',
+        version: '3.0.0',
         sdkVersion: SIDELINE_SDK_VERSION,
-        minCoreVersion: '0.2.0',
+        minCoreVersion: '0.3.0',
+        catalogCategory: 'core',
         icon: 'users',
         permissions: ['core:org-manage'],
-        navigation: { surface: 'system', scopes: ['global', 'club', 'team'] },
+        navigation: { surface: 'system', scopes: ['global', 'space'] },
       },
       async handleRequest(req, ctx) {
         const org = ctx.coreAdmin?.org;
         if (!org) return { status: 403, body: { fehler: 'core:org-manage fehlt.' } };
 
-        const clubMemberMatch = req.path.match(/^\/clubs\/([^/]+)\/members\/([^/]+)$/);
-        if (req.method === 'DELETE' && clubMemberMatch) {
-          const removed = await org.removeClubMembership(clubMemberMatch[1]!, clubMemberMatch[2]!);
+        const spaceMemberMatch = req.path.match(/^\/spaces\/([^/]+)\/members\/([^/]+)$/);
+        if (req.method === 'DELETE' && spaceMemberMatch) {
+          const removed = await org.removeSpaceMembership(spaceMemberMatch[1]!, spaceMemberMatch[2]!);
           return { status: 200, body: { removed } };
         }
-        if (req.method === 'PUT' && clubMemberMatch) {
+        if (req.method === 'PUT' && spaceMemberMatch) {
           const body = (req.body ?? {}) as {
-            rolle: 'CLUB_ADMIN' | 'CLUB_MEMBER';
+            rolle: 'SPACE_ADMIN' | 'STAFF' | 'MEMBER' | 'GUEST';
             status?: 'ACTIVE' | 'PENDING' | 'SUSPENDED';
           };
-          const membership = await org.upsertClubMembership({
-            clubId: clubMemberMatch[1]!,
-            userUuid: clubMemberMatch[2]!,
+          const membership = await org.upsertSpaceMembership({
+            spaceId: spaceMemberMatch[1]!,
+            userUuid: spaceMemberMatch[2]!,
             rolle: body.rolle,
             status: body.status,
           });
           return { status: 200, body: { membership } };
-        }
-        const teamMemberMatch = req.path.match(/^\/teams\/([^/]+)\/members\/([^/]+)$/);
-        if (req.method === 'DELETE' && teamMemberMatch) {
-          const removed = await org.removeTeamMembership(teamMemberMatch[1]!, teamMemberMatch[2]!);
-          return { status: 200, body: { removed } };
         }
         return { status: 404, body: { fehler: 'Unbekannte Route' } };
       },
@@ -1049,21 +1032,37 @@ export default {
     });
     await appBundle.pluginHost.registriereBackendPlugin(orgPlugin, ['core:org-manage']);
 
-    // Zwei Vereine, drei Teams (davon eins archiviert) und Test-Benutzer anlegen
-    const clubA = await appBundle.repo.erstelleClub({ slug: 'club-a-mem', name: 'Verein A' });
-    const clubB = await appBundle.repo.erstelleClub({ slug: 'club-b-mem', name: 'Verein B' });
-    const teamA1 = await appBundle.repo.erstelleTeam({ clubId: clubA.id, slug: 'a1', name: 'Team A1' });
-    const teamA2 = await appBundle.repo.erstelleTeam({ clubId: clubA.id, slug: 'a2', name: 'Team A2' });
-    const teamAArch = await appBundle.repo.erstelleTeam({
-      clubId: clubA.id,
+    // Zwei Root-Spaces, Kind-Spaces (davon einer archiviert) und Benutzer anlegen
+    const clubA = await appBundle.repo.erstelleSpace({ slug: 'club-a-mem', name: 'Verein A', kind: 'club' });
+    const clubB = await appBundle.repo.erstelleSpace({ slug: 'club-b-mem', name: 'Verein B', kind: 'club' });
+    const teamA1 = await appBundle.repo.erstelleSpace({
+      parentSpaceId: clubA.id,
+      slug: 'a1',
+      name: 'Team A1',
+      kind: 'team',
+    });
+    const teamA2 = await appBundle.repo.erstelleSpace({
+      parentSpaceId: clubA.id,
+      slug: 'a2',
+      name: 'Team A2',
+      kind: 'team',
+    });
+    const teamAArch = await appBundle.repo.erstelleSpace({
+      parentSpaceId: clubA.id,
       slug: 'a-arch',
       name: 'Team A Archiv',
+      kind: 'team',
     });
-    await appBundle.repo.setzeTeamStatus(teamAArch.id, 'ARCHIVED');
-    const teamB1 = await appBundle.repo.erstelleTeam({ clubId: clubB.id, slug: 'b1', name: 'Team B1' });
+    await appBundle.repo.setzeSpaceStatus(teamAArch.id, 'ARCHIVED');
+    const teamB1 = await appBundle.repo.erstelleSpace({
+      parentSpaceId: clubB.id,
+      slug: 'b1',
+      name: 'Team B1',
+      kind: 'team',
+    });
 
-    const clubAdmin = await appBundle.repo.erstelleBenutzer(
-      { benutzername: 'ca_mem', vollerName: 'Club Admin', email: 'ca_mem@test.de' },
+    const rootAdmin = await appBundle.repo.erstelleBenutzer(
+      { benutzername: 'ca_mem', vollerName: 'Root Admin', email: 'ca_mem@test.de' },
       hashPasswort('Geheim1234!')
     );
     const teamAdmin = await appBundle.repo.erstelleBenutzer(
@@ -1075,160 +1074,157 @@ export default {
       hashPasswort('Geheim1234!')
     );
 
-    await appBundle.repo.speichereClubMitgliedschaft({
-      userUuid: clubAdmin.uuid,
-      clubId: clubA.id,
-      rolle: 'CLUB_ADMIN',
+    await appBundle.repo.speichereSpaceMitgliedschaft({
+      userUuid: rootAdmin.uuid,
+      spaceId: clubA.id,
+      rolle: 'SPACE_ADMIN',
     });
-    await appBundle.repo.speichereClubMitgliedschaft({
+    await appBundle.repo.speichereSpaceMitgliedschaft({
       userUuid: teamAdmin.uuid,
-      clubId: clubA.id,
-      rolle: 'CLUB_MEMBER',
-    });
-    await appBundle.repo.speichereClubMitgliedschaft({
-      userUuid: spieler.uuid,
-      clubId: clubA.id,
-      rolle: 'CLUB_MEMBER',
-    });
-    await appBundle.repo.speichereClubMitgliedschaft({
-      userUuid: spieler.uuid,
-      clubId: clubB.id,
-      rolle: 'CLUB_MEMBER',
-    });
-
-    await appBundle.repo.speichereTeamMitgliedschaft({
-      userUuid: teamAdmin.uuid,
-      teamId: teamA1.id,
-      rolle: 'TEAM_ADMIN',
-    });
-    await appBundle.repo.speichereTeamMitgliedschaft({
-      userUuid: spieler.uuid,
-      teamId: teamA1.id,
+      spaceId: clubA.id,
       rolle: 'MEMBER',
     });
-    await appBundle.repo.speichereTeamMitgliedschaft({
+    await appBundle.repo.speichereSpaceMitgliedschaft({
       userUuid: spieler.uuid,
-      teamId: teamA2.id,
+      spaceId: clubA.id,
       rolle: 'MEMBER',
     });
-    await appBundle.repo.speichereTeamMitgliedschaft({
+    await appBundle.repo.speichereSpaceMitgliedschaft({
       userUuid: spieler.uuid,
-      teamId: teamAArch.id,
-      rolle: 'MEMBER',
-    });
-    await appBundle.repo.speichereTeamMitgliedschaft({
-      userUuid: spieler.uuid,
-      teamId: teamB1.id,
+      spaceId: clubB.id,
       rolle: 'MEMBER',
     });
 
-    // Modul für Team A1 freischalten, damit Team-Scope-Aufruf des TEAM_ADMIN zugelassen wird
-    await appBundle.repo.setzeScopeModulAktiv('team', teamA1.id, 'mock-org-members-mgmt', true);
+    await appBundle.repo.speichereSpaceMitgliedschaft({
+      userUuid: teamAdmin.uuid,
+      spaceId: teamA1.id,
+      rolle: 'SPACE_ADMIN',
+    });
+    await appBundle.repo.speichereSpaceMitgliedschaft({
+      userUuid: spieler.uuid,
+      spaceId: teamA1.id,
+      rolle: 'MEMBER',
+    });
+    await appBundle.repo.speichereSpaceMitgliedschaft({
+      userUuid: spieler.uuid,
+      spaceId: teamA2.id,
+      rolle: 'MEMBER',
+    });
+    await appBundle.repo.speichereSpaceMitgliedschaft({
+      userUuid: spieler.uuid,
+      spaceId: teamAArch.id,
+      rolle: 'MEMBER',
+    });
+    await appBundle.repo.speichereSpaceMitgliedschaft({
+      userUuid: spieler.uuid,
+      spaceId: teamB1.id,
+      rolle: 'MEMBER',
+    });
 
     const loginToken = async (kennung: string): Promise<string> => {
-      const r = (await fetch(`${baseUrl}/api/v2/auth/login`, {
+      const r = (await fetch(`${baseUrl}/api/v3/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ kennung, passwort: 'Geheim1234!' }),
       }).then((res) => res.json())) as { token: string };
       return r.token;
     };
-    const clubAdminToken = await loginToken('ca_mem');
+    const rootAdminToken = await loginToken('ca_mem');
     const teamAdminToken = await loginToken('ta_mem');
 
-    // 1) TEAM_ADMIN darf Spieler aus eigenem Team A1 entfernen (Club-Mitgliedschaft & Konto bleiben)
+    // 1) SPACE_ADMIN von Team A1 darf Spieler aus Team A1 entfernen (Root-Space & Konto bleiben)
     const taRemOwn = await fetch(
-      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/teams/${teamA1.id}/teams/${teamA1.id}/members/${spieler.uuid}`,
+      `${baseUrl}/api/v3/plugins/mock-org-members-mgmt/spaces/${teamA1.id}/spaces/${teamA1.id}/members/${spieler.uuid}`,
       { method: 'DELETE', headers: { Authorization: `Bearer ${teamAdminToken}` } }
     );
     assert.equal(taRemOwn.status, 200);
     assert.equal(((await taRemOwn.json()) as { removed: boolean }).removed, true);
-    assert.equal(await appBundle.repo.findeTeamMitgliedschaft(spieler.uuid, teamA1.id), null);
-    assert.ok(await appBundle.repo.findeClubMitgliedschaft(spieler.uuid, clubA.id));
+    assert.equal(await appBundle.repo.findeSpaceMitgliedschaft(spieler.uuid, teamA1.id), null);
+    assert.ok(await appBundle.repo.findeSpaceMitgliedschaft(spieler.uuid, clubA.id));
     assert.ok(await appBundle.repo.findeBenutzerNachUuid(spieler.uuid));
 
-    // 2) TEAM_ADMIN darf NICHT aus fremdem Team A2 entfernen (403)
+    // 2) SPACE_ADMIN von Team A1 darf NICHT aus Geschwister-Space Team A2 entfernen (403)
     const taRemOther = await fetch(
-      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/teams/${teamA1.id}/teams/${teamA2.id}/members/${spieler.uuid}`,
+      `${baseUrl}/api/v3/plugins/mock-org-members-mgmt/spaces/${teamA1.id}/spaces/${teamA2.id}/members/${spieler.uuid}`,
       { method: 'DELETE', headers: { Authorization: `Bearer ${teamAdminToken}` } }
     );
     assert.equal(taRemOther.status, 403);
 
-    // 3) CLUB_ADMIN wird am archivierten Team mit 409 blockiert
+    // 3) Root-SPACE_ADMIN wird am archivierten Kind-Space mit 409 blockiert
     const caRemArch = await fetch(
-      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/clubs/${clubA.id}/teams/${teamAArch.id}/members/${spieler.uuid}`,
-      { method: 'DELETE', headers: { Authorization: `Bearer ${clubAdminToken}` } }
+      `${baseUrl}/api/v3/plugins/mock-org-members-mgmt/spaces/${clubA.id}/spaces/${teamAArch.id}/members/${spieler.uuid}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${rootAdminToken}` } }
     );
     assert.equal(caRemArch.status, 409);
 
-    // 4) CLUB_ADMIN darf fremden Verein B nicht anfassen (403)
+    // 4) Root-SPACE_ADMIN A darf fremden Verein B / Team B1 nicht anfassen (403)
     const caRemForeignTeam = await fetch(
-      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/clubs/${clubA.id}/teams/${teamB1.id}/members/${spieler.uuid}`,
-      { method: 'DELETE', headers: { Authorization: `Bearer ${clubAdminToken}` } }
+      `${baseUrl}/api/v3/plugins/mock-org-members-mgmt/spaces/${clubA.id}/spaces/${teamB1.id}/members/${spieler.uuid}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${rootAdminToken}` } }
     );
     assert.equal(caRemForeignTeam.status, 403);
 
     const caRemForeignClub = await fetch(
-      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/clubs/${clubA.id}/clubs/${clubB.id}/members/${spieler.uuid}`,
-      { method: 'DELETE', headers: { Authorization: `Bearer ${clubAdminToken}` } }
+      `${baseUrl}/api/v3/plugins/mock-org-members-mgmt/spaces/${clubA.id}/spaces/${clubB.id}/members/${spieler.uuid}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${rootAdminToken}` } }
     );
     assert.equal(caRemForeignClub.status, 403);
 
-    // 5) Letzter aktiver CLUB_ADMIN darf sich weder herabstufen/sperren noch entfernen (409)
+    // 5) Letzter aktiver SPACE_ADMIN im Root-Space darf sich weder herabstufen/sperren noch entfernen (409)
     const caDemoteSelf = await fetch(
-      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/clubs/${clubA.id}/clubs/${clubA.id}/members/${clubAdmin.uuid}`,
+      `${baseUrl}/api/v3/plugins/mock-org-members-mgmt/spaces/${clubA.id}/spaces/${clubA.id}/members/${rootAdmin.uuid}`,
       {
         method: 'PUT',
         headers: {
-          Authorization: `Bearer ${clubAdminToken}`,
+          Authorization: `Bearer ${rootAdminToken}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ rolle: 'CLUB_MEMBER', status: 'ACTIVE' }),
+        body: JSON.stringify({ rolle: 'MEMBER', status: 'ACTIVE' }),
       }
     );
     assert.equal(caDemoteSelf.status, 409);
 
     const caSuspendSelf = await fetch(
-      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/clubs/${clubA.id}/clubs/${clubA.id}/members/${clubAdmin.uuid}`,
+      `${baseUrl}/api/v3/plugins/mock-org-members-mgmt/spaces/${clubA.id}/spaces/${clubA.id}/members/${rootAdmin.uuid}`,
       {
         method: 'PUT',
         headers: {
-          Authorization: `Bearer ${clubAdminToken}`,
+          Authorization: `Bearer ${rootAdminToken}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ rolle: 'CLUB_ADMIN', status: 'SUSPENDED' }),
+        body: JSON.stringify({ rolle: 'SPACE_ADMIN', status: 'SUSPENDED' }),
       }
     );
     assert.equal(caSuspendSelf.status, 409);
 
     const caRemoveSelf = await fetch(
-      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/clubs/${clubA.id}/clubs/${clubA.id}/members/${clubAdmin.uuid}`,
-      { method: 'DELETE', headers: { Authorization: `Bearer ${clubAdminToken}` } }
+      `${baseUrl}/api/v3/plugins/mock-org-members-mgmt/spaces/${clubA.id}/spaces/${clubA.id}/members/${rootAdmin.uuid}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${rootAdminToken}` } }
     );
     assert.equal(caRemoveSelf.status, 409);
 
-    // 6) CLUB_ADMIN entfernt Spieler aus Verein A -> atomar auch aus Team A2 & Team A Archiv, Verein B & Konto bleiben!
+    // 6) Root-SPACE_ADMIN entfernt Spieler aus Verein A -> atomar auch aus Kind-Spaces Team A2 & Team A Archiv; Verein B & Konto bleiben!
     const caRemPlayer = await fetch(
-      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/clubs/${clubA.id}/clubs/${clubA.id}/members/${spieler.uuid}`,
-      { method: 'DELETE', headers: { Authorization: `Bearer ${clubAdminToken}` } }
+      `${baseUrl}/api/v3/plugins/mock-org-members-mgmt/spaces/${clubA.id}/spaces/${clubA.id}/members/${spieler.uuid}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${rootAdminToken}` } }
     );
     assert.equal(caRemPlayer.status, 200);
     assert.equal(((await caRemPlayer.json()) as { removed: boolean }).removed, true);
-    assert.equal(await appBundle.repo.findeClubMitgliedschaft(spieler.uuid, clubA.id), null);
-    assert.equal(await appBundle.repo.findeTeamMitgliedschaft(spieler.uuid, teamA2.id), null);
-    assert.equal(await appBundle.repo.findeTeamMitgliedschaft(spieler.uuid, teamAArch.id), null);
-    assert.ok(await appBundle.repo.findeClubMitgliedschaft(spieler.uuid, clubB.id));
-    assert.ok(await appBundle.repo.findeTeamMitgliedschaft(spieler.uuid, teamB1.id));
+    assert.equal(await appBundle.repo.findeSpaceMitgliedschaft(spieler.uuid, clubA.id), null);
+    assert.equal(await appBundle.repo.findeSpaceMitgliedschaft(spieler.uuid, teamA2.id), null);
+    assert.equal(await appBundle.repo.findeSpaceMitgliedschaft(spieler.uuid, teamAArch.id), null);
+    assert.ok(await appBundle.repo.findeSpaceMitgliedschaft(spieler.uuid, clubB.id));
+    assert.ok(await appBundle.repo.findeSpaceMitgliedschaft(spieler.uuid, teamB1.id));
     assert.ok(await appBundle.repo.findeBenutzerNachUuid(spieler.uuid));
 
-    // 7) Sysadmin darf den Last-CLUB_ADMIN-Guard umgehen (200), Konto bleibt bestehen
+    // 7) Sysadmin darf den Last-SPACE_ADMIN-Guard umgehen (200), Konto bleibt bestehen
     const sysRemLastCa = await fetch(
-      `${baseUrl}/api/v2/plugins/mock-org-members-mgmt/system/clubs/${clubA.id}/members/${clubAdmin.uuid}`,
+      `${baseUrl}/api/v3/plugins/mock-org-members-mgmt/system/spaces/${clubA.id}/members/${rootAdmin.uuid}`,
       { method: 'DELETE', headers: { Authorization: `Bearer ${sysadminToken}` } }
     );
     assert.equal(sysRemLastCa.status, 200);
     assert.equal(((await sysRemLastCa.json()) as { removed: boolean }).removed, true);
-    assert.equal(await appBundle.repo.findeClubMitgliedschaft(clubAdmin.uuid, clubA.id), null);
-    assert.ok(await appBundle.repo.findeBenutzerNachUuid(clubAdmin.uuid));
+    assert.equal(await appBundle.repo.findeSpaceMitgliedschaft(rootAdmin.uuid, clubA.id), null);
+    assert.ok(await appBundle.repo.findeBenutzerNachUuid(rootAdmin.uuid));
   });
 });

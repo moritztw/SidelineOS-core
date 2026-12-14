@@ -1,27 +1,36 @@
 import type {
   CoreStorageDefaultQuota,
   PluginEntityRouteDef,
+  PluginEntitySlotDef,
+  PluginGuestRouteDef,
   PluginHomeWidgetDef,
   PluginManifest,
   PluginProfileTabDef,
   PluginRollbackErgebnis,
+  PluginSearchResultItem,
   PluginUpgradeErgebnis,
   PrivilegiertePluginPermission,
   RegisteredStorageDriverInfo,
 } from '../sdk/plugin.ts';
 import type { PluginThemePreset } from '../shared/theme.ts';
 import type {
+  AnalyticsRollupPunkt,
   BenutzerKonto,
-  ClubKontext,
-  ClubRolle,
-  ClubSpeicherStatus,
+  MemberSpaceSummary,
   NotificationEintrag,
   OeffentlicheEinladungInfo,
   PluginId,
   ProfilSichtbarkeit,
   RegistrierungsModus,
-  TeamKontext,
-  TeamRolle,
+  SpaceJoinPolicy,
+  SpaceKind,
+  SpaceKontext,
+  SpaceMemberListVisibility,
+  SpaceRolle,
+  SpaceSpeicherStatus,
+  SpaceStatus,
+  SpaceStorageMode,
+  SpaceVisibility,
   WartungsModusStatus,
 } from '../shared/types.ts';
 
@@ -50,24 +59,19 @@ export interface BootstrapStatusDTO {
   maintenance: WartungsModusStatus;
 }
 
-export interface SessionClubDTO extends ClubKontext {
-  clubRolle: ClubRolle;
-}
-
-export interface SessionTeamDTO extends TeamKontext {
-  effektiveTeamRolle: TeamRolle;
-  istKaskadiertVonClubAdmin: boolean;
-  groups: string[];
+export interface SessionSpaceDTO extends SpaceKontext {
+  effectiveRole: SpaceRolle;
+  inheritedFromAncestor: boolean;
+  tags: string[];
 }
 
 export interface AuthMeDTO {
   user: BenutzerKonto;
-  clubs: SessionClubDTO[];
-  teams: SessionTeamDTO[];
+  spaces: SessionSpaceDTO[];
+  memberSpaces: MemberSpaceSummary[];
   scopeModules: {
     user: PluginId[];
-    clubs: Record<string, PluginId[]>;
-    teams: Record<string, PluginId[]>;
+    spaces: Record<string, PluginId[]>;
   };
   availableUserModules: VerfuegbaresUserModulDTO[];
   instanzTheme: string;
@@ -96,6 +100,7 @@ export interface RuntimeExtensionsDTO {
   homeWidgets: Array<{ pluginId: PluginId; pluginName: string; widget: PluginHomeWidgetDef }>;
   profileTabs: Array<{ pluginId: PluginId; pluginName: string; tab: PluginProfileTabDef }>;
   entityRoutes: Array<{ pluginId: PluginId; route: PluginEntityRouteDef }>;
+  entitySlots: Array<{ pluginId: PluginId; pluginName: string; slot: PluginEntitySlotDef }>;
 }
 
 export interface PublicPluginRouteEintragDTO {
@@ -105,8 +110,15 @@ export interface PublicPluginRouteEintragDTO {
   label: string;
 }
 
+export interface PublicGuestRouteEintragDTO {
+  pluginId: PluginId;
+  pluginName: string;
+  guestRoute: PluginGuestRouteDef;
+}
+
 export interface PublicRoutesDTO {
   routes: PublicPluginRouteEintragDTO[];
+  guestRoutes: PublicGuestRouteEintragDTO[];
   profileTabs: Array<{ pluginId: PluginId; pluginName: string; tab: PluginProfileTabDef }>;
 }
 
@@ -176,6 +188,42 @@ export interface SystemStatusDTO {
   anzahlBenutzer?: number;
 }
 
+export interface SpaceStarterTemplateDTO {
+  id: string;
+  label: string;
+  description: string;
+  suggestedKinds: SpaceKind[];
+  recommendedPluginIds: PluginId[];
+  plugins: Array<{ pluginId: PluginId; name: string; section: string }>;
+}
+
+export interface SpaceMitgliedAnsichtDTO {
+  id: string;
+  userUuid: string;
+  benutzername: string;
+  vollerName: string;
+  rolle: SpaceRolle;
+  tags: string[];
+  status: string;
+  beigetretenAm: string;
+}
+
+export interface GlobaleSucheAntwortDTO {
+  query: string;
+  spaces: Array<{
+    id: string;
+    name: string;
+    slug: string;
+    kind: SpaceKind;
+    depth: number;
+    parentSpaceId: string | null;
+    status: SpaceStatus;
+    effectiveRole: SpaceRolle;
+  }>;
+  items: Array<PluginSearchResultItem & { pluginId: PluginId; pluginName: string }>;
+  timedOutPlugins: PluginId[];
+}
+
 export class CoreApiError extends Error {
   constructor(
     public readonly status: number,
@@ -237,20 +285,20 @@ export function bauePluginApiFetch(baseUrl: string): (subPfad: string, init?: Re
 }
 
 export const coreApi = {
-  // Auth & Konto
-  holeBootstrapStatus: () => apiJson<BootstrapStatusDTO>('/api/v2/auth/bootstrap-status'),
+  // Auth & Konto (/api/v3/auth)
+  holeBootstrapStatus: () => apiJson<BootstrapStatusDTO>('/api/v3/auth/bootstrap-status'),
   erstelleErstAdmin: (body: {
     benutzername: string;
     vollerName: string;
     email: string;
     passwort: string;
   }) =>
-    apiJson<{ user: BenutzerKonto; token: string }>('/api/v2/auth/bootstrap-admin', {
+    apiJson<{ user: BenutzerKonto; token: string }>('/api/v3/auth/bootstrap-admin', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
   login: (kennung: string, passwort: string) =>
-    apiJson<{ user: BenutzerKonto; token: string }>('/api/v2/auth/login', {
+    apiJson<{ user: BenutzerKonto; token: string }>('/api/v3/auth/login', {
       method: 'POST',
       body: JSON.stringify({ kennung, passwort }),
     }),
@@ -260,17 +308,17 @@ export const coreApi = {
     email: string;
     passwort: string;
   }) =>
-    apiJson<{ user: BenutzerKonto; token: string }>('/api/v2/auth/register', {
+    apiJson<{ user: BenutzerKonto; token: string }>('/api/v3/auth/register', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
   loesePasswortResetEin: (token: string, neuesPasswort: string) =>
-    apiJson<{ ok: boolean }>('/api/v2/auth/reset-password', {
+    apiJson<{ ok: boolean }>('/api/v3/auth/reset-password', {
       method: 'POST',
       body: JSON.stringify({ token, neuesPasswort }),
     }),
-  logout: () => apiJson<{ ok: boolean }>('/api/v2/auth/logout', { method: 'POST' }),
-  me: () => apiJson<AuthMeDTO>('/api/v2/auth/me'),
+  logout: () => apiJson<{ ok: boolean }>('/api/v3/auth/logout', { method: 'POST' }),
+  me: () => apiJson<AuthMeDTO>('/api/v3/auth/me'),
   aktualisiereProfil: (patch: {
     vollerName?: string;
     email?: string;
@@ -278,72 +326,137 @@ export const coreApi = {
     preferredTheme?: string | null;
     profileVisibility?: ProfilSichtbarkeit;
   }) =>
-    apiJson<{ user: BenutzerKonto }>('/api/v2/auth/me', {
+    apiJson<{ user: BenutzerKonto }>('/api/v3/auth/me', {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
   setzePersoenlichesModulAktiv: (pluginId: PluginId, enabled: boolean) =>
     apiJson<{ ok: boolean; userModules: PluginId[] }>(
-      `/api/v2/auth/me/modules/${encodeURIComponent(pluginId)}`,
+      `/api/v3/auth/me/modules/${encodeURIComponent(pluginId)}`,
       {
         method: 'PUT',
         body: JSON.stringify({ enabled }),
       }
     ),
   aenderePasswort: (altesPasswort: string, neuesPasswort: string) =>
-    apiJson<{ ok: boolean }>('/api/v2/auth/change-password', {
+    apiJson<{ ok: boolean }>('/api/v3/auth/change-password', {
       method: 'POST',
       body: JSON.stringify({ altesPasswort, neuesPasswort }),
     }),
   pruefeEinladung: (token: string) =>
     apiJson<{ einladung: OeffentlicheEinladungInfo }>(
-      `/api/v2/auth/invite/${encodeURIComponent(token)}`
+      `/api/v3/auth/invite/${encodeURIComponent(token)}`
     ),
   akzeptiereEinladung: (
     token: string,
     body: { benutzername: string; vollerName: string; email: string; passwort: string }
   ) =>
     apiJson<{ user: BenutzerKonto; token: string }>(
-      `/api/v2/auth/invite/${encodeURIComponent(token)}/accept`,
+      `/api/v3/auth/invite/${encodeURIComponent(token)}/accept`,
       { method: 'POST', body: JSON.stringify(body) }
     ),
 
-  // Notifications
+  // Spaces (/api/v3/spaces)
+  listeSpaces: () =>
+    apiJson<{ spaces: SessionSpaceDTO[]; memberSpaces: MemberSpaceSummary[] }>('/api/v3/spaces'),
+  holeSpaceStarterTemplates: () =>
+    apiJson<{ templates: SpaceStarterTemplateDTO[] }>('/api/v3/spaces/starter-templates'),
+  erstelleSpace: (body: {
+    name: string;
+    slug?: string;
+    kind: SpaceKind;
+    parentSpaceId?: string | null;
+    description?: string;
+    accentColor?: string;
+    visibility?: SpaceVisibility;
+    joinPolicy?: SpaceJoinPolicy;
+    memberListVisibility?: SpaceMemberListVisibility;
+    inheritParentAdmins?: boolean;
+    storageMode?: SpaceStorageMode;
+    initialPluginIds?: PluginId[];
+  }) =>
+    apiJson<{ space: SpaceKontext }>('/api/v3/spaces', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  aktualisiereSpace: (
+    spaceId: string,
+    patch: {
+      name?: string;
+      description?: string;
+      accentColor?: string;
+      visibility?: SpaceVisibility;
+      joinPolicy?: SpaceJoinPolicy;
+      memberListVisibility?: SpaceMemberListVisibility;
+      inheritParentAdmins?: boolean;
+      storageMode?: SpaceStorageMode;
+    }
+  ) =>
+    apiJson<{ space: SpaceKontext }>(`/api/v3/spaces/${encodeURIComponent(spaceId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  setzeSpaceStatus: (spaceId: string, status: 'ACTIVE' | 'ARCHIVED') =>
+    apiJson<{ space: SpaceKontext }>(`/api/v3/spaces/${encodeURIComponent(spaceId)}/status`, {
+      method: 'PUT',
+      body: JSON.stringify({ status }),
+    }),
+  listeSpaceMitglieder: (spaceId: string) =>
+    apiJson<{ members: SpaceMitgliedAnsichtDTO[] }>(
+      `/api/v3/spaces/${encodeURIComponent(spaceId)}/members`
+    ),
+  setzeSpaceModulAktiv: (spaceId: string, pluginId: PluginId, enabled: boolean) =>
+    apiJson<{ ok: boolean; pluginIds: PluginId[] }>(
+      `/api/v3/spaces/${encodeURIComponent(spaceId)}/modules/${encodeURIComponent(pluginId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ enabled }),
+      }
+    ),
+
+  // Globale Suche (/api/v3/search)
+  sucheGlobal: (query: string, spaceId?: string | null) => {
+    const params = new URLSearchParams({ q: query });
+    if (spaceId) params.set('spaceId', spaceId);
+    return apiJson<GlobaleSucheAntwortDTO>(`/api/v3/search?${params.toString()}`);
+  },
+
+  // Notifications (/api/v3/notifications)
   listeNotifications: (limit = 25) =>
     apiJson<{ notifications: NotificationEintrag[]; ungelesen: number }>(
-      `/api/v2/notifications?limit=${limit}`
+      `/api/v3/notifications?limit=${limit}`
     ),
   markiereNotificationGelesen: (id: string) =>
     apiJson<{ ok: boolean; ungelesen: number }>(
-      `/api/v2/notifications/${encodeURIComponent(id)}/read`,
+      `/api/v3/notifications/${encodeURIComponent(id)}/read`,
       { method: 'POST' }
     ),
   markiereAlleNotificationsGelesen: () =>
-    apiJson<{ ok: boolean; ungelesen: number }>('/api/v2/notifications/read-all', {
+    apiJson<{ ok: boolean; ungelesen: number }>('/api/v3/notifications/read-all', {
       method: 'POST',
     }),
 
-  // Plugin-Runtime & Extension-Points
-  holeRuntimeManifest: () => apiJson<RuntimeManifestDTO>('/api/v2/plugins/runtime/manifest'),
+  // Plugin-Runtime & Extension-Points (/api/v3/plugins/runtime)
+  holeRuntimeManifest: () => apiJson<RuntimeManifestDTO>('/api/v3/plugins/runtime/manifest'),
   holePublicManifest: () =>
-    apiJson<{ bundles: RuntimePluginClientDTO[] }>('/api/v2/plugins/runtime/public-manifest'),
-  holeRuntimeExtensions: () => apiJson<RuntimeExtensionsDTO>('/api/v2/plugins/runtime/extensions'),
-  holePublicRoutes: () => apiJson<PublicRoutesDTO>('/api/v2/plugins/runtime/public-routes'),
+    apiJson<{ bundles: RuntimePluginClientDTO[] }>('/api/v3/plugins/runtime/public-manifest'),
+  holeRuntimeExtensions: () => apiJson<RuntimeExtensionsDTO>('/api/v3/plugins/runtime/extensions'),
+  holePublicRoutes: () => apiJson<PublicRoutesDTO>('/api/v3/plugins/runtime/public-routes'),
 
-  // Minimaler System-Notfall-Admin (/admin/system/recovery)
-  holeSystemStatus: () => apiJson<SystemStatusDTO>('/api/v2/admin/system/status'),
+  // Minimaler System-Notfall-Admin (/api/v3/admin/system)
+  holeSystemStatus: () => apiJson<SystemStatusDTO>('/api/v3/admin/system/status'),
   holeWartungUndUpdate: () =>
     apiJson<{
       maintenance: WartungsModusStatus;
       preFlight: CoreUpdatePreFlightDTO;
       updateStatus: CoreUpdateStatusDTO;
-    }>('/api/v2/admin/system/maintenance'),
+    }>('/api/v3/admin/system/maintenance'),
   setzeWartungsModus: (payload: {
     aktiv: boolean;
     nachricht?: string;
     voraussichtlichesEnde?: string | null;
   }) =>
-    apiJson<{ maintenance: WartungsModusStatus }>('/api/v2/admin/system/maintenance', {
+    apiJson<{ maintenance: WartungsModusStatus }>('/api/v3/admin/system/maintenance', {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
@@ -352,17 +465,17 @@ export const coreApi = {
       release: GitHubReleaseCheckDTO;
       preFlight: CoreUpdatePreFlightDTO;
       updateStatus: CoreUpdateStatusDTO;
-    }>(`/api/v2/admin/system/updates/check${force ? '?force=1' : ''}`),
+    }>(`/api/v3/admin/system/updates/check${force ? '?force=1' : ''}`),
   starteCoreUpdate: (targetRef: string) =>
     apiJson<{ status: CoreUpdateStatusDTO; maintenance: WartungsModusStatus }>(
-      '/api/v2/admin/system/updates/trigger',
+      '/api/v3/admin/system/updates/trigger',
       {
         method: 'POST',
         body: JSON.stringify({ targetRef }),
       }
     ),
   listeSystemPlugins: () =>
-    apiJson<{ plugins: InstalliertesPluginDTO[] }>('/api/v2/admin/system/plugins'),
+    apiJson<{ plugins: InstalliertesPluginDTO[] }>('/api/v3/admin/system/plugins'),
   installierePluginArchiv: (payload: {
     archiveBase64?: string;
     fileName?: string;
@@ -370,7 +483,7 @@ export const coreApi = {
     autoEnable?: boolean;
     autoApproveCapabilities?: boolean;
   }) =>
-    apiJson<{ plugin: InstalliertesPluginDTO }>('/api/v2/admin/system/plugins/install-archive', {
+    apiJson<{ plugin: InstalliertesPluginDTO }>('/api/v3/admin/system/plugins/install-archive', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -384,7 +497,7 @@ export const coreApi = {
     }
   ) =>
     apiJson<{ plugin: InstalliertesPluginDTO; upgrade: PluginUpgradeErgebnis }>(
-      `/api/v2/admin/system/plugins/${encodeURIComponent(pluginId)}/upgrade`,
+      `/api/v3/admin/system/plugins/${encodeURIComponent(pluginId)}/upgrade`,
       {
         method: 'POST',
         body: JSON.stringify(payload),
@@ -392,7 +505,7 @@ export const coreApi = {
     ),
   rollbackSystemPlugin: (pluginId: string) =>
     apiJson<{ plugin: InstalliertesPluginDTO; rollback: PluginRollbackErgebnis }>(
-      `/api/v2/admin/system/plugins/${encodeURIComponent(pluginId)}/rollback`,
+      `/api/v3/admin/system/plugins/${encodeURIComponent(pluginId)}/rollback`,
       { method: 'POST' }
     ),
   aktualisiereSystemPlugin: (
@@ -400,21 +513,40 @@ export const coreApi = {
     patch: { enabledGlobally?: boolean; approvedCapabilities?: PrivilegiertePluginPermission[] }
   ) =>
     apiJson<{ plugin: InstalliertesPluginDTO }>(
-      `/api/v2/admin/system/plugins/${encodeURIComponent(pluginId)}`,
+      `/api/v3/admin/system/plugins/${encodeURIComponent(pluginId)}`,
       { method: 'PATCH', body: JSON.stringify(patch) }
     ),
   deinstalliereSystemPlugin: (pluginId: string) =>
-    apiJson<{ ok: boolean }>(`/api/v2/admin/system/plugins/${encodeURIComponent(pluginId)}`, {
+    apiJson<{ ok: boolean }>(`/api/v3/admin/system/plugins/${encodeURIComponent(pluginId)}`, {
       method: 'DELETE',
     }),
   setzeInstanzTheme: (instanzTheme: string) =>
-    apiJson<{ instanzTheme: string }>('/api/v2/admin/system/theme', {
+    apiJson<{ instanzTheme: string }>('/api/v3/admin/system/theme', {
       method: 'PUT',
       body: JSON.stringify({ instanzTheme }),
     }),
-  listeClubsSpeicher: () =>
+  listeSpacesSpeicher: () =>
     apiJson<{
       defaultQuota?: CoreStorageDefaultQuota;
-      clubs: Array<{ id: string; slug: string; name: string; speicher: ClubSpeicherStatus }>;
-    }>('/api/v2/admin/system/clubs-storage'),
+      spaces: Array<{
+        id: string;
+        slug: string;
+        name: string;
+        kind: SpaceKind;
+        depth: number;
+        status: SpaceStatus;
+        speicher: SpaceSpeicherStatus;
+      }>;
+    }>('/api/v3/admin/system/spaces-storage'),
+  holeSystemAnalytics: (params?: { fromDate?: string; toDate?: string; pluginId?: string }) => {
+    const query = new URLSearchParams();
+    if (params?.fromDate) query.set('fromDate', params.fromDate);
+    if (params?.toDate) query.set('toDate', params.toDate);
+    if (params?.pluginId) query.set('pluginId', params.pluginId);
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    return apiJson<{
+      settings: { enabled: boolean; minKAnonymity: number; retentionDays: number };
+      rollups: AnalyticsRollupPunkt[];
+    }>(`/api/v3/admin/system/analytics${suffix}`);
+  },
 };

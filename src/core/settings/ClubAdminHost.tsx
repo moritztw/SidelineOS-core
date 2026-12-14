@@ -1,63 +1,64 @@
-import { Archive, HardDrive, Users } from 'lucide-react';
-import type { SessionClubDTO, SessionTeamDTO } from '../apiClient.ts';
+import { Archive, FolderTree, HardDrive } from 'lucide-react';
+import { holeSpaceKindLabel } from '../../shared/types.ts';
+import type { SessionSpaceDTO } from '../apiClient.ts';
 import { formatiereBytes } from '../layout/SystemBanner.tsx';
 
 interface ClubAdminHostProps {
-  club: SessionClubDTO | null;
-  clubTeams: SessionTeamDTO[];
-  hatClubAdminPlugins: boolean;
+  space: SessionSpaceDTO | null;
+  childSpaces: SessionSpaceDTO[];
+  hatSpaceAdminPlugins: boolean;
 }
 
 /**
- * Schlanker Core-Host für `/admin/club/overview` (#23, #24, #25):
- * Zeigt Vereins-Metadaten, Team-Status (aktiv vs. archiviert) und gemeinsamen Speicherpool.
- * Die eigentliche Vereins-, Team-, Mitglieder- und Einladungsverwaltung liefert `SidelineOS-org-admin`.
+ * Schlanker Core-Host für Space-Einstellungen (`/spaces/:spaceId/settings`):
+ * Zeigt Space-Metadaten, Unter-Spaces (aktiv vs. archiviert) und Speicherpool.
  */
 export function ClubAdminHost({
-  club,
-  clubTeams,
-  hatClubAdminPlugins,
+  space,
+  childSpaces,
+  hatSpaceAdminPlugins,
 }: ClubAdminHostProps) {
-  if (!club) {
+  if (!space) {
     return (
       <div className="sl-panel text-xs text-sl-muted">
-        Kein aktiver Verein im aktuellen Benutzerkontext ausgewählt.
+        Kein aktiver Space im aktuellen Benutzerkontext ausgewählt.
       </div>
     );
   }
 
-  const aktiveTeams = clubTeams.filter((t) => t.status === 'ACTIVE');
-  const archivierteTeams = clubTeams.filter((t) => t.status === 'ARCHIVED');
-  const { speicher } = club;
+  const aktiveSubSpaces = childSpaces.filter((s) => s.status === 'ACTIVE');
+  const archivierteSubSpaces = childSpaces.filter((s) => s.status === 'ARCHIVED');
+  const { speicher } = space;
   const balkenBreite = Math.min(100, speicher.auslastungProzent ?? 0);
 
   return (
     <section className="max-w-4xl space-y-6">
       <header className="border-b border-sl-border pb-4">
-        <h1 className="font-display text-lg text-sl-heading">{club.name}</h1>
+        <h1 className="font-display text-lg text-sl-heading">{space.name}</h1>
         <p className="mt-1 text-xs text-sl-muted">
-          Vereinsübersicht · Rolle: <span className="font-mono text-sl-primary">{club.clubRolle}</span>
+          Space-Übersicht ({holeSpaceKindLabel(space.kind)}, Ebene {space.depth}) · Rolle:{' '}
+          <span className="font-mono text-sl-primary">{space.effectiveRole}</span>
         </p>
       </header>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <div className="sl-card">
           <div className="flex items-center gap-2 text-xs text-sl-muted">
-            <Users className="h-3.5 w-3.5 text-sl-accent" aria-hidden="true" />
-            <span>Aktive Teams</span>
+            <FolderTree className="h-3.5 w-3.5 text-sl-accent" aria-hidden="true" />
+            <span>Aktive Unter-Spaces</span>
           </div>
           <div className="mt-2 font-mono text-2xl font-semibold text-sl-heading tabular-nums">
-            {aktiveTeams.length}
+            {aktiveSubSpaces.length}
           </div>
         </div>
 
         <div className="sl-card">
           <div className="flex items-center gap-2 text-xs text-sl-muted">
             <Archive className="h-3.5 w-3.5 text-sl-subtle" aria-hidden="true" />
-            <span>Archivierte Teams</span>
+            <span>Archivierte Unter-Spaces</span>
           </div>
           <div className="mt-2 font-mono text-2xl font-semibold text-sl-heading tabular-nums">
-            {archivierteTeams.length}
+            {archivierteSubSpaces.length}
           </div>
         </div>
 
@@ -72,10 +73,10 @@ export function ClubAdminHost({
         </div>
       </div>
 
-      {/* Gemeinsamer Vereins-Speicherpool (#24 & BYO-Storage) */}
+      {/* Space-Speicherpool */}
       <div className="sl-panel space-y-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className="text-sm font-semibold text-sl-heading">Vereins-Speicherpool</h2>
+          <h2 className="text-sm font-semibold text-sl-heading">Space-Speicherpool</h2>
           <span className="font-mono text-xs text-sl-primary tabular-nums">
             {speicher.istByoNode
               ? `${formatiereBytes(speicher.usedBytes)} · Eigener Speicher (BYO)`
@@ -102,14 +103,16 @@ export function ClubAdminHost({
 
         <p className="text-xs text-sl-muted">
           {speicher.istByoNode
-            ? 'Dieser Verein nutzt einen eigenen BYO-Storage-Node. Das System-Pool-Limit greift nicht; optionale Team-Unterkontingente werden weiterhin durchgesetzt.'
-            : `Alle Teams dieses Vereins teilen sich diesen Pool. Ab ${speicher.softLimitPercent} % wird ein Warnbanner angezeigt; bei 100 % werden neue Uploads automatisch gestoppt, während Downloads und Lesefunktionen offen bleiben.`}
+            ? 'Dieser Space nutzt einen eigenen BYO-Storage-Node. Das System-Pool-Limit greift nicht.'
+            : space.storageMode === 'inherit_parent'
+              ? 'Dieser Space teilt sich den Speicherpool seines übergeordneten Spaces.'
+              : `Ab ${speicher.softLimitPercent} % wird ein Warnbanner angezeigt; bei 100 % werden neue Uploads automatisch gestoppt, während Downloads und Lesefunktionen offen bleiben.`}
         </p>
       </div>
 
-      {!hatClubAdminPlugins && (
+      {!hatSpaceAdminPlugins && (
         <div className="sl-panel text-xs leading-relaxed text-sl-muted">
-          Für die vollständige Verwaltung von Teams, Vereinsmitgliedern, Rollen, Gruppen und
+          Für die vollständige Verwaltung von Spaces, Unter-Spaces, Mitgliedern, Rollen, Tags und
           Einladungslinks installiere das System-Plugin{' '}
           <span className="font-mono text-sl-primary">SidelineOS-org-admin</span>.
         </div>

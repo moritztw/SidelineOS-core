@@ -6,8 +6,11 @@ import type {
   PluginCoreAdminScope,
   PluginCoreStorageDriversScope,
   PluginDbScope,
+  PluginGrantsScope,
+  PluginMetricsScope,
   PluginNotificationChannelInfo,
   PluginPermission,
+  PluginSearchResultItem,
   PluginSelfServiceStorageScope,
   PluginThemePreset,
   PrivilegiertePluginPermission,
@@ -16,11 +19,12 @@ import type {
 import type {
   ActiveScope,
   BenutzerKonto,
-  ClubKontext,
-  ClubRolle,
+  MemberSpaceSummary,
   PluginId,
-  TeamKontext,
-  TeamRolle,
+  PrincipalRef,
+  SpaceBreadcrumbEintrag,
+  SpaceKontext,
+  SpaceRolle,
 } from '../../shared/types.ts';
 import {
   erstellePluginDbScope,
@@ -31,39 +35,51 @@ import { hashEinladungsToken, type CoreRepository } from '../db/coreRepository.t
 import type { StorageBroker } from '../gateway/storageBroker.ts';
 import type { MinimalArchiveInstaller } from '../runtime/archiveInstaller.ts';
 import { hashPasswort } from '../security.ts';
+import type { AnalyticsService } from '../services/analyticsService.ts';
 
 export interface NotificationDispatcherBridge {
   dispatch(params: {
     sourcePluginId: string;
-    clubId?: string;
-    teamId?: string;
+    spaceId?: string;
     payload: NotificationPayload;
   }): Promise<NotificationDispatchErgebnis>;
-  listeKanaele(kontext?: { clubId?: string; teamId?: string }): Promise<PluginNotificationChannelInfo[]>;
+  listeKanaele(kontext?: { spaceId?: string }): Promise<PluginNotificationChannelInfo[]>;
 }
 
 export const THEME_PRESETS_HOOK_TIMEOUT_MS = 1500;
+export const SEARCH_ENTITIES_HOOK_TIMEOUT_MS = 800;
+export const SEARCH_ENTITIES_MAX_ITEMS_PER_PLUGIN = 10;
 
-function erstelleStatusFehler(status: number, message: string): Error & { status: number } {
-  const err = new Error(message) as Error & { status: number };
+function erstelleStatusFehler(
+  status: number,
+  message: string,
+  code?: string
+): Error & { status: number; code?: string } {
+  const err = new Error(message) as Error & { status: number; code?: string };
   err.status = status;
+  if (code) err.code = code;
   return err;
 }
 
 /**
- * Verwaltet registrierte Plugin-Backends (SDK v2.0) und erzwingt isolierte DB-, Storage-,
- * Notification- und privilegierte Core-Admin-Scopes (ohne direkten SQL-Zugriff auf `core.*`).
+ * Verwaltet registrierte Plugin-Backends (SDK v3.0) und erzwingt isolierte DB-, Storage-,
+ * Grants-, DSGVO-Metrics-, Notification- und privilegierte Core-Admin-Scopes
+ * (ohne direkten SQL-Zugriff auf `core.*`).
  */
 export class PluginBackendHost {
   private readonly plugins = new Map<PluginId, SidelineBackendPlugin>();
   private notificationBridge?: NotificationDispatcherBridge;
   private archiveInstaller?: MinimalArchiveInstaller;
+  private analyticsService?: AnalyticsService;
 
   constructor(
     private readonly db: CoreDatabaseClient,
     private readonly repo: CoreRepository,
-    private readonly storageBroker: StorageBroker
-  ) {}
+    private readonly storageBroker: StorageBroker,
+    analyticsService?: AnalyticsService
+  ) {
+    this.analyticsService = analyticsService;
+  }
 
   setzeNotificationBridge(bridge: NotificationDispatcherBridge): void {
     this.notificationBridge = bridge;
@@ -71,6 +87,10 @@ export class PluginBackendHost {
 
   setzeArchiveInstaller(installer: MinimalArchiveInstaller): void {
     this.archiveInstaller = installer;
+  }
+
+  setzeAnalyticsService(service: AnalyticsService): void {
+    this.analyticsService = service;
   }
 
   private erstelleStorageDriversScope(): PluginCoreStorageDriversScope {
@@ -86,7 +106,6 @@ export class PluginBackendHost {
     approvedCapabilities: PrivilegiertePluginPermission[] = []
   ): Promise<void> {
     const id = plugin.manifest.id;
-    // Vorherige Provider-/Driver-Registrierungen dieses Plugins bereinigen (wichtig bei Capability-Entzug)
     this.storageBroker.entferneProviderFuerPlugin(id);
     this.storageBroker.entferneDriverFuerPlugin(id);
 
@@ -152,10 +171,60 @@ export class PluginBackendHost {
     };
   }
 
+  private erstelleGrantsScope(params: {
+    pluginId: PluginId;
+    user: BenutzerKonto;
+    activeScope: ActiveScope;
+  }): PluginGrantsScope {
+    const ownerPrincipal: PrincipalRef =
+      params.activeScope.type === 'space'
+        ? `space:${params.activeScope.id}`
+        : `user:${params.user.uuid}`;
+
+    return {
+      grant: (input) =>
+        this.repo.speichereResourceGrant({
+          pluginId: params.pluginId,
+          resourceType: input.resourceType,
+          resourceId: input.resourceId,
+          ownerPrincipal,
+          granteePrincipal: input.grantee,
+          permission: input.permission ?? 'read',
+          grantedBy: params.user.uuid,
+          expiresAt: input.expiresAt ?? null,
+        }),
+      revoke: (input) =>
+        this.repo.entferneResourceGrant({
+          pluginId: params.pluginId,
+          resourceType: input.resourceType,
+          resourceId: input.resourceId,
+          granteePrincipal: input.grantee,
+        }),
+      listForResource: (resourceType, resourceId) =>
+        this.repo.listeGrantsFuerResource(params.pluginId, resourceType, resourceId),
+      listAccessibleForCurrentUser: async (resourceType) => {
+        const principals = await this.repo.ermittleAktivePrincipalsFuerUser(params.user.uuid);
+        return this.repo.listeZugaenglicheGrantsFuerPrincipals({
+          pluginId: params.pluginId,
+          principals,
+          resourceType,
+        });
+      },
+      canCurrentUserAccess: async (resourceType, resourceId, minPermission = 'read') => {
+        const principals = await this.repo.ermittleAktivePrincipalsFuerUser(params.user.uuid);
+        return this.repo.pruefeGrantZugriffFuerPrincipals({
+          pluginId: params.pluginId,
+          resourceType,
+          resourceId,
+          principals,
+          minPermission,
+        });
+      },
+    };
+  }
+
   /**
    * Ruft optional `listThemePresets` eines registrierten Plugins mit Permission `theme:presets` ab.
-   * Schützt öffentliche Endpunkte über einen harten Timeout-Guard (Standard 1.500 ms) und fällt
-   * bei Fehlern oder Zeitüberschreitung fehlertolerant auf `null` (→ `manifest.themes`) zurück.
    */
   async listeDynamischePluginThemes(
     pluginId: PluginId,
@@ -181,7 +250,6 @@ export class PluginBackendHost {
           db,
         })
       );
-      // Verhindert UnhandledRejection, falls der Hook erst nach Timeout ablehnt
       aufruf.catch(() => {});
 
       const ergebnis = await Promise.race([
@@ -198,13 +266,7 @@ export class PluginBackendHost {
         }),
       ]);
 
-      if (!Array.isArray(ergebnis)) {
-        console.warn(
-          `[SidelineOS-Core] listThemePresets() für Plugin "${pluginId}" lieferte kein Array – Fallback auf manifest.themes.`
-        );
-        return null;
-      }
-
+      if (!Array.isArray(ergebnis)) return null;
       return [...ergebnis];
     } catch (err) {
       console.warn(
@@ -217,16 +279,126 @@ export class PluginBackendHost {
     }
   }
 
+  /**
+   * Paralleler Fan-Out für die globale Suche (`⌘K` / `/api/v3/search`):
+   * Ruft `searchEntities()` aller aktiven Plugins mit hartem Timeout-Guard (Standard 800 ms)
+   * und max. 10 Treffern pro Plugin ab.
+   */
+  async sucheInPlugins(params: {
+    query: string;
+    user: BenutzerKonto;
+    activeScope: ActiveScope;
+    space: SpaceKontext | null;
+    memberSpaces: readonly MemberSpaceSummary[];
+    pluginIds?: readonly PluginId[];
+    timeoutMs?: number;
+  }): Promise<{
+    results: Array<PluginSearchResultItem & { pluginId: PluginId; pluginName: string }>;
+    timedOutPlugins: PluginId[];
+  }> {
+    const query = params.query.trim();
+    if (query.length < 2) {
+      return { results: [], timedOutPlugins: [] };
+    }
+
+    const effektiverTimeoutMs = Math.max(50, Math.floor(params.timeoutMs ?? SEARCH_ENTITIES_HOOK_TIMEOUT_MS));
+    const installierte = await this.repo.listeInstalliertePlugins();
+    const erlaubteIds = params.pluginIds ? new Set(params.pluginIds) : null;
+
+    const kandidaten = installierte
+      .filter((p) => p.enabledGlobally && (!erlaubteIds || erlaubteIds.has(p.pluginId)))
+      .map((p) => this.plugins.get(p.pluginId))
+      .filter(
+        (p): p is SidelineBackendPlugin =>
+          Boolean(p) && typeof p?.searchEntities === 'function'
+      );
+
+    const results: Array<PluginSearchResultItem & { pluginId: PluginId; pluginName: string }> = [];
+    const timedOutPlugins: PluginId[] = [];
+
+    await Promise.all(
+      kandidaten.map(async (plugin) => {
+        const pluginId = plugin.manifest.id;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let timedOut = false;
+        try {
+          const grants = plugin.manifest.permissions.includes('grants:manage')
+            ? this.erstelleGrantsScope({
+                pluginId,
+                user: params.user,
+                activeScope: params.activeScope,
+              })
+            : undefined;
+
+          const aufruf = Promise.resolve(
+            plugin.searchEntities!(query, {
+              pluginId,
+              manifest: plugin.manifest,
+              db: this.erstelleDbScope(pluginId),
+              user: params.user,
+              activeScope: params.activeScope,
+              space: params.space,
+              memberSpaces: params.memberSpaces,
+              ...(grants ? { grants } : {}),
+            })
+          );
+          aufruf.catch(() => {});
+
+          const treffer = await Promise.race([
+            aufruf,
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(() => {
+                timedOut = true;
+                reject(new Error(`searchEntities timeout (${effektiverTimeoutMs} ms)`));
+              }, effektiverTimeoutMs);
+              if (
+                typeof timer === 'object' &&
+                'unref' in timer &&
+                typeof timer.unref === 'function'
+              ) {
+                timer.unref();
+              }
+            }),
+          ]);
+
+          if (Array.isArray(treffer)) {
+            for (const item of treffer.slice(0, SEARCH_ENTITIES_MAX_ITEMS_PER_PLUGIN)) {
+              if (!item || typeof item.id !== 'string' || typeof item.title !== 'string') continue;
+              results.push({
+                ...item,
+                pluginId,
+                pluginName: plugin.manifest.name,
+              });
+            }
+          }
+        } catch (err) {
+          if (timedOut) {
+            timedOutPlugins.push(pluginId);
+          } else {
+            console.warn(
+              `[SidelineOS-Core] searchEntities() für Plugin "${pluginId}" fehlgeschlagen:`,
+              err instanceof Error ? err.message : String(err)
+            );
+          }
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      })
+    );
+
+    return { results, timedOutPlugins };
+  }
+
   erstelleKontext(params: {
     plugin: SidelineBackendPlugin;
     approvedCapabilities: PrivilegiertePluginPermission[];
     user: BenutzerKonto;
     activeScope?: ActiveScope;
-    club: ClubKontext | null;
-    team: TeamKontext | null;
-    clubRolle: ClubRolle | null;
-    effektiveTeamRolle: TeamRolle | null;
-    userGroups: string[];
+    space: SpaceKontext | null;
+    spaceBreadcrumbs?: SpaceBreadcrumbEintrag[];
+    effectiveRole: SpaceRolle | null;
+    userTags?: string[];
+    memberSpaces?: MemberSpaceSummary[];
   }): PluginBackendKontext {
     const permissions = new Set<PluginPermission>(params.plugin.manifest.permissions);
     const approved = new Set<PrivilegiertePluginPermission>(params.approvedCapabilities);
@@ -236,11 +408,9 @@ export class PluginBackendHost {
 
     const activeScope: ActiveScope =
       params.activeScope ??
-      (params.team
-        ? { type: 'team', id: params.team.id }
-        : params.club
-          ? { type: 'club', id: params.club.id }
-          : { type: 'user', id: params.user.uuid });
+      (params.space
+        ? { type: 'space', id: params.space.id }
+        : { type: 'user', id: params.user.uuid });
 
     const storage =
       activeScope.type === 'user' && permissions.has('storage:user-rw')
@@ -248,11 +418,9 @@ export class PluginBackendHost {
             user: params.user,
             manifest: params.plugin.manifest,
           })
-        : params.club &&
-            ((params.team && permissions.has('storage:team-rw')) || permissions.has('storage:club-rw'))
-          ? this.storageBroker.erstellePluginScope({
-              club: params.club,
-              team: params.team,
+        : params.space && permissions.has('storage:space-rw')
+          ? this.storageBroker.erstelleSpacePluginScope({
+              space: params.space,
               manifest: params.plugin.manifest,
             })
           : undefined;
@@ -263,34 +431,65 @@ export class PluginBackendHost {
             send: (payload: NotificationPayload) =>
               this.notificationBridge!.dispatch({
                 sourcePluginId: params.plugin.manifest.id,
-                clubId: params.club?.id,
-                teamId: params.team?.id,
+                spaceId: params.space?.id,
                 payload,
               }),
             listChannels: () =>
               this.notificationBridge!.listeKanaele({
-                clubId: params.club?.id,
-                teamId: params.team?.id,
+                spaceId: params.space?.id,
               }),
+          }
+        : undefined;
+
+    const grants = permissions.has('grants:manage')
+      ? this.erstelleGrantsScope({
+          pluginId: params.plugin.manifest.id,
+          user: params.user,
+          activeScope,
+        })
+      : undefined;
+
+    const metrics: PluginMetricsScope | undefined =
+      this.analyticsService && permissions.has('metrics:emit')
+        ? {
+            increment: async (metricKey: string, amount?: number) => {
+              const scopeKey =
+                activeScope.type === 'space' ? `space:${activeScope.id}` : 'global';
+              await this.analyticsService!.incrementMetric({
+                pluginId: params.plugin.manifest.id,
+                scopeKey,
+                metricKey,
+                actorUserUuid: params.user.uuid,
+                amount,
+              });
+            },
           }
         : undefined;
 
     const selfServiceStorage = this.erstelleSelfServiceStorageScope({
       user: params.user,
       activeScope,
-      club: params.club,
-      clubRolle: params.clubRolle,
+      space: params.space,
+      effectiveRole: params.effectiveRole,
       hasApproved,
     });
 
     const coreAdmin = this.erstelleCoreAdminScope({
       user: params.user,
-      club: params.club,
-      team: params.team,
-      clubRolle: params.clubRolle,
-      effektiveTeamRolle: params.effektiveTeamRolle,
+      space: params.space,
+      effectiveRole: params.effectiveRole,
       hasApproved,
     });
+
+    const isReadOnly =
+      params.space?.status === 'ARCHIVED' || params.space?.status === 'LOCKED';
+    const lockInfo =
+      params.space?.status === 'LOCKED' && params.space.lockOwnerNode
+        ? {
+            ownerNode: params.space.lockOwnerNode,
+            expiresAt: params.space.lockExpiresAt ?? null,
+          }
+        : null;
 
     return {
       pluginId: params.plugin.manifest.id,
@@ -299,16 +498,19 @@ export class PluginBackendHost {
       ...(storage ? { storage } : {}),
       ...(selfServiceStorage ? { selfServiceStorage } : {}),
       ...(notifications ? { notifications } : {}),
+      ...(grants ? { grants } : {}),
+      ...(metrics ? { metrics } : {}),
       ...(Object.keys(coreAdmin).length > 0 ? { coreAdmin } : {}),
       user: params.user,
       locale: params.user.preferredLocale ?? 'de',
       activeScope,
-      club: params.club,
-      team: params.team,
-      isReadOnly: params.team?.status === 'ARCHIVED',
-      clubRolle: params.clubRolle,
-      effektiveTeamRolle: params.effektiveTeamRolle,
-      userGroups: [...params.userGroups],
+      space: params.space,
+      spaceBreadcrumbs: [...(params.spaceBreadcrumbs ?? [])],
+      effectiveRole: params.effectiveRole,
+      isReadOnly,
+      lockInfo,
+      userTags: [...(params.userTags ?? [])],
+      memberSpaces: [...(params.memberSpaces ?? [])],
       hasPermission(permission: PluginPermission): boolean {
         return permissions.has(permission);
       },
@@ -319,8 +521,8 @@ export class PluginBackendHost {
   private erstelleSelfServiceStorageScope(params: {
     user: BenutzerKonto;
     activeScope: ActiveScope;
-    club: ClubKontext | null;
-    clubRolle: ClubRolle | null;
+    space: SpaceKontext | null;
+    effectiveRole: SpaceRolle | null;
     hasApproved: (cap: PrivilegiertePluginPermission) => boolean;
   }): PluginSelfServiceStorageScope | undefined {
     if (!params.hasApproved('storage:provider')) return undefined;
@@ -356,16 +558,16 @@ export class PluginBackendHost {
     }
 
     if (
-      params.activeScope.type === 'club' &&
-      params.club &&
-      (params.clubRolle === 'CLUB_ADMIN' || params.user.istSysadmin)
+      params.activeScope.type === 'space' &&
+      params.space &&
+      (params.effectiveRole === 'SPACE_ADMIN' || params.user.istSysadmin)
     ) {
-      const clubId = params.club.id;
-      const ownerScope = `club:${clubId}` as const;
+      const spaceId = params.space.id;
+      const ownerScope = `space:${spaceId}` as const;
       return {
         ownerScope,
         getOwnStorageStatus: async () => {
-          const aktuell = await this.repo.findeClubNachId(clubId);
+          const aktuell = await this.repo.findeSpaceNachId(spaceId);
           if (!aktuell) return null;
           const istByoNode = await this.storageBroker.istNodeByoFuerScope(
             aktuell.speicher.nodeId,
@@ -378,7 +580,7 @@ export class PluginBackendHost {
             nodeId,
             erlaubterOwnerScope: ownerScope,
           });
-          const aktualisiert = await this.repo.setzeClubStorageNode(clubId, nodeId);
+          const aktualisiert = await this.repo.setzeSpaceStorageNode(spaceId, nodeId);
           if (!aktualisiert) return null;
           const istByoNode = await this.storageBroker.istNodeByoFuerScope(
             aktualisiert.nodeId,
@@ -394,225 +596,256 @@ export class PluginBackendHost {
 
   private erstelleCoreAdminScope(params: {
     user: BenutzerKonto;
-    club: ClubKontext | null;
-    team: TeamKontext | null;
-    clubRolle: ClubRolle | null;
-    effektiveTeamRolle: TeamRolle | null;
+    space: SpaceKontext | null;
+    effectiveRole: SpaceRolle | null;
     hasApproved: (cap: PrivilegiertePluginPermission) => boolean;
   }): PluginCoreAdminScope {
     const scope: PluginCoreAdminScope = {};
     const istSysadmin = params.user.istSysadmin;
-    const istClubAdmin = params.clubRolle === 'CLUB_ADMIN';
-    const istTeamAdmin = params.effektiveTeamRolle === 'TEAM_ADMIN';
+    const istAktuellerSpaceAdmin = params.effectiveRole === 'SPACE_ADMIN';
 
-    if (params.hasApproved('core:org-manage') && (istSysadmin || istClubAdmin || istTeamAdmin)) {
+    const pruefeSpaceAdminRecht = async (spaceId: string): Promise<boolean> => {
+      if (istSysadmin) return true;
+      const ber = await this.repo.ermittleEffektiveSpaceBerechtigung(params.user.uuid, spaceId);
+      return ber?.effektiveRolle === 'SPACE_ADMIN';
+    };
+
+    if (params.hasApproved('core:org-manage') && (istSysadmin || istAktuellerSpaceAdmin)) {
       scope.org = {
-        listClubs: () =>
-          istSysadmin
-            ? this.repo.listeClubs()
-            : params.club
-              ? Promise.resolve([params.club])
-              : Promise.resolve([]),
-        createClub: (input) => {
-          if (!istSysadmin) throw new Error('Nur Sysadmins dürfen neue Vereine anlegen.');
-          return this.repo.erstelleClub(input);
-        },
-        updateClub: (clubId, patch) => {
-          if (!istSysadmin && !(istClubAdmin && params.club?.id === clubId)) {
-            throw new Error('Keine Berechtigung zur Bearbeitung dieses Vereins.');
+        listSpaces: async (opt) => {
+          if (istSysadmin) {
+            return this.repo.listeSpaces(opt);
           }
-          return this.repo.aktualisiereClub(clubId, patch);
+          const alle = await this.repo.listeSpaces(opt);
+          const benutzerSpaces = await this.repo.ladeBenutzerSpaces(params.user.uuid);
+          const erreichbar = new Set(benutzerSpaces.spaces.map((s) => s.id));
+          return alle.filter((s) => erreichbar.has(s.id));
         },
-        listTeams: (clubId, opt) => {
-          if (!istSysadmin && params.club?.id !== clubId) {
-            throw new Error('Kein Zugriff auf Teams eines fremden Vereins.');
+        getSpace: async (spaceId) => {
+          const ziel = await this.repo.findeSpaceNachId(spaceId);
+          if (!ziel) return null;
+          if (!istSysadmin) {
+            const ber = await this.repo.ermittleEffektiveSpaceBerechtigung(
+              params.user.uuid,
+              spaceId
+            );
+            if (!ber?.effektiveRolle) {
+              throw erstelleStatusFehler(403, 'Kein Zugriff auf diesen Space.');
+            }
           }
-          return this.repo.listeTeamsNachClub(clubId, opt);
+          return ziel;
         },
-        createTeam: (input) => {
-          if (!istSysadmin && !(istClubAdmin && params.club?.id === input.clubId)) {
-            throw new Error('Nur Vereinsadmins dürfen Teams anlegen.');
+        getSpaceBreadcrumbs: async (spaceId) => {
+          if (!istSysadmin) {
+            const ber = await this.repo.ermittleEffektiveSpaceBerechtigung(
+              params.user.uuid,
+              spaceId
+            );
+            if (!ber?.effektiveRolle) {
+              throw erstelleStatusFehler(403, 'Kein Zugriff auf diesen Space.');
+            }
           }
-          return this.repo.erstelleTeam(input);
+          return this.repo.holeSpaceBreadcrumbs(spaceId);
         },
-        updateTeam: async (teamId, patch) => {
-          const team = await this.repo.findeTeamNachId(teamId);
-          if (!team) return null;
-          if (!istSysadmin && !(istClubAdmin && params.club?.id === team.clubId) && !istTeamAdmin) {
-            throw new Error('Keine Berechtigung für dieses Team.');
+        createSpace: async (input) => {
+          if (input.parentSpaceId) {
+            const darf = await pruefeSpaceAdminRecht(input.parentSpaceId);
+            if (!darf) {
+              throw erstelleStatusFehler(
+                403,
+                'Nur Space-Admins des übergeordneten Spaces dürfen Unter-Spaces anlegen.'
+              );
+            }
           }
-          return this.repo.aktualisiereTeam(teamId, patch);
-        },
-        setTeamStatus: async (teamId, status) => {
-          const team = await this.repo.findeTeamNachId(teamId);
-          if (!team) return null;
-          if (!istSysadmin && !(istClubAdmin && params.club?.id === team.clubId)) {
-            throw new Error('Nur Vereinsadmins dürfen Teams archivieren oder reaktivieren.');
+          const erstellt = await this.repo.erstelleSpace(input);
+          if (!istSysadmin || input.parentSpaceId) {
+            await this.repo.speichereSpaceMitgliedschaft({
+              userUuid: params.user.uuid,
+              spaceId: erstellt.id,
+              rolle: 'SPACE_ADMIN',
+              status: 'ACTIVE',
+            });
           }
-          return this.repo.setzeTeamStatus(teamId, status);
+          return erstellt;
         },
-        listClubMembers: (clubId) => {
-          if (!istSysadmin && !(istClubAdmin && params.club?.id === clubId)) {
-            throw new Error('Keine Berechtigung für die Vereins-Mitgliederliste.');
+        updateSpace: async (spaceId, patch) => {
+          if (!(await pruefeSpaceAdminRecht(spaceId))) {
+            throw erstelleStatusFehler(403, 'Keine Berechtigung zur Bearbeitung dieses Spaces.');
           }
-          return this.repo.listeClubMitglieder(clubId);
-        },
-        upsertClubMembership: async (input) => {
-          if (!istSysadmin && !(istClubAdmin && params.club?.id === input.clubId)) {
+          const aktuell = await this.repo.findeSpaceNachId(spaceId);
+          if (!aktuell) return null;
+          if (aktuell.status === 'LOCKED') {
             throw erstelleStatusFehler(
-              403,
-              'Nur Vereinsadmins dürfen Vereins-Mitgliedschaften ändern.'
+              423,
+              'Dieser Space ist derzeit gesperrt (Checkout-Lock).',
+              'SPACE_LOCKED'
             );
           }
+          return this.repo.aktualisiereSpace(spaceId, patch);
+        },
+        setSpaceStatus: async (spaceId, status) => {
+          if (!(await pruefeSpaceAdminRecht(spaceId))) {
+            throw erstelleStatusFehler(
+              403,
+              'Nur Space-Admins dürfen diesen Space archivieren oder reaktivieren.'
+            );
+          }
+          const aktuell = await this.repo.findeSpaceNachId(spaceId);
+          if (!aktuell) return null;
+          if (aktuell.status === 'LOCKED') {
+            throw erstelleStatusFehler(
+              423,
+              'Ein gesperrter Space muss zuerst entsperrt werden.',
+              'SPACE_LOCKED'
+            );
+          }
+          return this.repo.setzeSpaceStatus(spaceId, status);
+        },
+        listSpaceMembers: async (spaceId) => {
+          if (!(await pruefeSpaceAdminRecht(spaceId))) {
+            throw erstelleStatusFehler(403, 'Keine Berechtigung für die Space-Mitgliederliste.');
+          }
+          return this.repo.listeSpaceMitglieder(spaceId);
+        },
+        upsertSpaceMembership: async (input) => {
+          if (!(await pruefeSpaceAdminRecht(input.spaceId))) {
+            throw erstelleStatusFehler(
+              403,
+              'Nur Space-Admins dürfen Mitgliedschaften dieses Spaces ändern.'
+            );
+          }
+          const space = await this.repo.findeSpaceNachId(input.spaceId);
+          if (!space) throw erstelleStatusFehler(404, 'Space nicht gefunden.');
+          if (space.status === 'ARCHIVED') {
+            throw erstelleStatusFehler(
+              409,
+              'Archivierte Spaces sind schreibgeschützt.',
+              'SPACE_ARCHIVED'
+            );
+          }
+          if (space.status === 'LOCKED') {
+            throw erstelleStatusFehler(
+              423,
+              'Dieser Space ist derzeit gesperrt (Checkout-Lock).',
+              'SPACE_LOCKED'
+            );
+          }
+
           const zielStatus = input.status ?? 'ACTIVE';
-          if (!istSysadmin && (input.rolle !== 'CLUB_ADMIN' || zielStatus !== 'ACTIVE')) {
-            const aktuell = await this.repo.findeClubMitgliedschaft(input.userUuid, input.clubId);
-            if (aktuell?.rolle === 'CLUB_ADMIN' && aktuell.status === 'ACTIVE') {
-              const mitglieder = await this.repo.listeClubMitglieder(input.clubId);
+          if (!istSysadmin && (input.rolle !== 'SPACE_ADMIN' || zielStatus !== 'ACTIVE')) {
+            const aktuell = await this.repo.findeSpaceMitgliedschaft(input.userUuid, input.spaceId);
+            if (aktuell?.rolle === 'SPACE_ADMIN' && aktuell.status === 'ACTIVE') {
+              const mitglieder = await this.repo.listeSpaceMitglieder(input.spaceId);
               const andereAktiveAdmins = mitglieder.filter(
                 (m) =>
                   m.userUuid !== input.userUuid &&
-                  m.rolle === 'CLUB_ADMIN' &&
+                  m.rolle === 'SPACE_ADMIN' &&
                   m.status === 'ACTIVE'
               );
               if (andereAktiveAdmins.length === 0) {
                 throw erstelleStatusFehler(
                   409,
-                  'Der letzte aktive Vereinsadmin darf nicht herabgestuft oder gesperrt werden.'
+                  'Der letzte aktive Space-Admin darf nicht herabgestuft oder gesperrt werden.'
                 );
               }
             }
           }
-          return this.repo.speichereClubMitgliedschaft(input);
+          return this.repo.speichereSpaceMitgliedschaft(input);
         },
-        removeClubMembership: async (clubId, userUuid) => {
-          if (!istSysadmin && !(istClubAdmin && params.club?.id === clubId)) {
+        removeSpaceMembership: async (spaceId, userUuid) => {
+          if (!(await pruefeSpaceAdminRecht(spaceId))) {
             throw erstelleStatusFehler(
               403,
-              'Nur Vereinsadmins dürfen Mitglieder aus diesem Verein entfernen.'
+              'Nur Space-Admins dürfen Mitglieder aus diesem Space entfernen.'
+            );
+          }
+          const space = await this.repo.findeSpaceNachId(spaceId);
+          if (!space) return false;
+          if (space.status === 'ARCHIVED') {
+            throw erstelleStatusFehler(
+              409,
+              'Dieser Space ist archiviert. Mitgliedschaften können im Lesemodus nicht entfernt werden.',
+              'SPACE_ARCHIVED'
+            );
+          }
+          if (space.status === 'LOCKED') {
+            throw erstelleStatusFehler(
+              423,
+              'Dieser Space ist derzeit gesperrt (Checkout-Lock).',
+              'SPACE_LOCKED'
             );
           }
           if (!istSysadmin) {
-            const aktuell = await this.repo.findeClubMitgliedschaft(userUuid, clubId);
-            if (aktuell?.rolle === 'CLUB_ADMIN' && aktuell.status === 'ACTIVE') {
-              const mitglieder = await this.repo.listeClubMitglieder(clubId);
+            const aktuell = await this.repo.findeSpaceMitgliedschaft(userUuid, spaceId);
+            if (aktuell?.rolle === 'SPACE_ADMIN' && aktuell.status === 'ACTIVE') {
+              const mitglieder = await this.repo.listeSpaceMitglieder(spaceId);
               const andereAktiveAdmins = mitglieder.filter(
-                (m) => m.userUuid !== userUuid && m.rolle === 'CLUB_ADMIN' && m.status === 'ACTIVE'
+                (m) =>
+                  m.userUuid !== userUuid &&
+                  m.rolle === 'SPACE_ADMIN' &&
+                  m.status === 'ACTIVE'
               );
               if (andereAktiveAdmins.length === 0) {
                 throw erstelleStatusFehler(
                   409,
-                  'Der letzte aktive Vereinsadmin kann nicht aus dem Verein entfernt werden.'
+                  'Der letzte aktive Space-Admin kann nicht aus diesem Space entfernt werden.'
                 );
               }
             }
           }
-          return this.repo.entferneClubMitgliedschaft(clubId, userUuid);
-        },
-        listTeamMembers: async (teamId) => {
-          const team = await this.repo.findeTeamNachId(teamId);
-          if (!team) return [];
-          if (!istSysadmin && params.club?.id !== team.clubId) {
-            throw erstelleStatusFehler(403, 'Kein Zugriff auf dieses Team.');
-          }
-          return this.repo.listeTeamMitglieder(teamId);
-        },
-        upsertTeamMembership: async (input) => {
-          const team = await this.repo.findeTeamNachId(input.teamId);
-          if (!team) throw erstelleStatusFehler(404, 'Team nicht gefunden.');
-          if (!istSysadmin && params.club?.id !== team.clubId) {
-            throw erstelleStatusFehler(403, 'Kein Zugriff auf dieses Team.');
-          }
-          return this.repo.speichereTeamMitgliedschaft(input);
-        },
-        removeTeamMembership: async (teamId, userUuid) => {
-          const team = await this.repo.findeTeamNachId(teamId);
-          if (!team) return false;
-          if (!istSysadmin) {
-            const istClubAdminDesTeams = istClubAdmin && params.club?.id === team.clubId;
-            const berechtigung = istClubAdminDesTeams
-              ? null
-              : await this.repo.ermittleEffektiveTeamBerechtigung(params.user.uuid, teamId);
-            const istTeamAdminDesTeams = berechtigung?.effektiveTeamRolle === 'TEAM_ADMIN';
-            if (!istClubAdminDesTeams && !istTeamAdminDesTeams) {
-              throw erstelleStatusFehler(
-                403,
-                'Nur Vereinsadmins oder Teamadmins dieses Teams dürfen Team-Mitgliedschaften entfernen.'
-              );
-            }
-          }
-          if (team.status === 'ARCHIVED') {
-            throw erstelleStatusFehler(
-              409,
-              'Dieses Team ist archiviert. Team-Mitgliedschaften können im Lesemodus nicht entfernt werden.'
-            );
-          }
-          return this.repo.entferneTeamMitgliedschaft(teamId, userUuid);
+          return this.repo.entferneSpaceMitgliedschaft(spaceId, userUuid, {
+            cascadeDescendants: true,
+          });
         },
         createInvitation: async (input) => {
-          if (!istSysadmin && params.club?.id !== input.clubId) {
-            throw new Error('Einladungen dürfen nur für den eigenen Verein erstellt werden.');
+          if (!(await pruefeSpaceAdminRecht(input.spaceId))) {
+            throw erstelleStatusFehler(
+              403,
+              'Einladungen dürfen nur für Spaces mit Space-Admin-Berechtigung erstellt werden.'
+            );
           }
           return this.repo.erstelleEinladung(input);
         },
-        listInvitations: (clubId) => {
-          if (!istSysadmin && params.club?.id !== clubId) {
-            throw new Error('Kein Zugriff auf Einladungen dieses Vereins.');
+        listInvitations: async (spaceId) => {
+          if (!(await pruefeSpaceAdminRecht(spaceId))) {
+            throw erstelleStatusFehler(403, 'Kein Zugriff auf Einladungen dieses Spaces.');
           }
-          return this.repo.listeEinladungenNachClub(clubId);
+          return this.repo.listeEinladungenNachSpace(spaceId);
         },
         revokeInvitation: (invitationId) => this.repo.deaktiviereEinladung(invitationId),
         listAvailableModules: async () =>
           (await this.repo.listeInstalliertePlugins())
-            .filter(
-              (p) => p.enabledGlobally && p.manifest.navigation.surface === 'app'
-            )
+            .filter((p) => p.enabledGlobally && p.manifest.navigation.surface === 'app')
             .map((p) => ({
               pluginId: p.pluginId,
               version: p.version,
               manifest: p.manifest,
             })),
         listScopeModules: async (scopeTyp, scopeId) => {
-          if (scopeTyp !== 'club' && scopeTyp !== 'team') {
-            throw erstelleStatusFehler(400, 'Ungültiger Scope-Typ (erlaubt: "club" oder "team").');
+          if (scopeTyp !== 'space') {
+            throw erstelleStatusFehler(400, 'Ungültiger Scope-Typ (erlaubt: "space").');
           }
-          if (scopeTyp === 'club') {
-            if (!istSysadmin && !(istClubAdmin && params.club?.id === scopeId)) {
-              throw erstelleStatusFehler(403, 'Kein Zugriff auf Module dieses Vereins.');
-            }
-          } else {
-            const team = await this.repo.findeTeamNachId(scopeId);
-            const darfTeamSehen =
-              istSysadmin ||
-              (istClubAdmin && team !== null && params.club?.id === team.clubId) ||
-              (istTeamAdmin && team !== null && params.team?.id === team.id);
-            if (!team || !darfTeamSehen) {
-              throw erstelleStatusFehler(403, 'Kein Zugriff auf Module eines fremden Teams.');
+          if (!istSysadmin) {
+            const ber = await this.repo.ermittleEffektiveSpaceBerechtigung(
+              params.user.uuid,
+              scopeId
+            );
+            if (!ber?.effektiveRolle) {
+              throw erstelleStatusFehler(403, 'Kein Zugriff auf Module dieses Spaces.');
             }
           }
-          return this.repo.listeAktiveScopeModule(scopeTyp, scopeId);
+          return this.repo.listeAktiveScopeModule('space', scopeId);
         },
         setScopeModuleEnabled: async (scopeTyp, scopeId, pluginId, enabled) => {
-          if (!istSysadmin && !istClubAdmin) {
+          if (scopeTyp !== 'space') {
+            throw erstelleStatusFehler(400, 'Ungültiger Scope-Typ (erlaubt: "space").');
+          }
+          if (!(await pruefeSpaceAdminRecht(scopeId))) {
             throw erstelleStatusFehler(
               403,
-              'Nur Vereinsadmins dürfen Module für Verein oder Teams freischalten.'
+              'Nur Space-Admins dürfen Module für diesen Space freischalten.'
             );
           }
-          if (scopeTyp !== 'club' && scopeTyp !== 'team') {
-            throw erstelleStatusFehler(400, 'Ungültiger Scope-Typ (erlaubt: "club" oder "team").');
-          }
-          if (scopeTyp === 'club') {
-            if (!istSysadmin && params.club?.id !== scopeId) {
-              throw erstelleStatusFehler(403, 'Kein Zugriff auf Module eines fremden Vereins.');
-            }
-          } else {
-            const team = await this.repo.findeTeamNachId(scopeId);
-            if (!team || (!istSysadmin && params.club?.id !== team.clubId)) {
-              throw erstelleStatusFehler(403, 'Kein Zugriff auf Module eines fremden Teams.');
-            }
-          }
-
           const plugin = await this.repo.findePlugin(pluginId);
           if (!plugin || !plugin.enabledGlobally) {
             throw erstelleStatusFehler(
@@ -623,17 +856,16 @@ export class PluginBackendHost {
           if (plugin.manifest.navigation.surface !== 'app') {
             throw erstelleStatusFehler(
               403,
-              `Nur Fachmodule (surface: "app") können pro Verein oder Team geschaltet werden.`
+              'Nur Fachmodule (surface: "app") können pro Space geschaltet werden.'
             );
           }
-          if (!plugin.manifest.navigation.scopes.includes(scopeTyp)) {
+          if (!plugin.manifest.navigation.scopes.includes('space')) {
             throw erstelleStatusFehler(
               400,
-              `Modul "${pluginId}" unterstützt den Scope "${scopeTyp}" nicht.`
+              `Modul "${pluginId}" unterstützt den Scope "space" nicht.`
             );
           }
-
-          await this.repo.setzeScopeModulAktiv(scopeTyp, scopeId, pluginId, Boolean(enabled));
+          await this.repo.setzeScopeModulAktiv('space', scopeId, pluginId, Boolean(enabled));
         },
       };
     }
@@ -676,9 +908,7 @@ export class PluginBackendHost {
         },
         createPasswordResetToken: async (uuid, expiresInHours = 24) => {
           const ziel = await this.repo.findeBenutzerNachUuid(uuid);
-          if (!ziel) {
-            throw erstelleStatusFehler(404, 'Benutzer nicht gefunden.');
-          }
+          if (!ziel) throw erstelleStatusFehler(404, 'Benutzer nicht gefunden.');
           const stunden = Math.max(1, Math.min(168, Math.floor(expiresInHours)));
           const token = crypto.randomBytes(24).toString('base64url');
           const gueltigBis = new Date(Date.now() + stunden * 3600 * 1000).toISOString();
@@ -728,7 +958,9 @@ export class PluginBackendHost {
             lastError: p.lastError,
           })),
         setEnabledGlobally: async (pluginId, enabled) => {
-          const upd = await this.repo.aktualisierePluginStatus(pluginId, { enabledGlobally: enabled });
+          const upd = await this.repo.aktualisierePluginStatus(pluginId, {
+            enabledGlobally: enabled,
+          });
           return Boolean(upd);
         },
         setScopeModuleEnabled: (scopeTyp, scopeId, pluginId, enabled) =>
@@ -763,38 +995,70 @@ export class PluginBackendHost {
       };
     }
 
-    // #21, #24, #31 & Handshake 2.5: Quota-API für Vereine, Teams und persönliche Benutzer-Speicherpools
     if (params.hasApproved('core:storage-quota-manage')) {
       scope.storageQuota = {
-        getClubStorage: async (clubId) => {
-          if (!istSysadmin && !(istClubAdmin && params.club?.id === clubId)) {
-            throw erstelleStatusFehler(403, 'Kein Zugriff auf Speicherdaten eines fremden Vereins.');
+        getSpaceStorage: async (spaceId) => {
+          if (!(await pruefeSpaceAdminRecht(spaceId))) {
+            throw erstelleStatusFehler(403, 'Kein Zugriff auf Speicherdaten dieses Spaces.');
           }
-          const speicher = (await this.repo.findeClubNachId(clubId))?.speicher;
+          const speicher = (await this.repo.findeSpaceNachId(spaceId))?.speicher;
           if (!speicher) return null;
           const istByoNode = await this.storageBroker.istNodeByoFuerScope(
             speicher.nodeId,
-            `club:${clubId}`
+            `space:${spaceId}`
           );
           return { ...speicher, istByoNode };
         },
-        setClubQuota: (clubId, q) => {
-          if (!istSysadmin) {
-            throw erstelleStatusFehler(403, 'Nur Sysadmins/System-Plugins dürfen Quotas ändern.');
+        setSpaceQuota: async (spaceId, q) => {
+          const ziel = await this.repo.findeSpaceNachId(spaceId);
+          if (!ziel) return null;
+          if (ziel.parentSpaceId) {
+            if (!(await pruefeSpaceAdminRecht(ziel.parentSpaceId))) {
+              throw erstelleStatusFehler(
+                403,
+                'Nur Sysadmins oder Admins des übergeordneten Spaces dürfen Unterkontingente ändern.'
+              );
+            }
+          } else if (!istSysadmin) {
+            throw erstelleStatusFehler(
+              403,
+              'Nur Sysadmins dürfen Root-Space-Speicherquoten ändern.'
+            );
           }
-          return this.repo.setzeClubSpeicherQuota(clubId, q);
+          return this.repo.setzeSpaceSpeicherQuota(spaceId, q);
         },
-        reconcileClubUsage: (clubId, exactUsedBytes) => {
+        reconcileSpaceUsage: async (spaceId, exactUsedBytes) => {
           if (!istSysadmin) {
             throw erstelleStatusFehler(
               403,
-              'Nur Sysadmins/Storage-Provider dürfen den Verbrauch abgleichen.'
+              'Nur Sysadmins/Storage-Provider dürfen den Speicherverbrauch abgleichen.'
             );
           }
-          return this.repo.setzeExaktenClubSpeicherVerbrauch(clubId, exactUsedBytes);
+          return this.repo.setzeExaktenSpaceSpeicherVerbrauch(spaceId, exactUsedBytes);
+        },
+        listChildSpaceStorages: async (parentSpaceId) => {
+          if (!(await pruefeSpaceAdminRecht(parentSpaceId))) {
+            throw erstelleStatusFehler(
+              403,
+              'Keine Berechtigung für die Unter-Space-Speicherübersicht.'
+            );
+          }
+          const kinder = await this.repo.listeKindSpaces(parentSpaceId, { includeArchived: true });
+          return kinder.map((s) => ({
+            spaceId: s.id,
+            parentSpaceId: s.parentSpaceId,
+            rootSpaceId: s.rootSpaceId,
+            depth: s.depth,
+            slug: s.slug,
+            name: s.name,
+            kind: s.kind,
+            status: s.status,
+            storageMode: s.storageMode,
+            speicher: s.speicher,
+          }));
         },
         getDefaultQuota: () => this.repo.holeStandardSpeicherQuota(),
-        setDefaultQuota: (defaultCfg) => {
+        setDefaultQuota: async (defaultCfg) => {
           if (!istSysadmin) {
             throw erstelleStatusFehler(
               403,
@@ -802,58 +1066,6 @@ export class PluginBackendHost {
             );
           }
           return this.repo.speichereStandardSpeicherQuota(defaultCfg);
-        },
-        listTeamStorages: async (clubId) => {
-          if (!istSysadmin && !(istClubAdmin && params.club?.id === clubId)) {
-            throw erstelleStatusFehler(
-              403,
-              'Nur Sysadmins oder Vereinsadmins dieses Vereins dürfen Team-Speicherübersichten lesen.'
-            );
-          }
-          const teams = await this.repo.listeTeamsNachClub(clubId, { includeArchived: true });
-          return teams.map((t) => ({
-            teamId: t.id,
-            clubId: t.clubId,
-            slug: t.slug,
-            name: t.name,
-            status: t.status,
-            speicher: t.speicher ?? {
-              quotaBytes: null,
-              usedBytes: 0,
-              softLimitPercent: 90,
-              auslastungProzent: null,
-              softLimitErreicht: false,
-              hardLimitErreicht: false,
-            },
-          }));
-        },
-        getTeamStorage: async (teamId) => {
-          const team = await this.repo.findeTeamNachId(teamId);
-          if (!team) return null;
-          if (!istSysadmin && !(istClubAdmin && params.club?.id === team.clubId)) {
-            throw erstelleStatusFehler(403, 'Kein Zugriff auf Speicherdaten dieses Teams.');
-          }
-          return team.speicher ?? null;
-        },
-        setTeamQuota: async (teamId, q) => {
-          const team = await this.repo.findeTeamNachId(teamId);
-          if (!team) return null;
-          if (!istSysadmin && !(istClubAdmin && params.club?.id === team.clubId)) {
-            throw erstelleStatusFehler(
-              403,
-              'Nur Sysadmins oder Vereinsadmins dieses Vereins dürfen Team-Unterkontingente ändern.'
-            );
-          }
-          return this.repo.setzeTeamSpeicherQuota(teamId, q);
-        },
-        reconcileTeamUsage: async (teamId, exactUsedBytes) => {
-          if (!istSysadmin) {
-            throw erstelleStatusFehler(
-              403,
-              'Nur Sysadmins/Storage-Provider dürfen den Team-Speicherverbrauch abgleichen.'
-            );
-          }
-          return this.repo.setzeExaktenTeamSpeicherVerbrauch(teamId, exactUsedBytes);
         },
         listUserStorages: async () => {
           if (!istSysadmin) {
@@ -896,7 +1108,7 @@ export class PluginBackendHost {
           }
           return this.repo.setzeUserSpeicherQuota(userUuid, q);
         },
-        reconcileUserUsage: (userUuid, exactUsedBytes) => {
+        reconcileUserUsage: async (userUuid, exactUsedBytes) => {
           if (!istSysadmin) {
             throw erstelleStatusFehler(
               403,
@@ -906,30 +1118,80 @@ export class PluginBackendHost {
           return this.repo.setzeExaktenUserSpeicherVerbrauch(userUuid, exactUsedBytes);
         },
         getDefaultUserQuota: () => this.repo.holeStandardUserSpeicherQuota(),
-        setDefaultUserQuota: (defaultCfg) => {
+        setDefaultUserQuota: async (defaultCfg) => {
           if (!istSysadmin) {
-            throw erstelleStatusFehler(403, 'Nur Sysadmins dürfen die Benutzer-Standard-Quota ändern.');
+            throw erstelleStatusFehler(
+              403,
+              'Nur Sysadmins dürfen die Benutzer-Standard-Quota ändern.'
+            );
           }
           return this.repo.speichereStandardUserSpeicherQuota(defaultCfg);
         },
       };
     }
 
-    // #22 & #31: Multi-Node-Storage-Zuweisung für Vereine und Benutzer
     if (params.hasApproved('core:storage-nodes-manage') && istSysadmin) {
       scope.storageNodes = {
-        getClubNode: async (clubId) =>
-          (await this.repo.findeClubNachId(clubId))?.speicher.nodeId ?? null,
-        assignClubNode: (clubId, nodeId) => this.repo.setzeClubStorageNode(clubId, nodeId),
+        getSpaceNode: async (spaceId) =>
+          (await this.repo.findeSpaceNachId(spaceId))?.speicher.nodeId ?? null,
+        assignSpaceNode: (spaceId, nodeId) => this.repo.setzeSpaceStorageNode(spaceId, nodeId),
         getUserNode: async (userUuid) =>
           (await this.repo.findeBenutzerNachUuid(userUuid))?.konto.speicher?.nodeId ?? null,
         assignUserNode: (userUuid, nodeId) => this.repo.setzeUserStorageNode(userUuid, nodeId),
       };
     }
 
-    // Multi-Driver-Registry ausschließlich für freigegebene `storage:provider`-Plugins
     if (params.hasApproved('storage:provider')) {
       scope.storageDrivers = this.erstelleStorageDriversScope();
+    }
+
+    if (
+      this.analyticsService &&
+      params.hasApproved('core:analytics-read') &&
+      (istSysadmin || istAktuellerSpaceAdmin)
+    ) {
+      scope.analytics = {
+        isEnabled: () => this.analyticsService!.isEnabled(),
+        queryRollups: async (queryParams) => {
+          if (istSysadmin) {
+            return this.analyticsService!.queryRollups(queryParams);
+          }
+          const angefragterScope = queryParams.scopeKey?.trim();
+          const erlaubterSpaceId = angefragterScope?.startsWith('space:')
+            ? angefragterScope.slice('space:'.length)
+            : params.space?.id;
+          if (!erlaubterSpaceId || !(await pruefeSpaceAdminRecht(erlaubterSpaceId))) {
+            throw erstelleStatusFehler(
+              403,
+              'Space-Admins dürfen nur k-anonymisierte Rollups ihrer eigenen Spaces lesen.'
+            );
+          }
+          return this.analyticsService!.queryRollups({
+            ...queryParams,
+            scopeKey: `space:${erlaubterSpaceId}`,
+          });
+        },
+      };
+    }
+
+    if (params.hasApproved('core:space-lock') && (istSysadmin || istAktuellerSpaceAdmin)) {
+      scope.spaceLock = {
+        lockSpace: async (spaceId, lockParams) => {
+          if (!(await pruefeSpaceAdminRecht(spaceId))) {
+            throw erstelleStatusFehler(403, 'Keine Berechtigung zum Sperren dieses Spaces.');
+          }
+          return this.repo.sperreSpaceFuerCheckout(spaceId, lockParams);
+        },
+        unlockSpace: async (spaceId, ownerNode) => {
+          if (!(await pruefeSpaceAdminRecht(spaceId))) {
+            throw erstelleStatusFehler(403, 'Keine Berechtigung zum Entsperren dieses Spaces.');
+          }
+          return this.repo.entsperreSpaceCheckout(spaceId, {
+            ownerNode,
+            force: istSysadmin && !ownerNode,
+          });
+        },
+      };
     }
 
     return scope;

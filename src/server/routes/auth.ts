@@ -11,13 +11,13 @@ import {
   setzeSessionCookie,
 } from '../middleware/auth.ts';
 import { erstelleRateLimiter } from '../middleware/rateLimit.ts';
+import type { PluginBackendHost } from '../plugins/backendHost.ts';
 import {
   generiereSessionToken,
   hashPasswort,
   hashSessionToken,
   pruefePasswort,
 } from '../security.ts';
-import type { PluginBackendHost } from '../plugins/backendHost.ts';
 import {
   listeOeffentlichePluginThemes,
   validiereThemeAuswahlFuerInstanz,
@@ -47,7 +47,6 @@ export function erstelleAuthRouter(
     fehlerText: 'Zu viele Passwort-Reset-Versuche. Bitte kurz warten.',
   });
 
-  // Zeigt dem Login-/Wartungs-Screen an, ob Ersteinrichtung, Selbstregistrierung oder Wartungsmodus aktiv sind
   router.get('/bootstrap-status', async (_req, res, next) => {
     try {
       const [anzahlBenutzer, instanzTheme, pluginThemes, registrationMode, maintenance] =
@@ -73,7 +72,6 @@ export function erstelleAuthRouter(
     }
   });
 
-  // Einmalige Erst-Sysadmin-Anlage (gesperrt, sobald >= 1 Benutzer existiert oder ENV gesetzt ist)
   router.post('/bootstrap-admin', async (req, res, next) => {
     try {
       if (config.initialSysadmin || (await repo.zaehleBenutzer()) > 0) {
@@ -88,11 +86,15 @@ export function erstelleAuthRouter(
       const passwort = String(body.passwort ?? '');
 
       if (!/^[a-z0-9._-]{3,40}$/.test(benutzername)) {
-        res.status(400).json({ fehler: 'Benutzername muss 3–40 Zeichen (a-z, 0-9, . _ -) enthalten.' });
+        res.status(400).json({
+          fehler: 'Benutzername muss 3–40 Zeichen (a-z, 0-9, . _ -) enthalten.',
+        });
         return;
       }
       if (!vollerName || !email.includes('@') || passwort.length < 8) {
-        res.status(400).json({ fehler: 'Name, gültige E-Mail und Passwort (mind. 8 Zeichen) erforderlich.' });
+        res.status(400).json({
+          fehler: 'Name, gültige E-Mail und Passwort (mind. 8 Zeichen) erforderlich.',
+        });
         return;
       }
 
@@ -109,7 +111,11 @@ export function erstelleAuthRouter(
 
       const token = generiereSessionToken();
       const expiresAt = new Date(Date.now() + config.sessionTtlStunden * 3600 * 1000).toISOString();
-      await repo.erstelleSession(hashSessionToken(token, config.sessionSecret), admin.uuid, expiresAt);
+      await repo.erstelleSession(
+        hashSessionToken(token, config.sessionSecret),
+        admin.uuid,
+        expiresAt
+      );
       setzeSessionCookie(res, req, config, token);
 
       res.status(201).json({ user: admin, token });
@@ -135,7 +141,9 @@ export function erstelleAuthRouter(
         return;
       }
       if (treffer.konto.accountStatus && treffer.konto.accountStatus !== 'ACTIVE') {
-        res.status(403).json({ fehler: 'Dieses Benutzerkonto wurde gesperrt oder deaktiviert.' });
+        res.status(403).json({
+          fehler: 'Dieses Benutzerkonto wurde gesperrt oder deaktiviert.',
+        });
         return;
       }
 
@@ -154,7 +162,6 @@ export function erstelleAuthRouter(
     }
   });
 
-  // Öffentliche Selbstregistrierung ohne Verein (nur wenn registration_mode === 'open', #31)
   router.post('/register', registerRateLimit, async (req, res, next) => {
     try {
       const modus = await repo.holeRegistrierungsModus();
@@ -175,11 +182,15 @@ export function erstelleAuthRouter(
       const passwort = String(body.passwort ?? '');
 
       if (!/^[a-z0-9._-]{3,40}$/.test(benutzername)) {
-        res.status(400).json({ fehler: 'Benutzername muss 3–40 Zeichen (a-z, 0-9, . _ -) enthalten.' });
+        res.status(400).json({
+          fehler: 'Benutzername muss 3–40 Zeichen (a-z, 0-9, . _ -) enthalten.',
+        });
         return;
       }
       if (!vollerName || !email.includes('@') || passwort.length < 8) {
-        res.status(400).json({ fehler: 'Name, gültige E-Mail und Passwort (mind. 8 Zeichen) erforderlich.' });
+        res.status(400).json({
+          fehler: 'Name, gültige E-Mail und Passwort (mind. 8 Zeichen) erforderlich.',
+        });
         return;
       }
 
@@ -217,7 +228,6 @@ export function erstelleAuthRouter(
     }
   });
 
-  // Einlösung eines vom Sysadmin erzeugten Einmal-Passwort-Reset-Tokens (#31)
   router.post('/reset-password', resetRateLimit, async (req, res, next) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
@@ -225,13 +235,17 @@ export function erstelleAuthRouter(
       const neuesPasswort = String(body.neuesPasswort ?? '');
 
       if (!token || neuesPasswort.length < 8) {
-        res.status(400).json({ fehler: 'Gültiger Reset-Token und neues Passwort (mind. 8 Zeichen) erforderlich.' });
+        res.status(400).json({
+          fehler: 'Gültiger Reset-Token und neues Passwort (mind. 8 Zeichen) erforderlich.',
+        });
         return;
       }
 
       const treffer = await repo.findeBenutzerNachPasswortResetToken(hashEinladungsToken(token));
       if (!treffer) {
-        res.status(404).json({ fehler: 'Passwort-Reset-Token ist ungültig oder abgelaufen.' });
+        res.status(404).json({
+          fehler: 'Passwort-Reset-Token ist ungültig oder abgelaufen.',
+        });
         return;
       }
 
@@ -261,7 +275,7 @@ export function erstelleAuthRouter(
     try {
       const user = req.coreAuth!.user;
       const [
-        kontext,
+        benutzerSpaces,
         instanzTheme,
         pluginThemes,
         ungeleseneNotifications,
@@ -270,7 +284,7 @@ export function erstelleAuthRouter(
         maintenance,
         registrationMode,
       ] = await Promise.all([
-        repo.ladeBenutzerKontext(user.uuid),
+        repo.ladeBenutzerSpaces(user.uuid),
         ladeInstanzTheme(repo),
         listeOeffentlichePluginThemes(repo, pluginHost),
         repo.zaehleUngeleseneNotifications(user.uuid),
@@ -280,13 +294,9 @@ export function erstelleAuthRouter(
         repo.holeRegistrierungsModus(),
       ]);
 
-      const clubModuleMap: Record<string, string[]> = {};
-      for (const c of kontext.clubs) {
-        clubModuleMap[c.id] = await repo.listeAktiveScopeModule('club', c.id);
-      }
-      const teamModuleMap: Record<string, string[]> = {};
-      for (const t of kontext.teams) {
-        teamModuleMap[t.id] = await repo.listeAktiveScopeModule('team', t.id);
+      const spaceModuleMap: Record<string, string[]> = {};
+      for (const s of benutzerSpaces.spaces) {
+        spaceModuleMap[s.id] = await repo.listeAktiveScopeModule('space', s.id);
       }
 
       const availableUserModules = installiertePlugins
@@ -301,6 +311,8 @@ export function erstelleAuthRouter(
           name: p.manifest.name,
           kurzbeschreibung: p.manifest.kurzbeschreibung,
           version: p.version,
+          section: p.manifest.navigation.section ?? 'tools',
+          catalogCategory: p.manifest.catalogCategory,
         }));
 
       const angereicherterUser =
@@ -317,29 +329,28 @@ export function erstelleAuthRouter(
             }
           : user;
 
-      const angereicherteClubs = storageBroker
+      const angereicherteSpaces = storageBroker
         ? await Promise.all(
-            kontext.clubs.map(async (c) => ({
-              ...c,
+            benutzerSpaces.spaces.map(async (s) => ({
+              ...s,
               speicher: {
-                ...c.speicher,
+                ...s.speicher,
                 istByoNode: await storageBroker.istNodeByoFuerScope(
-                  c.speicher.nodeId,
-                  `club:${c.id}`
+                  s.speicher.nodeId,
+                  `space:${s.id}`
                 ),
               },
             }))
           )
-        : kontext.clubs;
+        : benutzerSpaces.spaces;
 
       res.json({
         user: angereicherterUser,
-        clubs: angereicherteClubs,
-        teams: kontext.teams,
+        spaces: angereicherteSpaces,
+        memberSpaces: benutzerSpaces.memberSpaces,
         scopeModules: {
           user: userModules,
-          clubs: clubModuleMap,
-          teams: teamModuleMap,
+          spaces: spaceModuleMap,
         },
         availableUserModules,
         instanzTheme,
@@ -405,7 +416,6 @@ export function erstelleAuthRouter(
     }
   });
 
-  // Persönliche Module im eigenen "Mein Bereich" (user-Scope) aktivieren/deaktivieren (#31)
   router.put('/me/modules/:pluginId', auth, async (req, res, next) => {
     try {
       const pluginId = String(req.params.pluginId ?? '').trim();
@@ -459,7 +469,7 @@ export function erstelleAuthRouter(
     }
   });
 
-  // Öffentliche Einladungs-Prüfung (#26)
+  // Öffentliche Space-Einladungs-Prüfung
   router.get('/invite/:token', async (req, res, next) => {
     try {
       const token = String(req.params.token ?? '').trim();
@@ -469,23 +479,27 @@ export function erstelleAuthRouter(
         return;
       }
 
-      const club = await repo.findeClubNachId(einladung.clubId);
-      if (!club) {
-        res.status(404).json({ fehler: 'Zugehöriger Verein existiert nicht mehr.' });
+      const space = await repo.findeSpaceNachId(einladung.spaceId);
+      if (!space) {
+        res.status(404).json({ fehler: 'Zugehöriger Space existiert nicht mehr.' });
         return;
       }
-      const team = einladung.teamId ? await repo.findeTeamNachId(einladung.teamId) : null;
+      const rootSpace =
+        space.rootSpaceId === space.id
+          ? space
+          : await repo.findeSpaceNachId(space.rootSpaceId);
 
       res.json({
         einladung: {
           id: einladung.id,
-          clubId: club.id,
-          clubName: club.name,
-          teamId: team?.id ?? null,
-          teamName: team?.name ?? null,
-          clubRolle: einladung.clubRolle,
-          teamRolle: einladung.teamRolle,
-          groups: einladung.groups,
+          spaceId: space.id,
+          spaceName: space.name,
+          spaceKind: space.kind,
+          rootSpaceId: rootSpace?.id ?? space.rootSpaceId,
+          rootSpaceName: rootSpace?.name ?? space.name,
+          rolle: einladung.rolle,
+          tags: einladung.tags,
+          alsoJoinRoot: einladung.alsoJoinRoot,
           zielEmail: einladung.zielEmail,
           bestaetigungErforderlich: einladung.bestaetigungErforderlich,
           gueltigBis: einladung.gueltigBis,
@@ -496,7 +510,7 @@ export function erstelleAuthRouter(
     }
   });
 
-  // Atomare Einlösung: neuer Benutzer ODER bestehendes Konto -> Club + Team in einer Transaktion (#26)
+  // Atomare Einlösung: neuer Benutzer -> Space (+ optional Root-Space) in einer Transaktion
   router.post('/invite/:token/accept', async (req, res, next) => {
     try {
       const modus = await repo.holeRegistrierungsModus();
@@ -525,15 +539,21 @@ export function erstelleAuthRouter(
         return;
       }
       if (!vollerName || !email.includes('@') || passwort.length < 8) {
-        res.status(400).json({ fehler: 'Name, gültige E-Mail und Passwort (mind. 8 Zeichen) erforderlich.' });
+        res.status(400).json({
+          fehler: 'Name, gültige E-Mail und Passwort (mind. 8 Zeichen) erforderlich.',
+        });
         return;
       }
       if (einladung.zielEmail && einladung.zielEmail !== email) {
-        res.status(403).json({ fehler: 'Diese Einladung ist an eine andere E-Mail-Adresse gebunden.' });
+        res.status(403).json({
+          fehler: 'Diese Einladung ist an eine andere E-Mail-Adresse gebunden.',
+        });
         return;
       }
 
-      const existiert = await repo.findeBenutzerNachLogin(benutzername) || await repo.findeBenutzerNachLogin(email);
+      const existiert =
+        (await repo.findeBenutzerNachLogin(benutzername)) ||
+        (await repo.findeBenutzerNachLogin(email));
       if (existiert) {
         res.status(409).json({ fehler: 'Benutzername oder E-Mail ist bereits vergeben.' });
         return;
@@ -566,8 +586,8 @@ export function erstelleAuthRouter(
       res.status(201).json({
         user: benutzer,
         token: sessionToken,
-        clubMitgliedschaft: zuweisung.clubMitgliedschaft,
-        teamMitgliedschaft: zuweisung.teamMitgliedschaft,
+        spaceMitgliedschaft: zuweisung.spaceMitgliedschaft,
+        rootMitgliedschaft: zuweisung.rootMitgliedschaft,
       });
     } catch (err) {
       next(err);

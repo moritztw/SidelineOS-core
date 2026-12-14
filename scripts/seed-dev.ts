@@ -1,7 +1,8 @@
 /**
  * Optionales Entwicklungs-Seed-Skript (nicht Teil des Produktions-Cores!).
  * Aufruf: npm run seed:dev
- * Legt eine Beispiel-Struktur (Club -> aktives & archiviertes Team, Rollenkaskade, Einladung) an.
+ * Legt eine Beispiel-Space-Hierarchie (Verein -> aktives & archiviertes Team -> Unit,
+ * Rollenvererbung & Space-Einladung) an.
  */
 import 'dotenv/config';
 import { bootstrapCoreInstance } from '../src/server/bootstrap.ts';
@@ -40,7 +41,7 @@ async function seedDev() {
       hash
     );
 
-    const clubAdmin = await repo.erstelleBenutzer(
+    const spaceAdmin = await repo.erstelleBenutzer(
       {
         benutzername: 'vorstand',
         vollerName: 'Markus Brenner',
@@ -62,69 +63,86 @@ async function seedDev() {
       hash
     );
 
-    const club = await repo.erstelleClub({
+    const verein = await repo.erstelleSpace({
       slug: 'demo-athletics',
       name: 'Demo Athletics Club',
+      kind: 'club',
+      storageMode: 'own',
       storageNodeId: 'default',
       storageQuotaBytes: 10 * 1024 * 1024 * 1024, // 10 GiB Pool
       storageSoftLimitPercent: 90,
     });
 
-    const teamAktiv = await repo.erstelleTeam({
-      clubId: club.id,
+    const teamAktiv = await repo.erstelleSpace({
+      parentSpaceId: verein.id,
       slug: 'seniors',
       name: '1. Mannschaft',
+      kind: 'team',
       status: 'ACTIVE',
-      akzentFarbe: '#F59E0B',
+      accentColor: '#F59E0B',
     });
 
-    const teamArchiv = await repo.erstelleTeam({
-      clubId: club.id,
+    const teamArchiv = await repo.erstelleSpace({
+      parentSpaceId: verein.id,
       slug: 'u19-2025',
       name: 'U19 (Archiv 2025)',
+      kind: 'team',
       status: 'ARCHIVED',
-      akzentFarbe: '#3B82F6',
+      accentColor: '#3B82F6',
     });
 
-    // #23: CLUB_ADMIN erhält automatisch TEAM_ADMIN-Kaskade in beiden Teams
-    await repo.speichereClubMitgliedschaft({
-      userUuid: clubAdmin.uuid,
-      clubId: club.id,
-      rolle: 'CLUB_ADMIN',
+    const offenseUnit = await repo.erstelleSpace({
+      parentSpaceId: teamAktiv.id,
+      slug: 'offense',
+      name: 'Offense Unit',
+      kind: 'unit',
+      status: 'ACTIVE',
     });
 
-    await repo.speichereClubMitgliedschaft({
-      userUuid: coach.uuid,
-      clubId: club.id,
-      rolle: 'CLUB_MEMBER',
+    // SPACE_ADMIN auf Root-Space erbt automatisch Admin-Rechte auf untergeordnete Spaces
+    await repo.speichereSpaceMitgliedschaft({
+      userUuid: spaceAdmin.uuid,
+      spaceId: verein.id,
+      rolle: 'SPACE_ADMIN',
     });
-    await repo.speichereTeamMitgliedschaft({
+
+    await repo.speichereSpaceMitgliedschaft({
       userUuid: coach.uuid,
-      teamId: teamAktiv.id,
-      rolle: 'STAFF',
-      groups: ['offense', 'kader-a'],
+      spaceId: verein.id,
+      rolle: 'MEMBER',
     });
-    await repo.speichereTeamMitgliedschaft({
+    await repo.speichereSpaceMitgliedschaft({
       userUuid: coach.uuid,
-      teamId: teamArchiv.id,
+      spaceId: teamAktiv.id,
       rolle: 'STAFF',
-      groups: ['archiv'],
+      tags: ['OC', 'kader-a'],
+    });
+    await repo.speichereSpaceMitgliedschaft({
+      userUuid: coach.uuid,
+      spaceId: teamArchiv.id,
+      rolle: 'STAFF',
+      tags: ['archiv'],
+    });
+    await repo.speichereSpaceMitgliedschaft({
+      userUuid: coach.uuid,
+      spaceId: offenseUnit.id,
+      rolle: 'SPACE_ADMIN',
+      tags: ['OC'],
     });
 
     const invite = await repo.erstelleEinladung({
-      clubId: club.id,
-      teamId: teamAktiv.id,
-      clubRolle: 'CLUB_MEMBER',
-      teamRolle: 'MEMBER',
-      groups: ['neuzugang'],
+      spaceId: teamAktiv.id,
+      rolle: 'MEMBER',
+      tags: ['neuzugang'],
+      alsoJoinRoot: true,
       gueltigBis: new Date(Date.now() + 30 * 86400 * 1000).toISOString(),
     });
 
     console.log('[seed:dev] Erfolgreich angelegt:');
-    console.log(`  Sysadmin:   ${sysadmin.benutzername}`);
-    console.log(`  Club-Admin: ${clubAdmin.benutzername}`);
-    console.log(`  Staff:      ${coach.benutzername}`);
-    console.log(`  Invite-URL: ${invite.pfad}`);
+    console.log(`  Sysadmin:    ${sysadmin.benutzername}`);
+    console.log(`  Space-Admin: ${spaceAdmin.benutzername}`);
+    console.log(`  Coach/Staff: ${coach.benutzername}`);
+    console.log(`  Invite-URL:  ${invite.pfad}`);
   } finally {
     await db.close();
   }

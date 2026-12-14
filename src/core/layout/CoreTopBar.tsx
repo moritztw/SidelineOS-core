@@ -9,7 +9,7 @@ import {
   Settings,
   User,
 } from 'lucide-react';
-import type { SessionClubDTO, SessionTeamDTO } from '../apiClient.ts';
+import type { SessionSpaceDTO } from '../apiClient.ts';
 import type { BenutzerKonto, CoreBereich, NotificationEintrag } from '../../shared/types.ts';
 import { BrandWortmarke } from '../i18n/I18nContext.tsx';
 import type { SidebarNavGruppe } from './ContextSidebar.tsx';
@@ -18,11 +18,9 @@ interface CoreTopBarProps {
   bereich: CoreBereich;
   aktivesModulName: string | null;
   user: BenutzerKonto;
-  clubs: SessionClubDTO[];
-  teams: SessionTeamDTO[];
-  scopeModus: 'user' | 'club';
-  aktiverClub: SessionClubDTO | null;
-  aktivesTeam: SessionTeamDTO | null;
+  spaces: SessionSpaceDTO[];
+  scopeModus: 'user' | 'space';
+  aktiverSpace: SessionSpaceDTO | null;
   archivSichtbar: boolean;
   hatSidebar: boolean;
   sidebarEingeklappt: boolean;
@@ -36,7 +34,7 @@ interface CoreTopBarProps {
   onSubSegmentWaehlen?: (routeSegment: string) => void;
   onArchivSichtbarWechseln: (sichtbar: boolean) => void;
   onMeinBereichWaehlen: () => void;
-  onKontextWechseln: (clubId: string, teamId: string | null) => void;
+  onSpaceWechseln: (spaceId: string) => void;
   onBereichWechseln: (bereich: CoreBereich) => void;
   onNotificationsLaden: () => Promise<void>;
   onNotificationKlick: (n: NotificationEintrag) => void;
@@ -45,20 +43,16 @@ interface CoreTopBarProps {
 }
 
 /**
- * Ebene 0 — Feste TopBar (56px, sticky, 3 Zonen):
- * - Mobil (< md): kompakt mit Burger-Menü, Wortmarke, Glocke und Benutzermenü (kein Überlauf).
- * - Desktop (>= md): 3 Zonen inkl. globaler Navigation und Bereichs-/Club-/Team-Wechsler.
- * Bleibt in Core-Ansichten, Einstellungen und Plugins unverändert (kein TopBar-Hijacking).
+ * Feste TopBar (56px, sticky) — Phase-1-Bridge für das Unified Space Model.
+ * (Der vollständige 3-Zonen-Space-Header inkl. globaler Suche erfolgt in Phase 2.)
  */
 export function CoreTopBar({
   bereich,
   aktivesModulName,
   user,
-  clubs,
-  teams,
+  spaces,
   scopeModus,
-  aktiverClub,
-  aktivesTeam,
+  aktiverSpace,
   archivSichtbar,
   hatSidebar,
   sidebarEingeklappt,
@@ -72,7 +66,7 @@ export function CoreTopBar({
   onSubSegmentWaehlen,
   onArchivSichtbarWechseln,
   onMeinBereichWaehlen,
-  onKontextWechseln,
+  onSpaceWechseln,
   onBereichWechseln,
   onNotificationsLaden,
   onNotificationKlick,
@@ -83,23 +77,14 @@ export function CoreTopBar({
   const [glockeOffen, setGlockeOffen] = useState(false);
   const [kontoOffen, setKontoOffen] = useState(false);
 
-  const darfClubAdmin =
-    scopeModus === 'club' &&
-    (aktiverClub?.clubRolle === 'CLUB_ADMIN' ||
-      aktivesTeam?.effektiveTeamRolle === 'TEAM_ADMIN');
+  const darfSpaceAdmin = scopeModus === 'space' && aktiverSpace?.effectiveRole === 'SPACE_ADMIN';
 
-  const darfArchivSehen =
-    aktiverClub?.clubRolle === 'CLUB_ADMIN' ||
-    teams.some(
-      (t) =>
-        t.status === 'ARCHIVED' &&
-        (t.effektiveTeamRolle === 'TEAM_ADMIN' || t.effektiveTeamRolle === 'STAFF')
-    );
+  const darfArchivSehen = spaces.some(
+    (s) =>
+      s.status === 'ARCHIVED' && (s.effectiveRole === 'SPACE_ADMIN' || s.effectiveRole === 'STAFF')
+  );
 
-  const sichtbareTeamsFuerClub = (clubId: string) =>
-    teams.filter(
-      (t) => t.clubId === clubId && (archivSichtbar || t.status === 'ACTIVE')
-    );
+  const sichtbareSpaces = spaces.filter((s) => archivSichtbar || s.status !== 'ARCHIVED');
 
   const oeffneGlocke = () => {
     const naechster = !glockeOffen;
@@ -115,9 +100,9 @@ export function CoreTopBar({
   const containerBreiteKlasse = breitLayout ? 'w-full' : 'mx-auto max-w-[1440px]';
 
   const kontextLabel =
-    scopeModus === 'user' || !aktiverClub
-      ? 'Mein Bereich'
-      : `${aktiverClub.name}${aktivesTeam ? ` · ${aktivesTeam.name}` : ''}`;
+    scopeModus === 'user' || !aktiverSpace ? 'Mein Bereich' : aktiverSpace.name;
+
+  const istStartAktiv = bereich === 'me-hub' || bereich === 'space-hub';
 
   return (
     <header className="sl-topbar sticky top-0 z-30">
@@ -170,7 +155,7 @@ export function CoreTopBar({
 
           <button
             type="button"
-            onClick={() => onBereichWechseln('hub')}
+            onClick={() => onBereichWechseln(scopeModus === 'space' && aktiverSpace ? 'space-hub' : 'me-hub')}
             className="font-display text-base sm:text-lg font-bold tracking-tight text-sl-heading whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sl-ring"
           >
             <BrandWortmarke />
@@ -184,25 +169,27 @@ export function CoreTopBar({
           )}
         </div>
 
-        {/* Zone 2: Globale einzeilige Text-Navigation (reagiert auf data-sl-nav) */}
+        {/* Zone 2: Globale einzeilige Text-Navigation */}
         <nav aria-label="Hauptnavigation" className="hidden md:flex items-center gap-5">
           <button
             type="button"
-            data-active={bereich === 'hub'}
-            onClick={() => onBereichWechseln('hub')}
+            data-active={istStartAktiv}
+            onClick={() =>
+              onBereichWechseln(scopeModus === 'space' && aktiverSpace ? 'space-hub' : 'me-hub')
+            }
             className="sl-nav-link text-sm font-medium whitespace-nowrap shrink-0"
           >
             Start
           </button>
 
-          {darfClubAdmin && (
+          {darfSpaceAdmin && (
             <button
               type="button"
-              data-active={bereich === 'club-admin'}
-              onClick={() => onBereichWechseln('club-admin')}
+              data-active={bereich === 'space-settings'}
+              onClick={() => onBereichWechseln('space-settings')}
               className="sl-nav-link text-sm font-medium whitespace-nowrap shrink-0"
             >
-              Verein
+              Space
             </button>
           )}
 
@@ -218,7 +205,7 @@ export function CoreTopBar({
           )}
         </nav>
 
-        {/* Zone 3: Bereichs- & Kontextwechsler (immer verfügbar inkl. „Mein Bereich“) + Glocke + Benutzerkonto */}
+        {/* Zone 3: Bereichs- & Space-Wechsler + Glocke + Benutzerkonto */}
         <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           <div className="relative hidden md:block">
             <button
@@ -252,62 +239,49 @@ export function CoreTopBar({
                       }`}
                     >
                       <span>Mein Bereich</span>
-                      <span className="font-mono text-[10px] text-sl-subtle">@{user.benutzername}</span>
+                      <span className="font-mono text-[10px] text-sl-subtle">
+                        @{user.benutzername}
+                      </span>
                     </button>
                   </div>
 
-                  {clubs.length > 0 && (
-                    <div className="space-y-3 border-t border-sl-border pt-2.5">
-                      {clubs.map((club) => {
-                        const clubTeams = sichtbareTeamsFuerClub(club.id);
+                  {sichtbareSpaces.length > 0 && (
+                    <div className="space-y-1 border-t border-sl-border pt-2.5">
+                      <div className="px-2 text-[11px] font-semibold text-sl-subtle">Spaces</div>
+                      {sichtbareSpaces.map((sp) => {
+                        const aktiv = scopeModus === 'space' && aktiverSpace?.id === sp.id;
+                        const einrueckung =
+                          sp.depth === 0
+                            ? 'pl-2'
+                            : sp.depth === 1
+                              ? 'pl-5'
+                              : sp.depth === 2
+                                ? 'pl-8'
+                                : 'pl-10';
                         return (
-                          <div key={club.id} className="space-y-1">
-                            <div className="px-2 text-[11px] font-semibold text-sl-subtle">
-                              {club.name}
-                            </div>
-                            {clubTeams.length === 0 ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  onKontextWechseln(club.id, null);
-                                  setKontextOffen(false);
-                                }}
-                                className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs transition-colors ${
-                                  scopeModus === 'club' && aktiverClub?.id === club.id && !aktivesTeam
-                                    ? 'bg-sl-canvas font-semibold text-sl-heading'
-                                    : 'text-sl-muted hover:bg-sl-canvas/60 hover:text-sl-primary'
-                                }`}
-                              >
-                                <span>Vereinskontext öffnen</span>
-                              </button>
-                            ) : (
-                              clubTeams.map((team) => {
-                                const aktiv = scopeModus === 'club' && aktivesTeam?.id === team.id;
-                                return (
-                                  <button
-                                    key={team.id}
-                                    type="button"
-                                    onClick={() => {
-                                      onKontextWechseln(club.id, team.id);
-                                      setKontextOffen(false);
-                                    }}
-                                    className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs transition-colors ${
-                                      aktiv
-                                        ? 'bg-sl-canvas font-semibold text-sl-heading'
-                                        : 'text-sl-muted hover:bg-sl-canvas/60 hover:text-sl-primary'
-                                    }`}
-                                  >
-                                    <span className="truncate">{team.name}</span>
-                                    {team.status === 'ARCHIVED' && (
-                                      <span className="font-mono text-[10px] text-sl-subtle">
-                                        Archiv
-                                      </span>
-                                    )}
-                                  </button>
-                                );
-                              })
+                          <button
+                            key={sp.id}
+                            type="button"
+                            onClick={() => {
+                              onSpaceWechseln(sp.id);
+                              setKontextOffen(false);
+                            }}
+                            className={`flex w-full items-center justify-between rounded-md py-1.5 pr-2 ${einrueckung} text-left text-xs transition-colors ${
+                              aktiv
+                                ? 'bg-sl-canvas font-semibold text-sl-heading'
+                                : 'text-sl-muted hover:bg-sl-canvas/60 hover:text-sl-primary'
+                            }`}
+                          >
+                            <span className="truncate">{sp.name}</span>
+                            {sp.status === 'ARCHIVED' && (
+                              <span className="font-mono text-[10px] text-sl-subtle">Archiv</span>
                             )}
-                          </div>
+                            {sp.status === 'LOCKED' && (
+                              <span className="font-mono text-[10px] text-sl-warning-text">
+                                Gesperrt
+                              </span>
+                            )}
+                          </button>
                         );
                       })}
                     </div>
@@ -317,7 +291,7 @@ export function CoreTopBar({
                 {darfArchivSehen && (
                   <div className="mt-3 border-t border-sl-border pt-2.5">
                     <label className="flex cursor-pointer items-center justify-between px-2 text-xs text-sl-muted">
-                      <span>Archivierte Teams zeigen</span>
+                      <span>Archivierte Spaces zeigen</span>
                       <input
                         type="checkbox"
                         checked={archivSichtbar}
@@ -391,7 +365,7 @@ export function CoreTopBar({
             )}
           </div>
 
-          {/* Benutzer-Menü: mobil kompakt (Icon), ab md mit Namen */}
+          {/* Benutzer-Menü */}
           <div className="relative">
             <button
               type="button"
@@ -446,7 +420,7 @@ export function CoreTopBar({
         </div>
       </div>
 
-      {/* Kompakte horizontale Subnavigation-Tabs (bei ausgeblendeter Desktop-Sidebar sowie auf Tablets) */}
+      {/* Kompakte horizontale Subnavigation-Tabs */}
       {hatSidebar && aktiveSubGruppen.length > 0 && onSubSegmentWaehlen && (
         <div
           className={`border-t border-sl-border/70 ${
