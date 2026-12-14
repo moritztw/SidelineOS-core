@@ -9,9 +9,9 @@ export const PACKAGE_CORE_VERSION = (() => {
     const pkg = JSON.parse(
       fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8')
     ) as { version?: string };
-    return pkg.version?.trim() || '0.2.0';
+    return pkg.version?.trim() || '0.3.0';
   } catch {
-    return '0.2.0';
+    return '0.3.0';
   }
 })();
 
@@ -99,7 +99,9 @@ export function loadCoreConfig(
   const rawMaxUpload = Number(env.MAX_UPLOAD_BYTES);
   const defaultMaxUploadBytes = 5 * 1024 * 1024 * 1024; // 5 GiB
 
-  const rawDefaultClubQuota = env.DEFAULT_CLUB_STORAGE_QUOTA_BYTES?.trim();
+  const rawDefaultClubQuota = (
+    env.DEFAULT_SPACE_STORAGE_QUOTA_BYTES ?? env.DEFAULT_CLUB_STORAGE_QUOTA_BYTES
+  )?.trim();
   const parsedDefaultClubQuota = rawDefaultClubQuota ? Number(rawDefaultClubQuota) : NaN;
   const defaultClubStorageQuotaBytes =
     Number.isSafeInteger(parsedDefaultClubQuota) && parsedDefaultClubQuota >= 1_048_576

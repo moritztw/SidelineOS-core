@@ -604,47 +604,48 @@ Basis-Präfix: `/api/v3/` (Clean Cut für Core v0.3.0).
 
 | Pfad-Muster | Scope | Beschreibung |
 |---|---|---|
-| `/api/v3/auth/*` | Public/Session | Login, Registrierung, Passwort-Reset, Session |
-| `/api/v3/context` | Session | Nutzerkonto, `memberSpaces` (Baum-Metadaten), aktive Module, System-Flags |
-| `/api/v3/spaces` | Session | `POST` Space anlegen (inkl. Starter-Preset aus `navigation.section`), `GET` eigene/sichtbare Spaces |
-| `/api/v3/spaces/:spaceId` | Space | Metadaten, Breadcrumbs, Kind-Spaces, Mitgliederliste (sofern `memberListVisibility === 'members'` oder Admin) |
+| `/api/v3/auth/*` | Public/Session | Bootstrap-Status, Login, Registrierung, Passwort-Reset, `/api/v3/auth/me` (Konto, `spaces`, `memberSpaces`, aktive Module) |
+| `/api/v3/spaces` | Session | `GET` eigene Spaces, `GET /starter-templates` (dynamische Vorlagen), `POST` Space anlegen |
+| `/api/v3/spaces/:spaceId/*` | Space | `PATCH` Metadaten, `PUT /status` (`ACTIVE`/`ARCHIVED`), `GET /members` (respektiert `memberListVisibility`), `PUT /modules/:pluginId` |
 | `/api/v3/search?q=...` | Session | Globale `⌘K`-Suche über Spaces + Plugin-`searchEntities` (800 ms Timeout) |
+| `/api/v3/notifications/*` | Session | In-App-Posteingang, Lesestatus, Sammel-Quittierung |
 | `/api/v3/plugins/:pluginId/me/*` | `user` | Persönlicher Bereich des Nutzers (`ctx.memberSpaces` befüllt) |
 | `/api/v3/plugins/:pluginId/spaces/:spaceId/*` | `space` | Space-Kontext; erzwingt Mitgliedschaft + Modul-Freischaltung + `409 ARCHIVED` / `423 LOCKED` bei Schreibzugriffen |
 | `/api/v3/plugins/:pluginId/system/*` | `system` | Sysadmin-Scope |
-| `/api/v3/public/:pluginId/*` | `public` | Öffentliche Share-Links & `public:routes` |
-| `/api/v3/guest/:pluginId/:token/*` | `guest` | Ablenkungsfreier Token-Gastzugriff (Tendency QR-Scouting, Mobile App Clips) |
+| `/api/v3/public/plugins/:pluginId/*` | `public` | Öffentliche Share-Links & `public:routes` |
+| `/api/v3/guest/plugins/:pluginId/:token/*` | `guest` | Ablenkungsfreier Token-Gastzugriff (Tendency QR-Scouting, Mobile App Clips) |
+| `/api/v3/admin/system/*` | Sysadmin | Notfall-Archiv-Installer, Upgrade/Rollback, Wartung, Self-Update, Theme, Speicher & DSGVO-Analytics |
 
 ### Schreibschutz-Statuscodes im Gateway
-- `409 Conflict` (`{ error: 'SPACE_ARCHIVED', message: ... }`): bei `POST`/`PUT`/`PATCH`/`DELETE` auf einem Space mit `status === 'ARCHIVED'`.
-- `423 Locked` (`{ error: 'SPACE_LOCKED', lockOwnerNode, lockExpiresAt, message: ... }`): bei schreibenden Requests auf einem ausgecheckten Space (`status === 'LOCKED'`).
+- `409 Conflict` (`{ fehler: ..., code: 'SPACE_ARCHIVED' }`): bei `POST`/`PUT`/`PATCH`/`DELETE` auf einem Space mit `status === 'ARCHIVED'`.
+- `423 Locked` (`{ fehler: ..., code: 'SPACE_LOCKED', lockOwnerNode, lockExpiresAt }`): bei schreibenden Requests auf einem ausgecheckten Space (`status === 'LOCKED'`).
 
 ---
 
 ## 5. UI- & Informationsarchitektur (3-Zonen-Layout)
 
 ### URL-Struktur (Client-Routing)
-- `/me` — Persönliches Dashboard (Start-Hub mit `ui:home-widget`s, Schnellzugriff auf eigene Spaces & kürzliche Aktivitäten)
-- `/me/<pluginId>/*` — Persönliche App-Ansicht (z. B. mein Playbook, mein aggregierter Kalender, meine Dateien)
-- `/spaces/new` — 2-Schritt-Space-Anlage-Assistent (Name, Art, optional Parent-Space bis Tiefe 3, dynamische Modul-Vorlage abgeleitet aus `navigation.section`)
-- `/spaces/:spaceId` — Space-Übersicht (Dashboard-Widgets + Unter-Spaces)
-- `/spaces/:spaceId/<pluginId>/*` — Fachmodul im Space-Kontext
-- `/spaces/:spaceId/members` — Mitglieder-Ansicht (lesbar gemäß `memberListVisibility`; Admin-Aktionen für `SPACE_ADMIN` über `org-admin`)
-- `/settings/account/*` — Persönliche Kontoeinstellungen, Sicherheit, Theme, `ui:account-panel`s
-- `/settings/space/:spaceId/*` — Space-Einstellungen & `ui:space-panel`s (z. B. `org-admin`, `storage`)
-- `/settings/system/*` — Systemadministration & `ui:system-panel`s (`plugin-store`, `storage`, `org-admin`, Analytics)
-- `/guest/:pluginId/:token/*` — Volle Fläche ohne TopBar/Sidebar für QR-Gastzugriffe
+- `/` — Persönliches Dashboard („Mein Bereich“ mit `ui:home-widget`s, Meine Spaces & persönlichen Bereichen)
+- `/modules/:pluginId/*` — Persönliche App-Ansicht im `user`-Scope (z. B. mein Playbook, mein aggregierter Kalender)
+- `/spaces/new` — 2-Schritt-Space-Anlage-Assistent (Name, Art, optional Parent-Space bis Tiefe 3, dynamische Starter-Vorlagen via `/api/v3/spaces/starter-templates`)
+- `/spaces/:spaceId` — Space-Übersicht (Dashboard-Widgets, Arbeitsbereiche & Unter-Spaces)
+- `/spaces/:spaceId/modules/:pluginId/*` — Fachmodul im Space-Kontext
+- `/spaces/:spaceId/members` — Mitglieder-Ansicht (lesbar gemäß `memberListVisibility`)
+- `/spaces/:spaceId/settings[/:panel]` — Space-Einstellungen & `ui:space-panel`s (z. B. `org-admin`, `storage`)
+- `/settings/account[/:panel]` — Persönliche Kontoeinstellungen, Sicherheit, Theme, `ui:account-panel`s
+- `/admin/system[/:panel]` — Systemadministration & `ui:system-panel`s (`plugin-store`, `storage`, `org-admin`, Analytics)
+- `/guest/:pluginId/:token[/*]` — Ablenkungsfreie Gast-Shell ohne Seitenleiste für QR-/Token-Gastzugriffe
 
 ### 3-Zonen-Aufbau (Desktop)
-1. **Zone 1 — Globale TopBar:** Brand-Link (`/me`), zentrale Suche (`⌘K`), Benachrichtigungsglocke, Hilfe/Docs-Link, User-Avatar-Menü (Konto, Theme-Schnellwechsel, System-Admin falls Sysadmin, Abmelden).
-2. **Zone 2 — Einheitliche linke Kontext-Sidebar:**
-   - **2A — Kontext-Switcher:** Kompakter Dropdown/Popover zwischen „Mein Bereich“ und dem 4-stufigen Space-Baum (inkl. Suchfilter bei vielen Spaces) + Button „Neuer Space“ (`/spaces/new`).
-   - **2B — Fachliche Modul-Navigation:** Gruppiert nach `navigation.section` (`overview`, `organisation`, `tactics`, `creation`, `members`, `community`, `tools`). Leere Sektionen werden ausgeblendet. Keine technischen Plugin-IDs sichtbar.
-   - **2C — Unter-Spaces:** Direkte Sprungliste der Kind-Spaces des aktuellen Spaces (sofern `depth < 3` und Kind-Spaces existieren).
-   - **2D — Kontext-Footer:** Direkter Link zu Space-Einstellungen (`/settings/space/:spaceId`) für `SPACE_ADMIN` bzw. Konto-Einstellungen im `user`-Scope.
-3. **Zone 3 — Hauptarbeitsbereich:** Breadcrumb-Pfad (`Root › Abteilung › Team › Modul`), ggf. Status-Banner (`ARCHIVED` / `LOCKED`), Plugin-Content (`standard` oder `wide` mit auto-eingeklappter Sidebar).
+1. **Zone 1 — Globale Kopfleiste:** Brand-Link (`/`), Seitenleisten-Toggle (`Strg/Cmd+B`), zentrale Suche (`⌘K`), Benachrichtigungsglocke, Benutzermenü (Einstellungen, System-Administration falls Sysadmin, Abmelden).
+2. **Zone 2 — Persistente linke Kontext-Seitenleiste:**
+   - **2A — Kontext-Switcher:** Kompakter Popover zwischen „Mein Bereich“, zuletzt besuchten Spaces und dem 4-stufigen Space-Baum (inkl. Suchfilter ab 5 Spaces) + Button „Neuen Space erstellen“ (`/spaces/new`).
+   - **2B — Fachliche Themen-Navigation (bzw. 3-teilige Einstellungen):** Gruppiert nach `navigation.section` (`overview`, `organisation`, `tactics`, `creation`, `members`, `community`, `tools`). Leere Sektionen werden ausgeblendet. Keine technischen Plugin-IDs sichtbar.
+   - **2C — Unter-Spaces:** Direkte Sprungliste der Kind-Spaces des aktuellen Spaces (inkl. `+ Neu` für `SPACE_ADMIN` bei `depth < 3`).
+   - **2D — Fixierter Fußbereich:** Direkter Link zu Space-Einstellungen (`/spaces/:spaceId/settings`) für `SPACE_ADMIN` bzw. „Neuen Space erstellen“.
+3. **Zone 3 — Hauptarbeitsbereich:** Hierarchischer Breadcrumb-Pfad (`Verein › Team › Unit › Bereich`), ggf. Status-Banner (`ARCHIVED` / `LOCKED` / Speicher-Soft-Limit), Inline-Subtabs bei eingeklappter Seitenleiste, Plugin-Content (`standard` oder `wide`).
 
-### Mobile-Verhalten (`< md`)
-- Kontext-Switcher öffnet als **Bottom-Sheet** mit Space-Baum.
-- Max. **4 Bottom-Tabs** (dynamisch belegt nach aktiven Sektionen: Übersicht, Organisation/Kalender, Taktik/Creation, Mehr-Drawer für übrige Sektionen & Einstellungen).
-- Volle Touch-Zielgrößen (`>= 44px`), kein horizontales Überlaufen.
+### Mobile-Verhalten (`< lg`)
+- Kontext-Switcher öffnet über den kompakten Header-Trigger als **Bottom-Sheet** mit Space-Baum.
+- Max. **4 Bottom-Tabs** (`Übersicht`, bis zu 2 aktive Bereiche bzw. `Mitglieder`, und `Mehr` für Drawer mit allen Bereichen, Unter-Spaces und Einstellungen).
+- Kompakte TopBar (`56px`) + Bottom-Bar (`56px`), volle Touch-Zielgrößen, kein horizontales Überlaufen.
