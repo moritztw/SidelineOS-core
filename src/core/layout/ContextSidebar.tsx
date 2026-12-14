@@ -1,7 +1,29 @@
-import { ArrowLeft, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ChevronsUpDown,
+  FolderTree,
+  Home,
+  LayoutGrid,
+  Plus,
+  Settings,
+  Shield,
+  User,
+  Users,
+  X,
+} from 'lucide-react';
+import type { SidelinePlugin } from '../../sdk/plugin.ts';
+import {
+  MAX_SPACE_DEPTH,
+  holeSpaceKindLabel,
+  type BenutzerKonto,
+  type CoreBereich,
+  type PluginId,
+} from '../../shared/types.ts';
 import type { SessionSpaceDTO } from '../apiClient.ts';
-import type { CoreBereich } from '../../shared/types.ts';
 import { BrandWortmarke } from '../i18n/I18nContext.tsx';
+import { SpaceSwitcherContent } from './SpaceSwitcherPopover.tsx';
+import { gruppiereAppPluginsNachSektion, holePluginIcon } from './pluginUiHelpers.ts';
 
 export interface SidebarNavEintrag {
   id: string;
@@ -16,140 +38,572 @@ export interface SidebarNavGruppe {
   items: SidebarNavEintrag[];
 }
 
+export interface SettingsSidebarKonfig {
+  accountGruppen: SidebarNavGruppe[];
+  spaceGruppen: SidebarNavGruppe[];
+  systemGruppen: SidebarNavGruppe[];
+  adminSpaces: SessionSpaceDTO[];
+  ausgewaehlterSettingsSpace: SessionSpaceDTO | null;
+}
+
 interface ContextSidebarProps {
   bereich: CoreBereich;
-  darfSpaceAdmin: boolean;
-  istSysadmin: boolean;
+  user: BenutzerKonto;
   spaces: SessionSpaceDTO[];
   scopeModus: 'user' | 'space';
   aktiverSpace: SessionSpaceDTO | null;
+  zuletztBesuchteSpaceIds: string[];
   archivSichtbar: boolean;
-  bereichTitel?: string;
-  bereichUntertitel?: string;
-  gruppen: SidebarNavGruppe[];
+  aktiveScopePlugins: SidelinePlugin[];
+  aktivesPluginId: PluginId | null;
+  aktivesModulGruppen: SidebarNavGruppe[];
   aktivesSegment: string;
-  desktopEingeklappt?: boolean;
+  settingsKonfig: SettingsSidebarKonfig;
+  desktopEingeklappt: boolean;
   mobilOffen: boolean;
   onMobilSchliessen: () => void;
   onArchivSichtbarWechseln: (sichtbar: boolean) => void;
   onMeinBereichWaehlen: () => void;
   onSpaceWechseln: (spaceId: string) => void;
-  onBereichWechseln: (bereich: CoreBereich) => void;
+  onNeuerSpace: (parentSpaceId?: string | null) => void;
+  onBereichWechseln: (bereich: CoreBereich, subRoute?: string, spaceId?: string | null) => void;
+  onModulOeffnen: (pluginId: PluginId) => void;
   onSegmentWaehlen: (routeSegment: string) => void;
-  onZurueckZumHub: () => void;
+  onSettingsSpaceWechseln: (spaceId: string) => void;
 }
 
 /**
- * Einheitliche linke Kontext-Sidebar + mobiles Burger-Menü (Phase-1-Bridge für Unified Spaces).
+ * Zone 2 — Persistente Kontext-Seitenleiste (256px Desktop, Drawer auf Mobilgeräten).
+ * - Zone 2A (oben fix): Kontext-Switcher (Mein Bereich / Space-Baum / + Neuen Space erstellen)
+ * - Zone 2B (Mitte): Fachliche Themen-Navigation (ohne Plugin-Jargon) oder 3-teilige Einstellungen
+ * - Zone 2C (Mitte unten): Direkte Unter-Spaces des aktiven Spaces (+ Subspace bis Tiefe 3)
+ * - Zone 2D (unten fix): Space-Einstellungen (für SPACE_ADMIN) bzw. Neuer Space
  */
 export function ContextSidebar({
   bereich,
-  darfSpaceAdmin,
-  istSysadmin,
+  user,
   spaces,
   scopeModus,
   aktiverSpace,
+  zuletztBesuchteSpaceIds,
   archivSichtbar,
-  bereichTitel,
-  bereichUntertitel,
-  gruppen,
+  aktiveScopePlugins,
+  aktivesPluginId,
+  aktivesModulGruppen,
   aktivesSegment,
-  desktopEingeklappt = false,
+  settingsKonfig,
+  desktopEingeklappt,
   mobilOffen,
   onMobilSchliessen,
   onArchivSichtbarWechseln,
   onMeinBereichWaehlen,
   onSpaceWechseln,
+  onNeuerSpace,
   onBereichWechseln,
+  onModulOeffnen,
   onSegmentWaehlen,
-  onZurueckZumHub,
+  onSettingsSpaceWechseln,
 }: ContextSidebarProps) {
-  const hatKontextSidebar = gruppen.length > 0 && Boolean(bereichTitel);
+  const [switcherOffen, setSwitcherOffen] = useState(false);
+  const switcherRef = useRef<HTMLDivElement>(null);
 
-  const darfArchivSehen = spaces.some(
-    (s) =>
-      s.status === 'ARCHIVED' && (s.effectiveRole === 'SPACE_ADMIN' || s.effectiveRole === 'STAFF')
+  useEffect(() => {
+    if (!switcherOffen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (switcherRef.current && !switcherRef.current.contains(e.target as Node)) {
+        setSwitcherOffen(false);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    return () => window.removeEventListener('mousedown', onPointerDown);
+  }, [switcherOffen]);
+
+  const istSettingsAnsicht =
+    bereich === 'account' || bereich === 'space-settings' || bereich === 'system-admin';
+
+  const darfSpaceAdmin = scopeModus === 'space' && aktiverSpace?.effectiveRole === 'SPACE_ADMIN';
+
+  const sektionen = useMemo(
+    () => gruppiereAppPluginsNachSektion(aktiveScopePlugins),
+    [aktiveScopePlugins]
   );
 
-  const sichtbareSpaces = spaces.filter((s) => archivSichtbar || s.status !== 'ARCHIVED');
-  const istStartAktiv = bereich === 'me-hub' || bereich === 'space-hub';
+  const direkteSubspaces = useMemo(() => {
+    if (scopeModus !== 'space' || !aktiverSpace) return [];
+    return spaces
+      .filter(
+        (s) =>
+          s.parentSpaceId === aktiverSpace.id &&
+          (archivSichtbar || s.status !== 'ARCHIVED')
+      )
+      .sort((a, b) => a.name.localeCompare(b.name, 'de'));
+  }, [spaces, scopeModus, aktiverSpace, archivSichtbar]);
 
-  const renderBereichsNavigation = () => (
-    <nav aria-label="Bereichsnavigation" className="space-y-5">
-      {gruppen.map((gruppe) => (
-        <div key={gruppe.id} className="space-y-1">
-          <div className="px-2.5 text-[11px] font-semibold text-sl-subtle">{gruppe.label}</div>
-          <ul className="space-y-0.5">
-            {gruppe.items.map((item) => {
-              const aktiv = item.routeSegment === aktivesSegment;
-              return (
-                <li key={item.id}>
+  const kannSubspaceAnlegen =
+    darfSpaceAdmin &&
+    aktiverSpace !== null &&
+    aktiverSpace.status === 'ACTIVE' &&
+    aktiverSpace.depth < MAX_SPACE_DEPTH;
+
+  const renderSettingsNavigation = (istMobil: boolean) => {
+    const schliesse = () => {
+      if (istMobil) onMobilSchliessen();
+    };
+
+    return (
+      <div className="flex flex-1 flex-col gap-5 overflow-y-auto px-3 py-4">
+        <button
+          type="button"
+          onClick={() => {
+            onBereichWechseln(scopeModus === 'space' && aktiverSpace ? 'space-hub' : 'me-hub');
+            schliesse();
+          }}
+          className="sl-btn-ghost w-full justify-start px-2 py-1.5 text-xs font-medium whitespace-nowrap"
+        >
+          <ArrowLeft className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span className="truncate">
+            Zurück zu {scopeModus === 'space' && aktiverSpace ? aktiverSpace.name : 'Mein Bereich'}
+          </span>
+        </button>
+
+        {/* 1. Mein Account */}
+        <div className="space-y-1.5">
+          <div className="flex items-center gap-1.5 px-2 text-[11px] font-semibold text-sl-subtle">
+            <User className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Mein Account</span>
+          </div>
+          {settingsKonfig.accountGruppen.map((gruppe) => (
+            <ul key={gruppe.id} className="space-y-0.5">
+              {gruppe.items.map((item) => {
+                const aktiv = bereich === 'account' && aktivesSegment === item.routeSegment;
+                return (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      data-active={aktiv}
+                      aria-current={aktiv ? 'page' : undefined}
+                      onClick={() => {
+                        onBereichWechseln('account', item.routeSegment);
+                        schliesse();
+                      }}
+                      className="sl-nav-item flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-xs font-medium whitespace-nowrap"
+                    >
+                      <span className="truncate">{item.label}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          ))}
+        </div>
+
+        {/* 2. Space-Einstellungen (sichtbar ab ≥ 1 Admin-Space) */}
+        {settingsKonfig.adminSpaces.length > 0 && (
+          <div className="space-y-2 border-t border-sl-border pt-4">
+            <div className="flex items-center gap-1.5 px-2 text-[11px] font-semibold text-sl-subtle">
+              <Settings className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Space-Einstellungen</span>
+            </div>
+
+            {settingsKonfig.adminSpaces.length > 1 ? (
+              <div className="px-1">
+                <select
+                  aria-label="Space für Einstellungen auswählen"
+                  value={settingsKonfig.ausgewaehlterSettingsSpace?.id ?? ''}
+                  onChange={(e) => {
+                    if (e.target.value) onSettingsSpaceWechseln(e.target.value);
+                  }}
+                  className="sl-input w-full px-2.5 py-1.5 text-xs"
+                >
+                  {settingsKonfig.adminSpaces.map((sp) => (
+                    <option key={sp.id} value={sp.id}>
+                      {sp.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              settingsKonfig.ausgewaehlterSettingsSpace && (
+                <div className="truncate px-2 text-xs font-medium text-sl-primary">
+                  {settingsKonfig.ausgewaehlterSettingsSpace.name}
+                </div>
+              )
+            )}
+
+            {settingsKonfig.spaceGruppen.map((gruppe) => (
+              <ul key={gruppe.id} className="space-y-0.5">
+                {gruppe.items.map((item) => {
+                  const aktiv = bereich === 'space-settings' && aktivesSegment === item.routeSegment;
+                  return (
+                    <li key={item.id}>
+                      <button
+                        type="button"
+                        data-active={aktiv}
+                        aria-current={aktiv ? 'page' : undefined}
+                        onClick={() => {
+                          onBereichWechseln(
+                            'space-settings',
+                            item.routeSegment,
+                            settingsKonfig.ausgewaehlterSettingsSpace?.id ?? null
+                          );
+                          schliesse();
+                        }}
+                        className="sl-nav-item flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-xs font-medium whitespace-nowrap"
+                      >
+                        <span className="truncate">{item.label}</span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            ))}
+          </div>
+        )}
+
+        {/* 3. System (nur für System-Administratoren) */}
+        {user.istSysadmin && (
+          <div className="space-y-1.5 border-t border-sl-border pt-4">
+            <div className="flex items-center gap-1.5 px-2 text-[11px] font-semibold text-sl-subtle">
+              <Shield className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>System</span>
+            </div>
+            {settingsKonfig.systemGruppen.map((gruppe) => (
+              <div key={gruppe.id} className="space-y-0.5">
+                {settingsKonfig.systemGruppen.length > 1 && (
+                  <div className="px-2.5 pt-1 text-[10px] font-medium text-sl-subtle">
+                    {gruppe.label}
+                  </div>
+                )}
+                <ul className="space-y-0.5">
+                  {gruppe.items.map((item) => {
+                    const aktiv =
+                      bereich === 'system-admin' && aktivesSegment === item.routeSegment;
+                    return (
+                      <li key={item.id}>
+                        <button
+                          type="button"
+                          data-active={aktiv}
+                          aria-current={aktiv ? 'page' : undefined}
+                          onClick={() => {
+                            onBereichWechseln('system-admin', item.routeSegment);
+                            schliesse();
+                          }}
+                          className="sl-nav-item flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-xs font-medium whitespace-nowrap"
+                        >
+                          <span className="truncate">{item.label}</span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderWorkspaceNavigation = (istMobil: boolean) => {
+    const schliesse = () => {
+      if (istMobil) onMobilSchliessen();
+    };
+
+    const istHubAktiv = bereich === 'me-hub' || bereich === 'space-hub';
+
+    return (
+      <>
+        {/* Zone 2A: Kontext-Switcher */}
+        <div ref={!istMobil ? switcherRef : undefined} className="relative border-b border-sl-border p-3">
+          <button
+            type="button"
+            onClick={() => setSwitcherOffen((v) => !v)}
+            aria-expanded={switcherOffen}
+            className="flex w-full items-center justify-between gap-2 rounded-sl-sm border border-sl-border bg-sl-canvas/70 px-2.5 py-2 text-left transition-colors hover:border-sl-border-strong hover:bg-sl-hover"
+          >
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-sl-sm border border-sl-border bg-sl-surface text-sl-accent">
+                {scopeModus === 'space' && aktiverSpace ? (
+                  <FolderTree
+                    className="h-4 w-4"
+                    style={
+                      aktiverSpace.accentColor ? { color: aktiverSpace.accentColor } : undefined
+                    }
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <Home className="h-4 w-4" aria-hidden="true" />
+                )}
+              </span>
+              <div className="min-w-0">
+                <div className="truncate text-xs font-semibold text-sl-heading">
+                  {scopeModus === 'space' && aktiverSpace ? aktiverSpace.name : 'Mein Bereich'}
+                </div>
+                <div className="truncate text-[11px] text-sl-muted">
+                  {scopeModus === 'space' && aktiverSpace
+                    ? holeSpaceKindLabel(aktiverSpace.kind)
+                    : `@${user.benutzername}`}
+                </div>
+              </div>
+            </div>
+            <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 text-sl-subtle" aria-hidden="true" />
+          </button>
+
+          {switcherOffen && (
+            <div className="sl-popover absolute left-3 right-3 top-[calc(100%-4px)] z-40 mt-1">
+              <SpaceSwitcherContent
+                user={user}
+                spaces={spaces}
+                scopeModus={scopeModus}
+                aktiverSpace={aktiverSpace}
+                zuletztBesuchteSpaceIds={zuletztBesuchteSpaceIds}
+                archivSichtbar={archivSichtbar}
+                onArchivSichtbarWechseln={onArchivSichtbarWechseln}
+                onMeinBereichWaehlen={() => {
+                  onMeinBereichWaehlen();
+                  schliesse();
+                }}
+                onSpaceWechseln={(id) => {
+                  onSpaceWechseln(id);
+                  schliesse();
+                }}
+                onNeuerSpace={() => {
+                  onNeuerSpace(null);
+                  schliesse();
+                }}
+                onSchliessen={() => setSwitcherOffen(false)}
+              />
+            </div>
+          )}
+        </div>
+
+        {/* Zone 2B + Zone 2C: Fachliche Themen-Navigation & Subspaces */}
+        <div className="flex-1 space-y-5 overflow-y-auto px-3 py-4">
+          <nav aria-label="Arbeitsbereichs-Navigation" className="space-y-4">
+            {/* Primärer Startpunkt */}
+            <ul className="space-y-0.5">
+              <li>
+                <button
+                  type="button"
+                  data-active={istHubAktiv}
+                  aria-current={istHubAktiv ? 'page' : undefined}
+                  onClick={() => {
+                    onBereichWechseln(
+                      scopeModus === 'space' && aktiverSpace ? 'space-hub' : 'me-hub'
+                    );
+                    schliesse();
+                  }}
+                  className="sl-nav-item flex w-full items-center gap-2.5 px-2.5 py-2 text-left text-xs font-medium whitespace-nowrap"
+                >
+                  <LayoutGrid className="h-4 w-4 shrink-0 text-sl-muted" aria-hidden="true" />
+                  <span className="truncate">Übersicht</span>
+                </button>
+              </li>
+
+              {scopeModus === 'space' && aktiverSpace && (
+                <li>
+                  <button
+                    type="button"
+                    data-active={bereich === 'space-members'}
+                    aria-current={bereich === 'space-members' ? 'page' : undefined}
+                    onClick={() => {
+                      onBereichWechseln('space-members', '', aktiverSpace.id);
+                      schliesse();
+                    }}
+                    className="sl-nav-item flex w-full items-center gap-2.5 px-2.5 py-2 text-left text-xs font-medium whitespace-nowrap"
+                  >
+                    <Users className="h-4 w-4 shrink-0 text-sl-muted" aria-hidden="true" />
+                    <span className="truncate">Mitglieder</span>
+                  </button>
+                </li>
+              )}
+            </ul>
+
+            {/* Dynamische fachliche Sektionen (strikt aus manifest.navigation.section) */}
+            {sektionen.map((sek) => (
+              <div key={sek.section} className="space-y-1">
+                <div className="px-2.5 text-[11px] font-semibold text-sl-subtle">{sek.label}</div>
+                <ul className="space-y-0.5">
+                  {sek.plugins.map((plugin) => {
+                    const istAktiv = bereich === 'modul' && aktivesPluginId === plugin.manifest.id;
+                    const Icon = holePluginIcon(plugin.manifest.icon);
+                    return (
+                      <li key={plugin.manifest.id}>
+                        <button
+                          type="button"
+                          data-active={istAktiv}
+                          aria-current={istAktiv ? 'page' : undefined}
+                          onClick={() => {
+                            onModulOeffnen(plugin.manifest.id);
+                            schliesse();
+                          }}
+                          className="sl-nav-item flex w-full items-center gap-2.5 px-2.5 py-2 text-left text-xs font-medium whitespace-nowrap"
+                        >
+                          <Icon className="h-4 w-4 shrink-0 text-sl-muted" aria-hidden="true" />
+                          <span className="truncate">{plugin.manifest.name}</span>
+                        </button>
+
+                        {/* Unteransichten des aktuell geöffneten Bereichs */}
+                        {istAktiv && aktivesModulGruppen.length > 0 && (
+                          <div className="mt-1 space-y-2 border-l border-sl-border pl-3 ml-4">
+                            {aktivesModulGruppen.map((gruppe) => (
+                              <div key={gruppe.id} className="space-y-0.5">
+                                {aktivesModulGruppen.length > 1 && (
+                                  <div className="px-2 py-0.5 text-[10px] font-medium text-sl-subtle">
+                                    {gruppe.label}
+                                  </div>
+                                )}
+                                {gruppe.items.map((item) => {
+                                  const subAktiv = item.routeSegment === aktivesSegment;
+                                  return (
+                                    <button
+                                      key={item.id}
+                                      type="button"
+                                      data-active={subAktiv}
+                                      aria-current={subAktiv ? 'page' : undefined}
+                                      onClick={() => {
+                                        onSegmentWaehlen(item.routeSegment);
+                                        schliesse();
+                                      }}
+                                      className={`flex w-full items-center justify-between gap-2 rounded-sl-sm px-2 py-1.5 text-left text-xs transition-colors whitespace-nowrap ${
+                                        subAktiv
+                                          ? 'bg-sl-canvas font-semibold text-sl-heading'
+                                          : 'text-sl-muted hover:bg-sl-hover hover:text-sl-heading'
+                                      }`}
+                                    >
+                                      <span className="truncate">{item.label}</span>
+                                      {item.badge !== undefined && item.badge > 0 && (
+                                        <span className="font-mono text-[10px] text-sl-accent tabular-nums">
+                                          {item.badge}
+                                        </span>
+                                      )}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ))}
+          </nav>
+
+          {/* Zone 2C: Direkte Unter-Spaces (nur im Space-Kontext) */}
+          {scopeModus === 'space' && aktiverSpace && (direkteSubspaces.length > 0 || kannSubspaceAnlegen) && (
+            <div className="space-y-1.5 border-t border-sl-border pt-4">
+              <div className="flex items-center justify-between px-2.5">
+                <span className="text-[11px] font-semibold text-sl-subtle">Unter-Spaces</span>
+                {kannSubspaceAnlegen && (
                   <button
                     type="button"
                     onClick={() => {
-                      onSegmentWaehlen(item.routeSegment);
-                      onMobilSchliessen();
+                      onNeuerSpace(aktiverSpace.id);
+                      schliesse();
                     }}
-                    aria-current={aktiv ? 'page' : undefined}
-                    data-active={aktiv}
-                    className="sl-nav-item flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-xs font-medium whitespace-nowrap"
+                    title="Neuen Unter-Space anlegen"
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-sl-accent hover:text-sl-accent-hover whitespace-nowrap"
                   >
-                    <span className="truncate">{item.label}</span>
-                    {item.badge !== undefined && item.badge > 0 && (
-                      <span className="font-mono text-[11px] text-sl-accent tabular-nums">
-                        {item.badge}
-                      </span>
-                    )}
+                    <Plus className="h-3 w-3" aria-hidden="true" />
+                    <span>Neu</span>
                   </button>
-                </li>
-              );
-            })}
-          </ul>
+                )}
+              </div>
+
+              {direkteSubspaces.length === 0 ? (
+                <p className="px-2.5 text-[11px] text-sl-subtle">
+                  Noch keine Unter-Spaces angelegt.
+                </p>
+              ) : (
+                <ul className="space-y-0.5">
+                  {direkteSubspaces.map((child) => (
+                    <li key={child.id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSpaceWechseln(child.id);
+                          schliesse();
+                        }}
+                        className="sl-nav-item flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs whitespace-nowrap"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <FolderTree
+                            className="h-3.5 w-3.5 shrink-0 text-sl-subtle"
+                            style={child.accentColor ? { color: child.accentColor } : undefined}
+                            aria-hidden="true"
+                          />
+                          <span className="truncate">{child.name}</span>
+                        </span>
+                        <span className="shrink-0 text-[10px] text-sl-subtle">
+                          {child.status === 'ARCHIVED'
+                            ? 'Archiv'
+                            : holeSpaceKindLabel(child.kind)}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
         </div>
-      ))}
-    </nav>
-  );
+
+        {/* Zone 2D: Fixierter Fußbereich */}
+        <div className="border-t border-sl-border p-3">
+          {darfSpaceAdmin && aktiverSpace ? (
+            <button
+              type="button"
+              onClick={() => {
+                onBereichWechseln('space-settings', 'overview', aktiverSpace.id);
+                schliesse();
+              }}
+              className="sl-nav-item flex w-full items-center gap-2.5 px-2.5 py-2 text-left text-xs font-medium whitespace-nowrap"
+            >
+              <Settings className="h-4 w-4 shrink-0 text-sl-muted" aria-hidden="true" />
+              <span className="truncate">Space-Einstellungen</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                onNeuerSpace(null);
+                schliesse();
+              }}
+              className="sl-nav-item flex w-full items-center gap-2.5 px-2.5 py-2 text-left text-xs font-medium whitespace-nowrap"
+            >
+              <Plus className="h-4 w-4 shrink-0 text-sl-accent" aria-hidden="true" />
+              <span className="truncate">Neuen Space erstellen</span>
+            </button>
+          )}
+        </div>
+      </>
+    );
+  };
 
   return (
     <>
-      {hatKontextSidebar && !desktopEingeklappt && (
-        <aside className="sl-sidebar hidden lg:sticky lg:top-20 lg:block lg:w-[248px] lg:shrink-0">
-          <div className="flex flex-col justify-between gap-6">
-            <div className="space-y-5">
-              <div className="border-b border-sl-border pb-3">
-                <div className="truncate font-display text-sm font-semibold text-sl-heading">
-                  {bereichTitel}
-                </div>
-                {bereichUntertitel && (
-                  <div className="mt-0.5 truncate text-xs text-sl-muted">{bereichUntertitel}</div>
-                )}
-              </div>
-              {renderBereichsNavigation()}
-            </div>
-
-            <div className="border-t border-sl-border pt-3">
-              <button
-                type="button"
-                onClick={onZurueckZumHub}
-                className="sl-btn-ghost w-full justify-start px-2.5 py-2 text-xs font-medium"
-              >
-                <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Zum Start-Hub</span>
-              </button>
-            </div>
-          </div>
+      {/* Desktop Zone 2: Persistente linke Seitenleiste (256px) */}
+      {!desktopEingeklappt && (
+        <aside className="hidden lg:sticky lg:top-[var(--sl-topbar-height)] lg:flex lg:h-[calc(100vh-var(--sl-topbar-height))] lg:w-[256px] lg:shrink-0 lg:flex-col lg:border-r lg:border-sl-border lg:bg-sl-surface/90">
+          {istSettingsAnsicht
+            ? renderSettingsNavigation(false)
+            : renderWorkspaceNavigation(false)}
         </aside>
       )}
 
+      {/* Mobil / Tablet (< lg): Slide-over Drawer */}
       {mobilOffen && (
         <div className="fixed inset-0 z-40 flex lg:hidden">
           <div
-            className="fixed inset-0 bg-black/60"
+            className="fixed inset-0 bg-black/55"
             onClick={onMobilSchliessen}
             aria-hidden="true"
           />
-          <aside className="relative z-50 flex h-full w-72 max-w-[85vw] flex-col border-r border-sl-border bg-sl-surface p-4">
-            <div className="flex items-center justify-between gap-2 border-b border-sl-border pb-3">
+          <aside className="relative z-50 flex h-full w-72 max-w-[85vw] flex-col border-r border-sl-border bg-sl-surface">
+            <div className="flex h-[var(--sl-topbar-height)] items-center justify-between gap-2 border-b border-sl-border px-4">
               <span className="font-display text-base font-bold tracking-tight text-sl-heading">
                 <BrandWortmarke />
               </span>
@@ -157,174 +611,14 @@ export function ContextSidebar({
                 type="button"
                 onClick={onMobilSchliessen}
                 aria-label="Menü schließen"
-                className="inline-flex h-8 w-8 items-center justify-center rounded-md text-sl-muted hover:text-sl-heading"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-sl-sm text-sl-muted hover:bg-sl-hover hover:text-sl-heading"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>
             </div>
-
-            <div className="mt-4 flex-1 space-y-6 overflow-y-auto pr-0.5">
-              <nav aria-label="Mobile Hauptnavigation" className="space-y-1 md:hidden">
-                <div className="px-2.5 text-[11px] font-semibold text-sl-subtle">Navigation</div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onBereichWechseln(
-                      scopeModus === 'space' && aktiverSpace ? 'space-hub' : 'me-hub'
-                    );
-                    onMobilSchliessen();
-                  }}
-                  aria-current={istStartAktiv ? 'page' : undefined}
-                  className={`flex w-full items-center rounded-md px-2.5 py-2 text-left text-xs font-medium transition-colors ${
-                    istStartAktiv
-                      ? 'bg-sl-elevated text-sl-heading'
-                      : 'text-sl-muted hover:bg-sl-canvas/60 hover:text-sl-primary'
-                  }`}
-                >
-                  Start
-                </button>
-                {darfSpaceAdmin && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onBereichWechseln('space-settings');
-                      onMobilSchliessen();
-                    }}
-                    aria-current={bereich === 'space-settings' ? 'page' : undefined}
-                    className={`flex w-full items-center rounded-md px-2.5 py-2 text-left text-xs font-medium transition-colors ${
-                      bereich === 'space-settings'
-                        ? 'bg-sl-elevated text-sl-heading'
-                        : 'text-sl-muted hover:bg-sl-canvas/60 hover:text-sl-primary'
-                    }`}
-                  >
-                    Space
-                  </button>
-                )}
-                {istSysadmin && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onBereichWechseln('system-admin');
-                      onMobilSchliessen();
-                    }}
-                    aria-current={bereich === 'system-admin' ? 'page' : undefined}
-                    className={`flex w-full items-center rounded-md px-2.5 py-2 text-left text-xs font-medium transition-colors ${
-                      bereich === 'system-admin'
-                        ? 'bg-sl-elevated text-sl-heading'
-                        : 'text-sl-muted hover:bg-sl-canvas/60 hover:text-sl-primary'
-                    }`}
-                  >
-                    System
-                  </button>
-                )}
-              </nav>
-
-              {hatKontextSidebar && (
-                <div className="space-y-3 border-t border-sl-border pt-4 md:border-t-0 md:pt-0">
-                  <div className="px-2.5">
-                    <div className="truncate font-display text-xs font-semibold text-sl-heading">
-                      {bereichTitel}
-                    </div>
-                    {bereichUntertitel && (
-                      <div className="mt-0.5 truncate text-[11px] text-sl-muted">
-                        {bereichUntertitel}
-                      </div>
-                    )}
-                  </div>
-                  {renderBereichsNavigation()}
-                </div>
-              )}
-
-              <div className="space-y-3 border-t border-sl-border pt-4 md:hidden">
-                <div className="px-2.5 text-[11px] font-semibold text-sl-subtle">
-                  Arbeitsbereich
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onMeinBereichWaehlen();
-                    onMobilSchliessen();
-                  }}
-                  className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
-                    scopeModus === 'user'
-                      ? 'bg-sl-elevated font-semibold text-sl-heading'
-                      : 'text-sl-muted hover:bg-sl-canvas/60 hover:text-sl-primary'
-                  }`}
-                >
-                  <span>Mein Bereich</span>
-                </button>
-
-                {sichtbareSpaces.length > 0 && (
-                  <div className="space-y-1 border-t border-sl-border pt-3">
-                    <div className="px-2.5 text-[11px] font-medium text-sl-muted">Spaces</div>
-                    {sichtbareSpaces.map((sp) => {
-                      const aktiv = scopeModus === 'space' && aktiverSpace?.id === sp.id;
-                      const einrueckung =
-                        sp.depth === 0
-                          ? 'pl-2.5'
-                          : sp.depth === 1
-                            ? 'pl-5'
-                            : sp.depth === 2
-                              ? 'pl-8'
-                              : 'pl-10';
-                      return (
-                        <button
-                          key={sp.id}
-                          type="button"
-                          onClick={() => {
-                            onSpaceWechseln(sp.id);
-                            onMobilSchliessen();
-                          }}
-                          className={`flex w-full items-center justify-between rounded-md py-1.5 pr-2.5 ${einrueckung} text-left text-xs transition-colors ${
-                            aktiv
-                              ? 'bg-sl-elevated font-semibold text-sl-heading'
-                              : 'text-sl-muted hover:bg-sl-canvas/60 hover:text-sl-primary'
-                          }`}
-                        >
-                          <span className="truncate">{sp.name}</span>
-                          {sp.status === 'ARCHIVED' && (
-                            <span className="font-mono text-[10px] text-sl-subtle">Archiv</span>
-                          )}
-                          {sp.status === 'LOCKED' && (
-                            <span className="font-mono text-[10px] text-sl-warning-text">
-                              Gesperrt
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {darfArchivSehen && (
-                  <label className="flex cursor-pointer items-center justify-between px-2.5 pt-1 text-xs text-sl-muted">
-                    <span>Archivierte Spaces zeigen</span>
-                    <input
-                      type="checkbox"
-                      checked={archivSichtbar}
-                      onChange={(e) => onArchivSichtbarWechseln(e.target.checked)}
-                      className="accent-sl-accent"
-                    />
-                  </label>
-                )}
-              </div>
-            </div>
-
-            {!istStartAktiv && (
-              <div className="mt-4 border-t border-sl-border pt-3">
-                <button
-                  type="button"
-                  onClick={() => {
-                    onZurueckZumHub();
-                    onMobilSchliessen();
-                  }}
-                  className="inline-flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-xs font-medium text-sl-muted transition-colors hover:bg-sl-canvas hover:text-sl-heading"
-                >
-                  <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Zum Start-Hub</span>
-                </button>
-              </div>
-            )}
+            {istSettingsAnsicht
+              ? renderSettingsNavigation(true)
+              : renderWorkspaceNavigation(true)}
           </aside>
         </div>
       )}
