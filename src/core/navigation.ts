@@ -42,6 +42,14 @@ export function parseBrowserPfad(pathname: string): GeparsterBrowserPfad {
     };
   }
 
+  if (bereinigt === '/register') {
+    return {
+      routeModus: { art: 'register' },
+      ansicht: { bereich: 'hub', pluginId: null, subRoute: '' },
+      istBekannterAppPfad: true,
+    };
+  }
+
   const inviteMatch = bereinigt.match(/^\/invite\/([^/]+)$/);
   if (inviteMatch?.[1]) {
     return {
@@ -107,10 +115,16 @@ export function parseBrowserPfad(pathname: string): GeparsterBrowserPfad {
     };
   }
 
-  const modulMatch = bereinigt.match(/^\/modules\/([^/]+)(?:\/([^/]+))?$/);
+  const modulMatch = bereinigt.match(/^\/modules\/([^/]+)(?:\/(.+))?$/);
   if (modulMatch?.[1]) {
     const pluginId = decodeSicher(modulMatch[1]).toLowerCase();
-    const subRoute = modulMatch[2] ? decodeSicher(modulMatch[2]) : '';
+    const subRoute = modulMatch[2]
+      ? modulMatch[2]
+          .split('/')
+          .map((s) => decodeSicher(s))
+          .filter(Boolean)
+          .join('/')
+      : '';
     if (/^[a-z0-9-]+$/.test(pluginId)) {
       return {
         routeModus: { art: 'app' },
@@ -120,8 +134,9 @@ export function parseBrowserPfad(pathname: string): GeparsterBrowserPfad {
     }
   }
 
+  // Unbekannte Pfade als potenzielle öffentliche Plugin-Route (z. B. /u/max) erhalten
   return {
-    routeModus: { art: 'app' },
+    routeModus: { art: 'public-plugin', path: bereinigt },
     ansicht: { bereich: 'hub', pluginId: null, subRoute: '' },
     istBekannterAppPfad: false,
   };
@@ -146,18 +161,31 @@ export function baueAppAnsichtPfad(ansicht: AppAnsichtZiel): string {
     case 'modul': {
       const id = ansicht.pluginId?.trim();
       if (!id) return '/';
-      return ansicht.subRoute
-        ? `/modules/${encodeURIComponent(id)}/${encodeURIComponent(ansicht.subRoute)}`
-        : `/modules/${encodeURIComponent(id)}`;
+      if (!ansicht.subRoute) return `/modules/${encodeURIComponent(id)}`;
+      const encodedSub = ansicht.subRoute
+        .split('/')
+        .filter(Boolean)
+        .map((seg) => encodeURIComponent(seg))
+        .join('/');
+      return `/modules/${encodeURIComponent(id)}/${encodedSub}`;
     }
   }
 }
 
 export function baueRoutePfad(routeModus: AppRouteModus, ansicht?: AppAnsichtZiel): string {
   if (routeModus.art === 'login') return '/login';
+  if (routeModus.art === 'register') return '/register';
   if (routeModus.art === 'invite') return `/invite/${encodeURIComponent(routeModus.token)}`;
   if (routeModus.art === 'share') return `/share/${encodeURIComponent(routeModus.token)}`;
+  if (routeModus.art === 'public-plugin') return routeModus.path;
   return ansicht ? baueAppAnsichtPfad(ansicht) : '/';
+}
+
+export function passtOeffentlicheRoutePraefix(pfad: string, pathPrefix: string): boolean {
+  const cleanPfad = pfad.trim().replace(/\/+$/, '') || '/';
+  const cleanPrefix = pathPrefix.trim().replace(/\/+$/, '');
+  if (!cleanPrefix || cleanPrefix === '/') return false;
+  return cleanPfad === cleanPrefix || cleanPfad.startsWith(`${cleanPrefix}/`);
 }
 
 export const SIDEBAR_COLLAPSED_STORAGE_KEY = 'sidelineos.sidebar.collapsed';

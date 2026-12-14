@@ -54,7 +54,7 @@ if [[ ! -f "${APP_DIR}/package.json" ]]; then
   fi
 fi
 
-mkdir -p "${APP_DIR}/.sidelineos-data/plugins" "${APP_DIR}/.sidelineos-data/pglite"
+mkdir -p "${APP_DIR}/.sidelineos-data/plugins" "${APP_DIR}/.sidelineos-data/pglite" "${APP_DIR}/.sidelineos-data/maintenance"
 
 echo "==> [4/7] Lokalen PostgreSQL-Dienst & Datenbank '${DB_NAME}' einrichten..."
 systemctl enable --now postgresql
@@ -125,7 +125,18 @@ su -s /bin/bash "${APP_USER}" -c "cd '${APP_DIR}' && npm ci && npm run build && 
 
 echo "==> [6/7] systemd-Service einrichten & starten..."
 cp "${APP_DIR}/deploy/lxc/sidelineos-core.service" /etc/systemd/system/sidelineos-core.service
-systemctl daemon-reload
+if [[ "${ENABLE_AUTO_UPDATER:-false}" == "true" ]]; then
+  cp "${APP_DIR}/deploy/lxc/sidelineos-core-updater.service" /etc/systemd/system/sidelineos-core-updater.service
+  cp "${APP_DIR}/deploy/lxc/sidelineos-core-updater.path" /etc/systemd/system/sidelineos-core-updater.path
+  chmod +x "${APP_DIR}/deploy/lxc/sidelineos-core-updater.sh" "${APP_DIR}/deploy/lxc/update-core.sh"
+  touch "${APP_DIR}/.sidelineos-data/maintenance/.updater-ready"
+  chown "${APP_USER}:${APP_USER}" "${APP_DIR}/.sidelineos-data/maintenance/.updater-ready"
+  systemctl daemon-reload
+  systemctl enable --now sidelineos-core-updater.path
+  echo "    Privilege-Separated systemd-Updater-Helper aktiviert (sidelineos-core-updater.path)."
+else
+  systemctl daemon-reload
+fi
 systemctl enable --now sidelineos-core
 
 echo "==> [7/7] Healthcheck prüfen..."
@@ -151,4 +162,6 @@ echo "Nächste Schritte:"
 echo "  1. Prüfe ${APP_DIR}/.env (APP_URL, INITIAL_SYSADMIN_*, Cloudflare R2 S3_*)."
 echo "  2. Nach .env-Änderungen (insb. VITE_APP_BRAND_NAME):"
 echo "       cd ${APP_DIR} && sudo -u ${APP_USER} npm run build && systemctl restart sidelineos-core"
-echo "  3. Logs: journalctl -u sidelineos-core -f"
+echo "  3. Optional UI-Self-Update (Privilege-Separation) aktivieren:"
+echo "       cp ${APP_DIR}/deploy/lxc/sidelineos-core-updater.{service,path} /etc/systemd/system/ && touch ${APP_DIR}/.sidelineos-data/maintenance/.updater-ready && systemctl daemon-reload && systemctl enable --now sidelineos-core-updater.path"
+echo "  4. Logs: journalctl -u sidelineos-core -f"

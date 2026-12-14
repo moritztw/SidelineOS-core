@@ -1,0 +1,9 @@
+[Unit]
+Description=SidelineOS-Core Update-Trigger Watcher (#34)
+
+[Path]
+PathExists=/opt/sidelineos-core/.sidelineos-data/maintenance/request.json
+Unit=sidelineos-core-updater.service
+
+[Install]
+WantedBy=multi-user.target

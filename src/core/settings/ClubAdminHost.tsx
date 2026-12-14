@@ -72,18 +72,20 @@ export function ClubAdminHost({
         </div>
       </div>
 
-      {/* Gemeinsamer Vereins-Speicherpool (#24) */}
+      {/* Gemeinsamer Vereins-Speicherpool (#24 & BYO-Storage) */}
       <div className="sl-panel space-y-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h2 className="text-sm font-semibold text-sl-heading">Vereins-Speicherpool</h2>
           <span className="font-mono text-xs text-sl-primary tabular-nums">
-            {formatiereBytes(speicher.usedBytes)} /{' '}
-            {speicher.quotaBytes !== null ? formatiereBytes(speicher.quotaBytes) : 'Unbegrenzt'}
-            {speicher.auslastungProzent !== null ? ` (${speicher.auslastungProzent} %)` : ''}
+            {speicher.istByoNode
+              ? `${formatiereBytes(speicher.usedBytes)} · Eigener Speicher (BYO)`
+              : `${formatiereBytes(speicher.usedBytes)} / ${
+                  speicher.quotaBytes !== null ? formatiereBytes(speicher.quotaBytes) : 'Unbegrenzt'
+                }${speicher.auslastungProzent !== null ? ` (${speicher.auslastungProzent} %)` : ''}`}
           </span>
         </div>
 
-        {speicher.quotaBytes !== null && (
+        {!speicher.istByoNode && speicher.quotaBytes !== null && (
           <div className="h-2 w-full overflow-hidden rounded-sl-sm bg-sl-canvas">
             <div
               className={`h-full transition-all ${
@@ -99,9 +101,9 @@ export function ClubAdminHost({
         )}
 
         <p className="text-xs text-sl-muted">
-          Alle Teams dieses Vereins teilen sich diesen Pool. Ab {speicher.softLimitPercent} % wird
-          ein Warnbanner angezeigt; bei 100 % werden neue Uploads automatisch gestoppt, während
-          Downloads und Lesefunktionen offen bleiben.
+          {speicher.istByoNode
+            ? 'Dieser Verein nutzt einen eigenen BYO-Storage-Node. Das System-Pool-Limit greift nicht; optionale Team-Unterkontingente werden weiterhin durchgesetzt.'
+            : `Alle Teams dieses Vereins teilen sich diesen Pool. Ab ${speicher.softLimitPercent} % wird ein Warnbanner angezeigt; bei 100 % werden neue Uploads automatisch gestoppt, während Downloads und Lesefunktionen offen bleiben.`}
         </p>
       </div>
 

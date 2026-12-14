@@ -6,20 +6,20 @@ Alle Infrastruktur- und Verwaltungsfunktionen liegen in **5 eigenständigen Plug
 
 | Repository | Plugin-ID | Privilegierte Capabilities | Ziel-UI | Abgedeckte Issues |
 |---|---|---|---|---|
-| [`SidelineOS-org-admin`](./sidelineos-org-admin.md) | `org-admin` | `core:org-manage`, `core:users-manage` | `/admin/club/*` | `#23`, `#24`, `#25`, `#26` |
-| [`SidelineOS-storage-s3`](./sidelineos-storage-s3.md) | `storage-s3` | `storage:provider`, `core:storage-quota-manage`, `core:storage-nodes-manage` | `/admin/system/storage` | `#21`, `#22`, `#24` |
+| [`SidelineOS-org-admin`](./sidelineos-org-admin.md) | `org-admin` | `core:org-manage`, `core:users-manage` | `/admin/club/*`, `/admin/system/*` | `#23`, `#24`, `#25`, `#26`, `#31` |
+| [`SidelineOS-storage`](./sidelineos-storage-s3.md) | `storage` | `storage:provider`, `core:storage-quota-manage`, `core:storage-nodes-manage` | `/admin/system/storage` | `#21`, `#22`, `#24`, `#31` |
 | [`SidelineOS-channel-smtp`](./sidelineos-channel-smtp.md) | `channel-smtp` | *(keine — nur `notifications:channel`)* | `/admin/system/smtp` | — |
-| [`SidelineOS-plugin-store`](./sidelineos-plugin-store.md) | `plugin-store` | `core:plugins-manage` | `/admin/system/store` | — |
+| [`SidelineOS-plugin-store`](./sidelineos-plugin-store.md) | `plugin-store` | `core:plugins-manage` | `/admin/system/store` | `#32` |
 | [`SidelineOS-dev-git-tools`](./sidelineos-dev-git-tools.md) | `dev-git-tools` | `dev:git-install`, `core:plugins-manage` | `/admin/system/dev-tools` | — |
 
 ---
 
 ## Automatisches Bootstrapping per Umgebungsvariable
 
-Eine frisch installierte Core-Instanz kann die gewünschten System-Plugins direkt beim ersten Start automatisch installieren und freigeben:
+Eine frisch installierte Core-Instanz kann die drei Basis-System-Plugins direkt beim ersten Start automatisch installieren und freigeben (Standard in `.env.example`):
 
 ```env
-CORE_BOOTSTRAP_PLUGINS=https://github.com/moritztw/SidelineOS-org-admin/releases/latest/download/org-admin.tar.gz,https://github.com/moritztw/SidelineOS-storage-s3/releases/latest/download/storage-s3.tar.gz,https://github.com/moritztw/SidelineOS-channel-smtp/releases/latest/download/channel-smtp.tar.gz,https://github.com/moritztw/SidelineOS-plugin-store/releases/latest/download/plugin-store.tar.gz
+CORE_BOOTSTRAP_PLUGINS="https://github.com/moritztw/SidelineOS-storage/releases/latest/download/storage.tar.gz,https://github.com/moritztw/SidelineOS-org-admin/releases/latest/download/org-admin.tar.gz,https://github.com/moritztw/SidelineOS-plugin-store/releases/latest/download/plugin-store.tar.gz"
 ```
 
 Alternativ lassen sich beliebige `.tar.gz`-Archive jederzeit ohne vorinstallierten Store über den eingebauten **Notfall-Admin** (`/admin/system/recovery`) hochladen oder per `https://`-URL installieren.

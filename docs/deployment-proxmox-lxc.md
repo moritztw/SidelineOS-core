@@ -118,14 +118,24 @@ SidelineOS-Core lauscht im LXC auf `0.0.0.0:3000` und setzt `trust proxy = 1`. D
 
 ### Vor jedem Update
 1. In Proxmox einen **LXC-Snapshot** erstellen (bei 1-LXC-Setup inkl. DB in 5 Sekunden erledigt).
-2. Update ausführen (erstellt zusätzlich ein `pg_dump` nach `/var/backups/sidelineos/`):
+2. Update ausführen (erstellt automatisch ein `pg_dump` nach `/var/backups/sidelineos/` und lädt per **2-Stufen-Bootstrap** zuerst die aktuelle `deploy/lxc/update-core.sh` aus dem Ziel-Tag/-Branch, prüft sie mit `bash -n` und startet sie per `exec` neu):
 
 ```bash
 cd /opt/sidelineos-core
 bash deploy/lxc/update-core.sh
 # oder für ein bestimmtes Release-Tag:
-bash deploy/lxc/update-core.sh v0.1.0-alpha.1
+bash deploy/lxc/update-core.sh v0.3.0
 ```
+
+### Optionales Core-Self-Update aus der Sysadmin-UI (Privilege Separation)
+Um Updates direkt aus **Einstellungen → System → Wartung & Core-Update** auszulösen, ohne `ProtectSystem=strict` im Hauptdienst aufzuweichen, richtet `install-core.sh` optional die getrennte `systemd.path`-Unit ein:
+
+```bash
+ENABLE_AUTO_UPDATER=true bash deploy/lxc/install-core.sh
+```
+
+Dabei schreibt der unprivilegierte Core lediglich eine validierte `request.json` nach `.sidelineos-data/maintenance/` (nach Aktivierung des Wartungsmodus). Der Root-Helper `sidelineos-core-updater.service` führt ebenfalls zwingend den **2-Stufen-Bootstrap** aus, prüft `/api/health` und hebt den Wartungsmodus danach über `clear-maintenance.flag` automatisch auf.
+
 
 ### Manuelles DB-Backup & Restore
 

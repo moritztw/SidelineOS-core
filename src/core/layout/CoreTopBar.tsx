@@ -20,6 +20,7 @@ interface CoreTopBarProps {
   user: BenutzerKonto;
   clubs: SessionClubDTO[];
   teams: SessionTeamDTO[];
+  scopeModus: 'user' | 'club';
   aktiverClub: SessionClubDTO | null;
   aktivesTeam: SessionTeamDTO | null;
   archivSichtbar: boolean;
@@ -34,6 +35,7 @@ interface CoreTopBarProps {
   onSidebarToggle: () => void;
   onSubSegmentWaehlen?: (routeSegment: string) => void;
   onArchivSichtbarWechseln: (sichtbar: boolean) => void;
+  onMeinBereichWaehlen: () => void;
   onKontextWechseln: (clubId: string, teamId: string | null) => void;
   onBereichWechseln: (bereich: CoreBereich) => void;
   onNotificationsLaden: () => Promise<void>;
@@ -45,7 +47,7 @@ interface CoreTopBarProps {
 /**
  * Ebene 0 — Feste TopBar (56px, sticky, 3 Zonen):
  * - Mobil (< md): kompakt mit Burger-Menü, Wortmarke, Glocke und Benutzermenü (kein Überlauf).
- * - Desktop (>= md): 3 Zonen inkl. globaler Navigation und Club-/Team-Wechsler.
+ * - Desktop (>= md): 3 Zonen inkl. globaler Navigation und Bereichs-/Club-/Team-Wechsler.
  * Bleibt in Core-Ansichten, Einstellungen und Plugins unverändert (kein TopBar-Hijacking).
  */
 export function CoreTopBar({
@@ -54,6 +56,7 @@ export function CoreTopBar({
   user,
   clubs,
   teams,
+  scopeModus,
   aktiverClub,
   aktivesTeam,
   archivSichtbar,
@@ -68,6 +71,7 @@ export function CoreTopBar({
   onSidebarToggle,
   onSubSegmentWaehlen,
   onArchivSichtbarWechseln,
+  onMeinBereichWaehlen,
   onKontextWechseln,
   onBereichWechseln,
   onNotificationsLaden,
@@ -80,8 +84,9 @@ export function CoreTopBar({
   const [kontoOffen, setKontoOffen] = useState(false);
 
   const darfClubAdmin =
-    aktiverClub?.clubRolle === 'CLUB_ADMIN' ||
-    aktivesTeam?.effektiveTeamRolle === 'TEAM_ADMIN';
+    scopeModus === 'club' &&
+    (aktiverClub?.clubRolle === 'CLUB_ADMIN' ||
+      aktivesTeam?.effektiveTeamRolle === 'TEAM_ADMIN');
 
   const darfArchivSehen =
     aktiverClub?.clubRolle === 'CLUB_ADMIN' ||
@@ -108,6 +113,11 @@ export function CoreTopBar({
 
   const aktiveSubGruppen = subNavGruppen.filter((g) => g.items.length > 0);
   const containerBreiteKlasse = breitLayout ? 'w-full' : 'mx-auto max-w-[1440px]';
+
+  const kontextLabel =
+    scopeModus === 'user' || !aktiverClub
+      ? 'Mein Bereich'
+      : `${aktiverClub.name}${aktivesTeam ? ` · ${aktivesTeam.name}` : ''}`;
 
   return (
     <header className="sl-topbar sticky top-0 z-30">
@@ -208,96 +218,118 @@ export function CoreTopBar({
           )}
         </nav>
 
-        {/* Zone 3: Kontextwechsler (ab md; mobil im Burger-Menü) + Glocke + Benutzerkonto */}
+        {/* Zone 3: Bereichs- & Kontextwechsler (immer verfügbar inkl. „Mein Bereich“) + Glocke + Benutzerkonto */}
         <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-          {clubs.length > 0 && (
-            <div className="relative hidden md:block">
-              <button
-                type="button"
-                onClick={() => {
-                  setKontextOffen((v) => !v);
-                  setGlockeOffen(false);
-                  setKontoOffen(false);
-                }}
-                className="inline-flex h-9 max-w-[220px] items-center gap-2 rounded-sl-sm border border-sl-border bg-sl-surface px-3 text-xs font-medium text-sl-primary hover:border-sl-border-strong hover:bg-sl-hover whitespace-nowrap"
-              >
-                <span className="truncate">
-                  {aktiverClub?.name}
-                  {aktivesTeam ? ` · ${aktivesTeam.name}` : ''}
-                </span>
-                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-sl-muted" aria-hidden="true" />
-              </button>
+          <div className="relative hidden md:block">
+            <button
+              type="button"
+              onClick={() => {
+                setKontextOffen((v) => !v);
+                setGlockeOffen(false);
+                setKontoOffen(false);
+              }}
+              className="inline-flex h-9 max-w-[220px] items-center gap-2 rounded-sl-sm border border-sl-border bg-sl-surface px-3 text-xs font-medium text-sl-primary hover:border-sl-border-strong hover:bg-sl-hover whitespace-nowrap"
+            >
+              <span className="truncate">{kontextLabel}</span>
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-sl-muted" aria-hidden="true" />
+            </button>
 
-              {kontextOffen && (
-                <div className="sl-popover absolute right-0 mt-2 w-72 p-3 z-40">
-                  <div className="space-y-3 max-h-80 overflow-y-auto">
-                    {clubs.map((club) => {
-                      const clubTeams = sichtbareTeamsFuerClub(club.id);
-                      return (
-                        <div key={club.id} className="space-y-1">
-                          <div className="px-2 text-[11px] font-semibold text-sl-subtle">
-                            {club.name}
-                          </div>
-                          {clubTeams.length === 0 ? (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onKontextWechseln(club.id, null);
-                                setKontextOffen(false);
-                              }}
-                              className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs text-sl-muted hover:bg-sl-canvas hover:text-sl-heading"
-                            >
-                              <span>Vereinskontext öffnen</span>
-                            </button>
-                          ) : (
-                            clubTeams.map((team) => {
-                              const aktiv = aktivesTeam?.id === team.id;
-                              return (
-                                <button
-                                  key={team.id}
-                                  type="button"
-                                  onClick={() => {
-                                    onKontextWechseln(club.id, team.id);
-                                    setKontextOffen(false);
-                                  }}
-                                  className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs transition-colors ${
-                                    aktiv
-                                      ? 'bg-sl-canvas font-semibold text-sl-heading'
-                                      : 'text-sl-muted hover:bg-sl-canvas/60 hover:text-sl-primary'
-                                  }`}
-                                >
-                                  <span className="truncate">{team.name}</span>
-                                  {team.status === 'ARCHIVED' && (
-                                    <span className="font-mono text-[10px] text-sl-subtle">
-                                      Archiv
-                                    </span>
-                                  )}
-                                </button>
-                              );
-                            })
-                          )}
-                        </div>
-                      );
-                    })}
+            {kontextOffen && (
+              <div className="sl-popover absolute right-0 mt-2 w-72 p-3 z-40">
+                <div className="space-y-3 max-h-80 overflow-y-auto">
+                  <div className="space-y-1">
+                    <div className="px-2 text-[11px] font-semibold text-sl-subtle">Persönlich</div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onMeinBereichWaehlen();
+                        setKontextOffen(false);
+                      }}
+                      className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs transition-colors ${
+                        scopeModus === 'user'
+                          ? 'bg-sl-canvas font-semibold text-sl-heading'
+                          : 'text-sl-muted hover:bg-sl-canvas/60 hover:text-sl-primary'
+                      }`}
+                    >
+                      <span>Mein Bereich</span>
+                      <span className="font-mono text-[10px] text-sl-subtle">@{user.benutzername}</span>
+                    </button>
                   </div>
 
-                  {darfArchivSehen && (
-                    <div className="mt-3 border-t border-sl-border pt-2.5">
-                      <label className="flex cursor-pointer items-center justify-between px-2 text-xs text-sl-muted">
-                        <span>Archivierte Teams zeigen</span>
-                        <input
-                          type="checkbox"
-                          checked={archivSichtbar}
-                          onChange={(e) => onArchivSichtbarWechseln(e.target.checked)}
-                          className="accent-sl-accent"
-                        />
-                      </label>
+                  {clubs.length > 0 && (
+                    <div className="space-y-3 border-t border-sl-border pt-2.5">
+                      {clubs.map((club) => {
+                        const clubTeams = sichtbareTeamsFuerClub(club.id);
+                        return (
+                          <div key={club.id} className="space-y-1">
+                            <div className="px-2 text-[11px] font-semibold text-sl-subtle">
+                              {club.name}
+                            </div>
+                            {clubTeams.length === 0 ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onKontextWechseln(club.id, null);
+                                  setKontextOffen(false);
+                                }}
+                                className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs transition-colors ${
+                                  scopeModus === 'club' && aktiverClub?.id === club.id && !aktivesTeam
+                                    ? 'bg-sl-canvas font-semibold text-sl-heading'
+                                    : 'text-sl-muted hover:bg-sl-canvas/60 hover:text-sl-primary'
+                                }`}
+                              >
+                                <span>Vereinskontext öffnen</span>
+                              </button>
+                            ) : (
+                              clubTeams.map((team) => {
+                                const aktiv = scopeModus === 'club' && aktivesTeam?.id === team.id;
+                                return (
+                                  <button
+                                    key={team.id}
+                                    type="button"
+                                    onClick={() => {
+                                      onKontextWechseln(club.id, team.id);
+                                      setKontextOffen(false);
+                                    }}
+                                    className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs transition-colors ${
+                                      aktiv
+                                        ? 'bg-sl-canvas font-semibold text-sl-heading'
+                                        : 'text-sl-muted hover:bg-sl-canvas/60 hover:text-sl-primary'
+                                    }`}
+                                  >
+                                    <span className="truncate">{team.name}</span>
+                                    {team.status === 'ARCHIVED' && (
+                                      <span className="font-mono text-[10px] text-sl-subtle">
+                                        Archiv
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
-              )}
-            </div>
-          )}
+
+                {darfArchivSehen && (
+                  <div className="mt-3 border-t border-sl-border pt-2.5">
+                    <label className="flex cursor-pointer items-center justify-between px-2 text-xs text-sl-muted">
+                      <span>Archivierte Teams zeigen</span>
+                      <input
+                        type="checkbox"
+                        checked={archivSichtbar}
+                        onChange={(e) => onArchivSichtbarWechseln(e.target.checked)}
+                        className="accent-sl-accent"
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
 
           {/* In-App-Posteingang */}
           <div className="relative">

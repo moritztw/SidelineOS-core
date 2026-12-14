@@ -921,12 +921,26 @@ export function bereinigeThemeTypographyConfig(
   return Object.keys(ergebnis).length > 0 ? ergebnis : undefined;
 }
 
+export const MAX_STATISCHE_PLUGIN_THEMES = 20;
+export const MAX_DYNAMISCHE_PLUGIN_THEMES = 100;
+const MAX_ERLAUBTE_PLUGIN_THEMES_OBERGRENZE = 200;
+
 /**
- * Bereinigt ein Array roher `PluginThemePreset`-Objekte (aus Manifest oder Bundle).
+ * Bereinigt ein Array roher `PluginThemePreset`-Objekte (aus Manifest, Bundle oder `listThemePresets`).
  * Ungültige Presets, unsichere Tokens oder unerlaubte Pfade werden verworfen.
  */
-export function bereinigePluginThemePresets(raw: unknown): PluginThemePreset[] {
+export function bereinigePluginThemePresets(
+  raw: unknown,
+  maxAnzahl: number = MAX_STATISCHE_PLUGIN_THEMES
+): PluginThemePreset[] {
   if (!Array.isArray(raw)) return [];
+  const limit = Math.max(
+    1,
+    Math.min(
+      MAX_ERLAUBTE_PLUGIN_THEMES_OBERGRENZE,
+      Math.floor(Number.isFinite(maxAnzahl) ? maxAnzahl : MAX_STATISCHE_PLUGIN_THEMES)
+    )
+  );
   const gesehen = new Set<string>();
   const ergebnis: PluginThemePreset[] = [];
 
@@ -979,7 +993,7 @@ export function bereinigePluginThemePresets(raw: unknown): PluginThemePreset[] {
       ...(fonts.length > 0 ? { fonts } : {}),
     });
 
-    if (ergebnis.length >= 20) break;
+    if (ergebnis.length >= limit) break;
   }
 
   return ergebnis;
@@ -991,7 +1005,8 @@ export function sammleVerfuegbareThemes(
     pluginName: string;
     pluginVersion?: string;
     themes?: readonly PluginThemePreset[];
-  }>
+  }>,
+  maxProPlugin: number = MAX_DYNAMISCHE_PLUGIN_THEMES
 ): VerfuegbaresThemeEintrag[] {
   const ergebnis: VerfuegbaresThemeEintrag[] = [];
   const geseheneRefs = new Set<string>();
@@ -999,7 +1014,7 @@ export function sammleVerfuegbareThemes(
   for (const quelle of quellen) {
     const pluginId = validiereThemeSlug(quelle.pluginId);
     if (!pluginId || pluginId === 'core') continue;
-    const bereinigt = bereinigePluginThemePresets(quelle.themes);
+    const bereinigt = bereinigePluginThemePresets(quelle.themes, maxProPlugin);
     for (const preset of bereinigt) {
       const themeRef = `${pluginId}:${preset.id}`;
       if (geseheneRefs.has(themeRef)) continue;

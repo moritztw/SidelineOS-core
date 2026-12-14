@@ -9,4 +9,4 @@ coverage/
 .sidelineos-data/
 packages/plugin-sdk/dist/
 .aistudio/
-
+bun.lock

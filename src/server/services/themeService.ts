@@ -1,10 +1,13 @@
 import {
+  MAX_DYNAMISCHE_PLUGIN_THEMES,
+  MAX_STATISCHE_PLUGIN_THEMES,
   STANDARD_THEME_REF,
   bereinigePluginThemePresets,
   parseThemeRef,
   type PluginThemePreset,
 } from '../../shared/theme.ts';
-import type { CoreRepository } from '../db/coreRepository.ts';
+import type { CoreRepository, InstalliertesPluginDatensatz } from '../db/coreRepository.ts';
+import type { PluginBackendHost } from '../plugins/backendHost.ts';
 
 export interface PublicThemePluginInfo {
   pluginId: string;
@@ -13,15 +16,36 @@ export interface PublicThemePluginInfo {
   themes: PluginThemePreset[];
 }
 
+async function ladeUndBereinigePluginThemes(
+  eintrag: InstalliertesPluginDatensatz,
+  backendHost?: PluginBackendHost
+): Promise<PluginThemePreset[]> {
+  const statische = Array.isArray(eintrag.manifest.themes) ? eintrag.manifest.themes : [];
+  const dynamische =
+    backendHost && eintrag.manifest.permissions.includes('theme:presets')
+      ? await backendHost.listeDynamischePluginThemes(eintrag.pluginId)
+      : null;
+
+  if (dynamische === null) {
+    return bereinigePluginThemePresets(statische, MAX_STATISCHE_PLUGIN_THEMES);
+  }
+
+  // Statische Manifest-Presets bleiben in stabiler Reihenfolge zuerst geschützt;
+  // dynamische Katalog-Presets werden nach `id` dedupliziert dahinter ergänzt.
+  const kombiniert: unknown[] = [...statische, ...dynamische];
+  return bereinigePluginThemePresets(kombiniert, MAX_DYNAMISCHE_PLUGIN_THEMES);
+}
+
 export async function listeOeffentlichePluginThemes(
-  repo: CoreRepository
+  repo: CoreRepository,
+  backendHost?: PluginBackendHost
 ): Promise<PublicThemePluginInfo[]> {
   const installierte = await repo.listeInstalliertePlugins();
   const ergebnis: PublicThemePluginInfo[] = [];
 
   for (const eintrag of installierte) {
     if (!eintrag.enabledGlobally) continue;
-    const bereinigt = bereinigePluginThemePresets(eintrag.manifest.themes);
+    const bereinigt = await ladeUndBereinigePluginThemes(eintrag, backendHost);
     if (bereinigt.length === 0) continue;
     ergebnis.push({
       pluginId: eintrag.pluginId,
@@ -37,7 +61,7 @@ export async function listeOeffentlichePluginThemes(
 export async function validiereThemeAuswahlFuerInstanz(
   repo: CoreRepository,
   rawThemeRef: unknown,
-  optionen: { erlaubeLeer?: boolean } = {}
+  optionen: { erlaubeLeer?: boolean; backendHost?: PluginBackendHost } = {}
 ): Promise<
   | { ok: true; themeRef: string | undefined }
   | { ok: false; status: number; fehler: string }
@@ -84,8 +108,8 @@ export async function validiereThemeAuswahlFuerInstanz(
     };
   }
 
-  const manifestThemes = bereinigePluginThemePresets(pluginStatus.manifest.themes);
-  if (manifestThemes.length > 0 && !manifestThemes.some((t) => t.id === parsed.themeId)) {
+  const alleThemes = await ladeUndBereinigePluginThemes(pluginStatus, optionen.backendHost);
+  if (alleThemes.length > 0 && !alleThemes.some((t) => t.id === parsed.themeId)) {
     return {
       ok: false,
       status: 404,

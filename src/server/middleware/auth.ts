@@ -144,6 +144,10 @@ export function requireAuth(repo: CoreRepository, config: CoreServerConfig) {
         res.status(401).json({ fehler: 'Benutzerkonto existiert nicht mehr.' });
         return;
       }
+      if (benutzer.konto.accountStatus && benutzer.konto.accountStatus !== 'ACTIVE') {
+        res.status(403).json({ fehler: 'Benutzerkonto ist gesperrt oder deaktiviert.' });
+        return;
+      }
 
       req.coreAuth = {
         user: benutzer.konto,
@@ -155,6 +159,26 @@ export function requireAuth(repo: CoreRepository, config: CoreServerConfig) {
       next(err);
     }
   };
+}
+
+/**
+ * Löst eine optionale Session für öffentliche Routen auf, ohne Gäste abzuweisen (#33).
+ */
+export async function ermittleOptionalenBenutzer(
+  req: Request,
+  repo: CoreRepository,
+  config: CoreServerConfig
+): Promise<BenutzerKonto | null> {
+  const gefunden = extrahiereSessionToken(req);
+  if (!gefunden) return null;
+  const tokenHash = hashSessionToken(gefunden.token, config.sessionSecret);
+  const session = await repo.findeAktiveSession(tokenHash);
+  if (!session) return null;
+  const benutzer = await repo.findeBenutzerNachUuid(session.userUuid);
+  if (!benutzer || (benutzer.konto.accountStatus && benutzer.konto.accountStatus !== 'ACTIVE')) {
+    return null;
+  }
+  return benutzer.konto;
 }
 
 export function requireSysadmin() {

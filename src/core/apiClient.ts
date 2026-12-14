@@ -1,6 +1,11 @@
 import type {
   CoreStorageDefaultQuota,
+  PluginEntityRouteDef,
+  PluginHomeWidgetDef,
   PluginManifest,
+  PluginProfileTabDef,
+  PluginRollbackErgebnis,
+  PluginUpgradeErgebnis,
   PrivilegiertePluginPermission,
   RegisteredStorageDriverInfo,
 } from '../sdk/plugin.ts';
@@ -13,8 +18,11 @@ import type {
   NotificationEintrag,
   OeffentlicheEinladungInfo,
   PluginId,
+  ProfilSichtbarkeit,
+  RegistrierungsModus,
   TeamKontext,
   TeamRolle,
+  WartungsModusStatus,
 } from '../shared/types.ts';
 
 export interface PublicThemePluginDTO {
@@ -24,6 +32,13 @@ export interface PublicThemePluginDTO {
   themes: PluginThemePreset[];
 }
 
+export interface VerfuegbaresUserModulDTO {
+  pluginId: PluginId;
+  name: string;
+  kurzbeschreibung: string;
+  version: string;
+}
+
 export interface BootstrapStatusDTO {
   ersteinrichtungOffen: boolean;
   coreVersion: string;
@@ -31,6 +46,8 @@ export interface BootstrapStatusDTO {
   defaultLocale: string;
   instanzTheme: string;
   pluginThemes: PublicThemePluginDTO[];
+  registrationMode: RegistrierungsModus;
+  maintenance: WartungsModusStatus;
 }
 
 export interface SessionClubDTO extends ClubKontext {
@@ -48,12 +65,16 @@ export interface AuthMeDTO {
   clubs: SessionClubDTO[];
   teams: SessionTeamDTO[];
   scopeModules: {
+    user: PluginId[];
     clubs: Record<string, PluginId[]>;
     teams: Record<string, PluginId[]>;
   };
+  availableUserModules: VerfuegbaresUserModulDTO[];
   instanzTheme: string;
   pluginThemes: PublicThemePluginDTO[];
   ungeleseneNotifications: number;
+  maintenance: WartungsModusStatus;
+  registrationMode: RegistrierungsModus;
 }
 
 export interface RuntimePluginClientDTO {
@@ -71,17 +92,68 @@ export interface RuntimeManifestDTO {
   bundles: RuntimePluginClientDTO[];
 }
 
+export interface RuntimeExtensionsDTO {
+  homeWidgets: Array<{ pluginId: PluginId; pluginName: string; widget: PluginHomeWidgetDef }>;
+  profileTabs: Array<{ pluginId: PluginId; pluginName: string; tab: PluginProfileTabDef }>;
+  entityRoutes: Array<{ pluginId: PluginId; route: PluginEntityRouteDef }>;
+}
+
+export interface PublicPluginRouteEintragDTO {
+  pluginId: PluginId;
+  pluginName: string;
+  pathPrefix: string;
+  label: string;
+}
+
+export interface PublicRoutesDTO {
+  routes: PublicPluginRouteEintragDTO[];
+  profileTabs: Array<{ pluginId: PluginId; pluginName: string; tab: PluginProfileTabDef }>;
+}
+
 export interface InstalliertesPluginDTO {
   pluginId: PluginId;
   version: string;
   previousVersion: string | null;
+  activeInstallDir?: string;
+  previousInstallDir?: string | null;
   manifest: PluginManifest;
   enabledGlobally: boolean;
   approvedCapabilities: PrivilegiertePluginPermission[];
+  pendingCapabilities?: PrivilegiertePluginPermission[];
   sourceUrl: string | null;
   sha256: string | null;
   installedAt: string;
   lastError: string | null;
+}
+
+export interface GitHubReleaseCheckDTO {
+  repo: string;
+  currentVersion: string;
+  latestVersion: string | null;
+  latestTag: string | null;
+  updateAvailable: boolean;
+  releaseUrl: string | null;
+  releaseNotes: string | null;
+  publishedAt: string | null;
+  checkedAt: string;
+  cached: boolean;
+  fehler?: string;
+}
+
+export interface CoreUpdatePreFlightDTO {
+  unterstuetzt: boolean;
+  umgebung: 'lxc-systemd' | 'docker' | 'dev';
+  grund: string;
+}
+
+export interface CoreUpdateStatusDTO {
+  state: 'idle' | 'queued' | 'running' | 'success' | 'failed';
+  targetRef?: string;
+  requestedAt?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  message?: string;
+  logTail?: string;
 }
 
 export interface SystemStatusDTO {
@@ -99,6 +171,9 @@ export interface SystemStatusDTO {
   pluginsGesamt: number;
   pluginsAktiv: number;
   instanzTheme: string;
+  maintenance?: WartungsModusStatus;
+  registrationMode?: RegistrierungsModus;
+  anzahlBenutzer?: number;
 }
 
 export class CoreApiError extends Error {
@@ -179,6 +254,21 @@ export const coreApi = {
       method: 'POST',
       body: JSON.stringify({ kennung, passwort }),
     }),
+  registriere: (body: {
+    benutzername: string;
+    vollerName: string;
+    email: string;
+    passwort: string;
+  }) =>
+    apiJson<{ user: BenutzerKonto; token: string }>('/api/v2/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  loesePasswortResetEin: (token: string, neuesPasswort: string) =>
+    apiJson<{ ok: boolean }>('/api/v2/auth/reset-password', {
+      method: 'POST',
+      body: JSON.stringify({ token, neuesPasswort }),
+    }),
   logout: () => apiJson<{ ok: boolean }>('/api/v2/auth/logout', { method: 'POST' }),
   me: () => apiJson<AuthMeDTO>('/api/v2/auth/me'),
   aktualisiereProfil: (patch: {
@@ -186,11 +276,20 @@ export const coreApi = {
     email?: string;
     preferredLocale?: string;
     preferredTheme?: string | null;
+    profileVisibility?: ProfilSichtbarkeit;
   }) =>
     apiJson<{ user: BenutzerKonto }>('/api/v2/auth/me', {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
+  setzePersoenlichesModulAktiv: (pluginId: PluginId, enabled: boolean) =>
+    apiJson<{ ok: boolean; userModules: PluginId[] }>(
+      `/api/v2/auth/me/modules/${encodeURIComponent(pluginId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ enabled }),
+      }
+    ),
   aenderePasswort: (altesPasswort: string, neuesPasswort: string) =>
     apiJson<{ ok: boolean }>('/api/v2/auth/change-password', {
       method: 'POST',
@@ -224,13 +323,44 @@ export const coreApi = {
       method: 'POST',
     }),
 
-  // Plugin-Runtime
+  // Plugin-Runtime & Extension-Points
   holeRuntimeManifest: () => apiJson<RuntimeManifestDTO>('/api/v2/plugins/runtime/manifest'),
   holePublicManifest: () =>
     apiJson<{ bundles: RuntimePluginClientDTO[] }>('/api/v2/plugins/runtime/public-manifest'),
+  holeRuntimeExtensions: () => apiJson<RuntimeExtensionsDTO>('/api/v2/plugins/runtime/extensions'),
+  holePublicRoutes: () => apiJson<PublicRoutesDTO>('/api/v2/plugins/runtime/public-routes'),
 
   // Minimaler System-Notfall-Admin (/admin/system/recovery)
   holeSystemStatus: () => apiJson<SystemStatusDTO>('/api/v2/admin/system/status'),
+  holeWartungUndUpdate: () =>
+    apiJson<{
+      maintenance: WartungsModusStatus;
+      preFlight: CoreUpdatePreFlightDTO;
+      updateStatus: CoreUpdateStatusDTO;
+    }>('/api/v2/admin/system/maintenance'),
+  setzeWartungsModus: (payload: {
+    aktiv: boolean;
+    nachricht?: string;
+    voraussichtlichesEnde?: string | null;
+  }) =>
+    apiJson<{ maintenance: WartungsModusStatus }>('/api/v2/admin/system/maintenance', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  pruefeCoreUpdates: (force = false) =>
+    apiJson<{
+      release: GitHubReleaseCheckDTO;
+      preFlight: CoreUpdatePreFlightDTO;
+      updateStatus: CoreUpdateStatusDTO;
+    }>(`/api/v2/admin/system/updates/check${force ? '?force=1' : ''}`),
+  starteCoreUpdate: (targetRef: string) =>
+    apiJson<{ status: CoreUpdateStatusDTO; maintenance: WartungsModusStatus }>(
+      '/api/v2/admin/system/updates/trigger',
+      {
+        method: 'POST',
+        body: JSON.stringify({ targetRef }),
+      }
+    ),
   listeSystemPlugins: () =>
     apiJson<{ plugins: InstalliertesPluginDTO[] }>('/api/v2/admin/system/plugins'),
   installierePluginArchiv: (payload: {
@@ -244,6 +374,27 @@ export const coreApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  upgradeSystemPlugin: (
+    pluginId: string,
+    payload: {
+      archiveBase64?: string;
+      fileName?: string;
+      archiveUrl?: string;
+      autoApproveCapabilities?: boolean;
+    }
+  ) =>
+    apiJson<{ plugin: InstalliertesPluginDTO; upgrade: PluginUpgradeErgebnis }>(
+      `/api/v2/admin/system/plugins/${encodeURIComponent(pluginId)}/upgrade`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  rollbackSystemPlugin: (pluginId: string) =>
+    apiJson<{ plugin: InstalliertesPluginDTO; rollback: PluginRollbackErgebnis }>(
+      `/api/v2/admin/system/plugins/${encodeURIComponent(pluginId)}/rollback`,
+      { method: 'POST' }
+    ),
   aktualisiereSystemPlugin: (
     pluginId: string,
     patch: { enabledGlobally?: boolean; approvedCapabilities?: PrivilegiertePluginPermission[] }

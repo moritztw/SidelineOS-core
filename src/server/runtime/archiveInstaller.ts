@@ -5,11 +5,13 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import {
   SIDELINE_SDK_VERSION,
+  istPrivilegierteCapability,
   type PluginManifest,
   type PluginNavigationManifest,
+  type PluginRollbackErgebnis,
+  type PluginUpgradeErgebnis,
   type PrivilegiertePluginPermission,
 } from '../../sdk/plugin.ts';
-import { istPrivilegierteCapability } from '../../sdk/plugin.ts';
 import type { CoreServerConfig } from '../config.ts';
 import type { CoreRepository, InstalliertesPluginDatensatz } from '../db/coreRepository.ts';
 import type { PluginRuntimeLoader } from '../plugins/runtimeLoader.ts';
@@ -20,6 +22,8 @@ export interface TarDateiEintrag {
 }
 
 const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024; // 50 MiB
+const MAX_BEHALTENE_ALTE_VERSIONEN = 2;
+const RESERVIERTE_PUBLIC_PREFIXE = ['/api', '/admin', '/settings', '/login', '/register', '/invite', '/share', '/modul'];
 
 /**
  * Minimalistischer USTAR-`.tar.gz`-Entpacker ohne externe Abhängigkeiten (KISS).
@@ -116,7 +120,7 @@ export function pruefeSichereArchivUrl(rawUrl: string): URL {
 }
 
 /**
- * Prüft ein SDK-v2.0-Manifest strikt gegen die 4-Ebenen-Navigations- und Sicherheitsregeln.
+ * Prüft ein SDK-v2.0-Manifest strikt gegen die 4-Ebenen-Navigations-, Extension-Point- und Sicherheitsregeln.
  */
 export function validierePluginManifestV2(raw: unknown): PluginManifest {
   if (!raw || typeof raw !== 'object') {
@@ -130,9 +134,12 @@ export function validierePluginManifestV2(raw: unknown): PluginManifest {
   if (!m.name?.trim() || !m.version?.trim()) {
     throw new Error('Manifest benötigt "name" und "version".');
   }
+  if (!/^[a-zA-Z0-9._+-]{1,48}$/.test(m.version.trim()) || m.version.includes('..')) {
+    throw new Error('Ungültige Versionsangabe im Manifest.');
+  }
   if (m.sdkVersion !== SIDELINE_SDK_VERSION) {
     throw new Error(
-      `Inkompatible SDK-Version "${String(m.sdkVersion)}". SidelineOS-core v0.2.0 erfordert sdkVersion "${SIDELINE_SDK_VERSION}".`
+      `Inkompatible SDK-Version "${String(m.sdkVersion)}". SidelineOS-core erfordert sdkVersion "${SIDELINE_SDK_VERSION}".`
     );
   }
   if (!Array.isArray(m.permissions)) {
@@ -151,6 +158,12 @@ export function validierePluginManifestV2(raw: unknown): PluginManifest {
     );
   }
 
+  for (const s of nav.scopes) {
+    if (!['user', 'club', 'team', 'global'].includes(String(s))) {
+      throw new Error(`Ungültiger Scope "${String(s)}" in "navigation.scopes".`);
+    }
+  }
+
   if (nav.sidebarGroups && nav.sidebarGroups.length > 3) {
     throw new Error('Navigations-Vertrag verletzt: Maximal 3 Sidebar-Gruppen pro Plugin erlaubt.');
   }
@@ -166,13 +179,96 @@ export function validierePluginManifestV2(raw: unknown): PluginManifest {
     throw new Error('Manifest-Feld "navigation.layout" erlaubt nur "standard" oder "wide".');
   }
 
+  if (m.widgets !== undefined) {
+    if (!Array.isArray(m.widgets) || m.widgets.length > 6) {
+      throw new Error('Manifest-Feld "widgets" darf maximal 6 Start-Hub-Widgets deklarieren.');
+    }
+    for (const w of m.widgets) {
+      if (!w || typeof w.id !== 'string' || !w.id.trim() || typeof w.title !== 'string' || !w.title.trim()) {
+        throw new Error('Jedes Widget im Manifest benötigt eine gültige "id" und "title".');
+      }
+      if (!Array.isArray(w.scopes) || w.scopes.length === 0) {
+        throw new Error(`Widget "${w.id}" benötigt mindestens einen gültigen Scope (user|club|team).`);
+      }
+    }
+  }
+
+  if (m.profileTabs !== undefined) {
+    if (!Array.isArray(m.profileTabs) || m.profileTabs.length > 6) {
+      throw new Error('Manifest-Feld "profileTabs" darf maximal 6 Profil-Tabs deklarieren.');
+    }
+    for (const tab of m.profileTabs) {
+      if (!tab || typeof tab.id !== 'string' || !tab.id.trim() || typeof tab.label !== 'string' || !tab.label.trim()) {
+        throw new Error('Jeder Profil-Tab benötigt "id", "label" und "routeSegment".');
+      }
+    }
+  }
+
+  if (m.publicRoutes !== undefined) {
+    if (!Array.isArray(m.publicRoutes) || m.publicRoutes.length > 6) {
+      throw new Error('Manifest-Feld "publicRoutes" darf maximal 6 öffentliche Routen-Präfixe deklarieren.');
+    }
+    for (const pr of m.publicRoutes) {
+      const prefix = typeof pr?.pathPrefix === 'string' ? pr.pathPrefix.trim() : '';
+      if (!/^\/[a-z0-9][a-z0-9/_-]{0,60}$/i.test(prefix) || prefix.includes('..')) {
+        throw new Error(`Ungültiger öffentlicher Routen-Präfix "${prefix}".`);
+      }
+      if (RESERVIERTE_PUBLIC_PREFIXE.some((r) => prefix === r || prefix.startsWith(`${r}/`))) {
+        throw new Error(`Öffentlicher Routen-Präfix "${prefix}" kollidiert mit einer reservierten Core-Route.`);
+      }
+    }
+  }
+
   return m as PluginManifest;
 }
 
 /**
- * Minimaler, gehärteter Core-Archiv-Installer (v0.2.0):
- * - Nur `.tar.gz`-Archiv-Installation (Upload, sichere https:-URL oder lokaler Bootstrap-Pfad).
- * - Kein git, kein npm, kein Store-Browser und kein Update-Checker im Core!
+ * Berechnet beim Plugin-Upgrade sicher den Capability-Diff (#32):
+ * - Bereits freigegebene privilegierte Rechte bleiben erhalten, solange sie noch angefordert werden.
+ * - Neu hinzugekommene privilegierte Rechte werden NICHT still freigegeben, sondern als ausstehend markiert.
+ */
+export function berechneUpgradeCapabilities(params: {
+  angefordert: readonly PrivilegiertePluginPermission[];
+  bisherFreigegeben: readonly PrivilegiertePluginPermission[];
+  autoApproveCapabilities?: boolean;
+}): {
+  approvedCapabilities: PrivilegiertePluginPermission[];
+  pendingCapabilities: PrivilegiertePluginPermission[];
+} {
+  const angefordertSet = new Set(params.angefordert);
+  if (params.autoApproveCapabilities) {
+    return {
+      approvedCapabilities: Array.from(angefordertSet),
+      pendingCapabilities: [],
+    };
+  }
+
+  const bisherSet = new Set(params.bisherFreigegeben);
+  const approvedCapabilities: PrivilegiertePluginPermission[] = [];
+  const pendingCapabilities: PrivilegiertePluginPermission[] = [];
+
+  for (const cap of angefordertSet) {
+    if (bisherSet.has(cap)) {
+      approvedCapabilities.push(cap);
+    } else {
+      pendingCapabilities.push(cap);
+    }
+  }
+
+  return { approvedCapabilities, pendingCapabilities };
+}
+
+async function existiertPfad(pfad: string): Promise<boolean> {
+  try {
+    await fs.stat(pfad);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Gehärteter Core-Archiv-Installer mit atomarem Blue/Green-Upgrade & Rollback (#32).
  */
 export class MinimalArchiveInstaller {
   constructor(
@@ -182,11 +278,46 @@ export class MinimalArchiveInstaller {
     private readonly fetchFn: typeof fetch = fetch
   ) {}
 
+  private async bereinigeAlteVersionen(
+    pluginId: string,
+    behalten: readonly (string | null | undefined)[]
+  ): Promise<void> {
+    const basisRoot = path.resolve(this.config.pluginDataDir);
+    const pluginDir = path.resolve(basisRoot, pluginId);
+    if (!pluginDir.startsWith(basisRoot + path.sep)) return;
+
+    const geschuetzt = new Set(behalten.filter((v): v is string => Boolean(v && v.trim())));
+    const eintraege = await fs.readdir(pluginDir, { withFileTypes: true }).catch(() => []);
+    const kandidaten: Array<{ name: string; mtimeMs: number }> = [];
+
+    for (const ent of eintraege) {
+      if (!ent.isDirectory()) continue;
+      if (ent.name.startsWith('.staging-')) {
+        await fs.rm(path.join(pluginDir, ent.name), { recursive: true, force: true }).catch(() => undefined);
+        continue;
+      }
+      if (geschuetzt.has(ent.name)) continue;
+      const st = await fs.stat(path.join(pluginDir, ent.name)).catch(() => null);
+      kandidaten.push({ name: ent.name, mtimeMs: st?.mtimeMs ?? 0 });
+    }
+
+    kandidaten.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const verbleibendFrei = Math.max(0, MAX_BEHALTENE_ALTE_VERSIONEN - Math.max(0, geschuetzt.size - 1));
+    for (const alt of kandidaten.slice(verbleibendFrei)) {
+      const voll = path.resolve(pluginDir, alt.name);
+      if (voll.startsWith(pluginDir + path.sep)) {
+        await fs.rm(voll, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+  }
+
   async installiereAusBuffer(params: {
     archiveBuffer: Buffer;
     sourceUrl?: string | null;
     autoEnable?: boolean;
     autoApproveCapabilities?: boolean;
+    erwartetePluginId?: string;
+    istUpgrade?: boolean;
   }): Promise<InstalliertesPluginDatensatz> {
     const sha256 = crypto.createHash('sha256').update(params.archiveBuffer).digest('hex');
     const eintraege = entpackeTarGzBuffer(params.archiveBuffer);
@@ -207,53 +338,147 @@ export class MinimalArchiveInstaller {
       JSON.parse(manifestEintrag.daten.toString('utf8')) as unknown
     );
 
+    if (params.erwartetePluginId && manifest.id !== params.erwartetePluginId) {
+      throw new Error(
+        `Upgrade-Archiv gehört zu Plugin "${manifest.id}", erwartet wurde "${params.erwartetePluginId}".`
+      );
+    }
+
+    const vorhanden = await this.repo.findePlugin(manifest.id);
     const basisRoot = path.resolve(this.config.pluginDataDir);
-    const zielVerzeichnis = path.resolve(basisRoot, manifest.id, manifest.version);
-    if (!zielVerzeichnis.startsWith(basisRoot + path.sep)) {
+    const pluginBasisDir = path.resolve(basisRoot, manifest.id);
+    if (!pluginBasisDir.startsWith(basisRoot + path.sep)) {
       throw new Error('Ungültiges Zielverzeichnis für Plugin-Installation.');
     }
 
-    await fs.rm(zielVerzeichnis, { recursive: true, force: true });
-    await fs.mkdir(zielVerzeichnis, { recursive: true });
+    await fs.mkdir(pluginBasisDir, { recursive: true });
 
-    for (const eintrag of eintraege) {
-      const rel =
-        rootPrefix && eintrag.pfad.startsWith(rootPrefix)
-          ? eintrag.pfad.slice(rootPrefix.length)
-          : eintrag.pfad;
-      if (!rel || rel.includes('..') || path.isAbsolute(rel)) continue;
+    // [1] Atomares Staging-Entpacken: Live-Verzeichnis bleibt bei Fehlern 100 % unberührt (#32)
+    const stagingName = `.staging-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    const stagingDir = path.resolve(pluginBasisDir, stagingName);
+    await fs.mkdir(stagingDir, { recursive: true });
 
-      const vollPfad = path.resolve(zielVerzeichnis, rel);
-      if (!vollPfad.startsWith(zielVerzeichnis + path.sep)) {
-        throw new Error(`Path-Traversal im Plugin-Archiv blockiert: ${eintrag.pfad}`);
+    let zielVerzeichnis: string | null = null;
+    try {
+      for (const eintrag of eintraege) {
+        const rel =
+          rootPrefix && eintrag.pfad.startsWith(rootPrefix)
+            ? eintrag.pfad.slice(rootPrefix.length)
+            : eintrag.pfad;
+        if (!rel || rel.includes('..') || path.isAbsolute(rel)) continue;
+
+        const vollPfad = path.resolve(stagingDir, rel);
+        if (!vollPfad.startsWith(stagingDir + path.sep)) {
+          throw new Error(`Path-Traversal im Plugin-Archiv blockiert: ${eintrag.pfad}`);
+        }
+        await fs.mkdir(path.dirname(vollPfad), { recursive: true });
+        await fs.writeFile(vollPfad, eintrag.daten);
       }
-      await fs.mkdir(path.dirname(vollPfad), { recursive: true });
-      await fs.writeFile(vollPfad, eintrag.daten);
+
+      // Eindeutigen Zielordner bestimmen (vermeidet In-Place-Löschung & Node-ESM-Cache-Kollisionen)
+      let zielDirName = manifest.version;
+      if (
+        vorhanden?.activeInstallDir === zielDirName ||
+        (await existiertPfad(path.resolve(pluginBasisDir, zielDirName)))
+      ) {
+        zielDirName = `${manifest.version}-${Date.now()}`;
+      }
+      zielVerzeichnis = path.resolve(pluginBasisDir, zielDirName);
+      if (!zielVerzeichnis.startsWith(pluginBasisDir + path.sep)) {
+        throw new Error('Ungültiges Zielverzeichnis für Plugin-Version.');
+      }
+
+      await fs.rename(stagingDir, zielVerzeichnis);
+
+      // [2] Capability-Diff: Bestehende Freigaben behalten, neue privilegierte Rechte als ausstehend markieren
+      const angefordertePrivilegien = manifest.permissions.filter(istPrivilegierteCapability);
+      const { approvedCapabilities, pendingCapabilities } = vorhanden
+        ? berechneUpgradeCapabilities({
+            angefordert: angefordertePrivilegien,
+            bisherFreigegeben: vorhanden.approvedCapabilities,
+            autoApproveCapabilities: params.autoApproveCapabilities,
+          })
+        : {
+            approvedCapabilities: params.autoApproveCapabilities ? angefordertePrivilegien : [],
+            pendingCapabilities: params.autoApproveCapabilities ? [] : angefordertePrivilegien,
+          };
+
+      const nextEnabled =
+        vorhanden && params.istUpgrade && params.autoEnable === undefined
+          ? vorhanden.enabledGlobally
+          : params.autoEnable !== undefined
+            ? Boolean(params.autoEnable)
+            : Boolean(vorhanden?.enabledGlobally);
+
+      // [3] Atomarer DB-Switch + Live-Backend-Load mit automatischem Rollback bei Ladefehler
+      const gespeichert = await this.repo.speichereInstalliertesPlugin({
+        manifest,
+        enabledGlobally: nextEnabled,
+        approvedCapabilities,
+        pendingCapabilities,
+        activeInstallDir: zielDirName,
+        previousVersion: vorhanden ? vorhanden.version : null,
+        previousInstallDir: vorhanden ? vorhanden.activeInstallDir : null,
+        sourceUrl: params.sourceUrl ?? null,
+        sha256,
+      });
+
+      if (gespeichert.enabledGlobally) {
+        try {
+          await this.runtimeLoader.ladeBackendPlugin(
+            gespeichert.pluginId,
+            gespeichert.activeInstallDir
+          );
+        } catch (loadErr) {
+          // Sofortiger Rollback auf vorherige Live-Version, falls das neue Bundle nicht startet
+          if (vorhanden) {
+            await this.repo.speichereInstalliertesPlugin({
+              manifest: vorhanden.manifest,
+              enabledGlobally: vorhanden.enabledGlobally,
+              approvedCapabilities: vorhanden.approvedCapabilities,
+              pendingCapabilities: vorhanden.pendingCapabilities,
+              activeInstallDir: vorhanden.activeInstallDir,
+              previousVersion: vorhanden.previousVersion,
+              previousInstallDir: vorhanden.previousInstallDir,
+              sourceUrl: vorhanden.sourceUrl,
+              sha256: vorhanden.sha256,
+            });
+            if (vorhanden.enabledGlobally) {
+              await this.runtimeLoader
+                .ladeBackendPlugin(vorhanden.pluginId, vorhanden.activeInstallDir)
+                .catch(() => undefined);
+            }
+          }
+          await fs.rm(zielVerzeichnis, { recursive: true, force: true }).catch(() => undefined);
+          throw new Error(
+            `Neues Plugin-Bundle konnte nicht geladen werden (Rollback ausgeführt): ${
+              loadErr instanceof Error ? loadErr.message : String(loadErr)
+            }`
+          );
+        }
+      }
+
+      // [4] Alte Versionen aufräumen (aktive + vorherige Version behalten)
+      await this.bereinigeAlteVersionen(gespeichert.pluginId, [
+        gespeichert.activeInstallDir,
+        gespeichert.previousInstallDir,
+      ]);
+
+      return gespeichert;
+    } catch (err) {
+      await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+      throw err;
     }
-
-    const angefordertePrivilegien = manifest.permissions.filter(istPrivilegierteCapability);
-    const approvedCapabilities: PrivilegiertePluginPermission[] = params.autoApproveCapabilities
-      ? angefordertePrivilegien
-      : [];
-
-    const gespeichert = await this.repo.speichereInstalliertesPlugin({
-      manifest,
-      enabledGlobally: Boolean(params.autoEnable),
-      approvedCapabilities,
-      sourceUrl: params.sourceUrl ?? null,
-      sha256,
-    });
-
-    if (gespeichert.enabledGlobally) {
-      await this.runtimeLoader.ladeBackendPlugin(gespeichert.pluginId, gespeichert.version);
-    }
-
-    return gespeichert;
   }
 
   async installiereAusUrl(
     rawUrl: string,
-    optionen: { autoEnable?: boolean; autoApproveCapabilities?: boolean } = {}
+    optionen: {
+      autoEnable?: boolean;
+      autoApproveCapabilities?: boolean;
+      erwartetePluginId?: string;
+      istUpgrade?: boolean;
+    } = {}
   ): Promise<InstalliertesPluginDatensatz> {
     const url = pruefeSichereArchivUrl(rawUrl);
     const antwort = await this.fetchFn(url.toString(), {
@@ -268,6 +493,108 @@ export class MinimalArchiveInstaller {
       sourceUrl: url.toString(),
       ...optionen,
     });
+  }
+
+  /**
+   * Atomares Blue/Green-Upgrade eines bestehenden Plugins (#32).
+   * Behält Daten, Scope-Aktivierungen und bereits freigegebene Capabilities.
+   */
+  async upgradePlugin(
+    pluginId: string,
+    source: {
+      archiveBuffer?: Buffer | Uint8Array;
+      archiveUrl?: string;
+      sourceLabel?: string;
+      autoApproveCapabilities?: boolean;
+    }
+  ): Promise<PluginUpgradeErgebnis> {
+    const vorhanden = await this.repo.findePlugin(pluginId);
+    if (!vorhanden) {
+      throw new Error(`Plugin "${pluginId}" ist nicht installiert und kann nicht aktualisiert werden.`);
+    }
+
+    let gespeichert: InstalliertesPluginDatensatz;
+    if (source.archiveBuffer) {
+      gespeichert = await this.installiereAusBuffer({
+        archiveBuffer: Buffer.from(source.archiveBuffer),
+        sourceUrl: source.sourceLabel ?? 'upgrade:upload',
+        erwartetePluginId: pluginId,
+        istUpgrade: true,
+        autoApproveCapabilities: source.autoApproveCapabilities,
+      });
+    } else if (source.archiveUrl?.trim()) {
+      gespeichert = await this.installiereAusUrl(source.archiveUrl.trim(), {
+        erwartetePluginId: pluginId,
+        istUpgrade: true,
+        autoApproveCapabilities: source.autoApproveCapabilities,
+      });
+    } else {
+      throw new Error('Für ein Plugin-Upgrade wird ein Archiv (Buffer) oder eine https://-URL benötigt.');
+    }
+
+    return {
+      pluginId: gespeichert.pluginId,
+      version: gespeichert.version,
+      previousVersion: gespeichert.previousVersion,
+      approvedCapabilities: gespeichert.approvedCapabilities,
+      pendingCapabilities: gespeichert.pendingCapabilities,
+      reloadRequired: true,
+    };
+  }
+
+  /**
+   * Sofortiger Blue/Green-Rollback auf die vorherige installierte Plugin-Version (#32).
+   */
+  async rollbackPlugin(pluginId: string): Promise<PluginRollbackErgebnis> {
+    const vorhanden = await this.repo.findePlugin(pluginId);
+    if (!vorhanden) {
+      throw new Error(`Plugin "${pluginId}" nicht gefunden.`);
+    }
+    const zielDirName = vorhanden.previousInstallDir ?? vorhanden.previousVersion;
+    if (!zielDirName || !vorhanden.previousVersion) {
+      throw new Error(`Für Plugin "${pluginId}" ist keine vorherige Version für einen Rollback vorhanden.`);
+    }
+
+    const zielPfad = this.runtimeLoader.loesePluginVersionVerzeichnisAuf(pluginId, zielDirName);
+    if (!zielPfad || !(await existiertPfad(path.join(zielPfad, 'plugin.json')))) {
+      throw new Error(
+        `Dateien der Vorgängerversion (${vorhanden.previousVersion}) sind nicht mehr auf dem Datenträger vorhanden.`
+      );
+    }
+
+    const altesManifest = validierePluginManifestV2(
+      JSON.parse(await fs.readFile(path.join(zielPfad, 'plugin.json'), 'utf8')) as unknown
+    );
+    const erlaubteAltCaps = new Set(altesManifest.permissions.filter(istPrivilegierteCapability));
+    const behaltenApproved = vorhanden.approvedCapabilities.filter((c) => erlaubteAltCaps.has(c));
+
+    const aktualisiert = await this.repo.aktualisierePluginStatus(pluginId, {
+      version: altesManifest.version,
+      previousVersion: vorhanden.version,
+      activeInstallDir: zielDirName,
+      previousInstallDir: vorhanden.activeInstallDir,
+      manifest: altesManifest,
+      approvedCapabilities: behaltenApproved,
+      pendingCapabilities: [],
+      lastError: null,
+    });
+
+    if (!aktualisiert) {
+      throw new Error(`Rollback für Plugin "${pluginId}" konnte nicht gespeichert werden.`);
+    }
+
+    if (aktualisiert.enabledGlobally) {
+      await this.runtimeLoader.ladeBackendPlugin(pluginId, aktualisiert.activeInstallDir);
+    }
+
+    return {
+      pluginId,
+      version: aktualisiert.version,
+      rolledBackFromVersion: vorhanden.version,
+      reloadRequired: true,
+      dbHinweis:
+        'Code und Manifest wurden zurückgerollt. Vorwärtsgerichtete Datenbankmigrationen des Plugins werden nicht automatisch rückgängig gemacht.',
+    };
   }
 
   async deinstallierePlugin(pluginId: string): Promise<boolean> {
