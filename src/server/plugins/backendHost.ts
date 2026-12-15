@@ -422,6 +422,8 @@ export class PluginBackendHost {
           ? this.storageBroker.erstelleSpacePluginScope({
               space: params.space,
               manifest: params.plugin.manifest,
+              user: params.user,
+              effectiveRole: params.effectiveRole,
             })
           : undefined;
 

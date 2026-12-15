@@ -1504,4 +1504,547 @@ describe('Abstrakter StorageBroker (SDK v3.0 / Unified Spaces), Archiv-ReadOnly,
 
     appBundle.pluginHost.entferneBackendPlugin('storage-space-quota-provider');
   });
+
+  it('Multi-Pool & 2-Ebenen-Migration (Handshake Teil B): targetNodeId, listAvailablePools, getObjectLocations, migrateObjects & copyObjectsToScope inkl. Gateway', async () => {
+    const coach = await appBundle.repo.erstelleBenutzer(
+      { benutzername: 'mp_coach', vollerName: 'MultiPool Coach', email: 'mp-coach@test.de' },
+      hashPasswort('Geheim1234!')
+    );
+    const otherUser = await appBundle.repo.erstelleBenutzer(
+      { benutzername: 'mp_other', vollerName: 'MultiPool Other', email: 'mp-other@test.de' },
+      hashPasswort('Geheim1234!')
+    );
+    const member = await appBundle.repo.erstelleBenutzer(
+      { benutzername: 'mp_member', vollerName: 'MultiPool Member', email: 'mp-member@test.de' },
+      hashPasswort('Geheim1234!')
+    );
+
+    await appBundle.repo.setzeUserSpeicherQuota(coach.uuid, {
+      quotaBytes: 10_000,
+      softLimitPercent: 85,
+    });
+
+    const clubSpace = await appBundle.repo.erstelleSpace({
+      slug: 'mp-club',
+      name: 'MP Club',
+      kind: 'club',
+      storageQuotaBytes: 5_000,
+    });
+    const teamSpace = await appBundle.repo.erstelleSpace({
+      slug: 'mp-team',
+      name: 'MP Team',
+      kind: 'team',
+      parentSpaceId: clubSpace.id,
+      storageMode: 'inherit_parent',
+    });
+    const foreignSpace = await appBundle.repo.erstelleSpace({
+      slug: 'mp-foreign',
+      name: 'MP Foreign',
+      kind: 'club',
+      storageQuotaBytes: 50_000,
+    });
+
+    await appBundle.repo.speichereSpaceMitgliedschaft({
+      userUuid: coach.uuid,
+      spaceId: clubSpace.id,
+      rolle: 'SPACE_ADMIN',
+    });
+    await appBundle.repo.speichereSpaceMitgliedschaft({
+      userUuid: member.uuid,
+      spaceId: teamSpace.id,
+      rolle: 'MEMBER',
+    });
+
+    // Multi-Driver mit System-, Space-BYO-, geerbtem Club-BYO-, User-BYO-, Foreign-BYO- und READONLY-Node
+    const mpNodes: StorageDriverNodeDescriptor[] = [
+      {
+        driverId: 'mp-s3',
+        nodeId: 'sys-hot',
+        qualifiedNodeId: 'mp-s3:sys-hot',
+        label: 'System Hot',
+        status: 'ACTIVE',
+        isDefault: true,
+        ownerScope: 'system',
+      },
+      {
+        driverId: 'mp-s3',
+        nodeId: 'club-archive',
+        qualifiedNodeId: 'mp-s3:club-archive',
+        label: 'Club Hetzner Archiv',
+        status: 'ACTIVE',
+        isDefault: false,
+        ownerScope: `space:${clubSpace.id}`,
+      },
+      {
+        driverId: 'mp-s3',
+        nodeId: 'team-byo',
+        qualifiedNodeId: 'mp-s3:team-byo',
+        label: 'Team R2 Hot',
+        status: 'ACTIVE',
+        isDefault: false,
+        ownerScope: `space:${teamSpace.id}`,
+      },
+      {
+        driverId: 'mp-s3',
+        nodeId: 'team-draining',
+        qualifiedNodeId: 'mp-s3:team-draining',
+        label: 'Team Alt-Bucket',
+        status: 'DRAINING',
+        isDefault: false,
+        ownerScope: `space:${teamSpace.id}`,
+      },
+      {
+        driverId: 'mp-s3',
+        nodeId: 'coach-byo',
+        qualifiedNodeId: 'mp-s3:coach-byo',
+        label: 'Coach Privat-Bucket',
+        status: 'ACTIVE',
+        isDefault: false,
+        ownerScope: `user:${coach.uuid}`,
+      },
+      {
+        driverId: 'mp-s3',
+        nodeId: 'foreign-byo',
+        qualifiedNodeId: 'mp-s3:foreign-byo',
+        label: 'Fremder Verein',
+        status: 'ACTIVE',
+        isDefault: false,
+        ownerScope: `space:${foreignSpace.id}`,
+      },
+    ];
+
+    const mpDriverPlugin = definiereBackendPlugin({
+      manifest: {
+        id: 'mp-driver-s3',
+        name: 'MP S3 Driver',
+        kurzbeschreibung: 'Test Multi-Pool Driver',
+        version: '0.3.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        minCoreVersion: '0.3.0',
+        catalogCategory: 'core',
+        icon: 'hard-drive',
+        permissions: ['storage:driver'],
+        navigation: { surface: 'system', scopes: ['global'] },
+      },
+      storageDriver: {
+        driverId: 'mp-s3',
+        label: 'Driver mp-s3',
+        capabilities: { directPresignedUrls: true, multipartUpload: true },
+        async listNodes() {
+          return mpNodes;
+        },
+        async healthCheck() {
+          return { ok: true, nachricht: 'OK', latencyMs: 5 };
+        },
+        async statObject() {
+          return null;
+        },
+        async listObjects() {
+          return { objects: [], isTruncated: false };
+        },
+        async readObjectStream() {
+          return { body: new Uint8Array(), size: 0 };
+        },
+        async writeObjectStream({ key, body }) {
+          return { key, size: body.byteLength };
+        },
+        async deleteObject() {},
+      },
+    });
+
+    const recordedUploads: Array<{ nodeId: string; key: string; entityUri?: string; ownerScope?: string }> = [];
+    const recordedMigrations: Array<{
+      ownerScope: string;
+      pluginId: string;
+      targetNodeId: string;
+      objectKeys?: string[];
+      entityUri?: string;
+    }> = [];
+    const recordedCopies: Array<{
+      sourceOwnerScope: string;
+      targetOwnerScope: string;
+      targetNodeId: string;
+      items: Array<{ sourceKey: string; targetKey: string; entityUri?: string }>;
+    }> = [];
+
+    const mpProviderPlugin = definiereBackendPlugin({
+      manifest: {
+        id: 'mp-storage-provider',
+        name: 'MP Storage Provider',
+        kurzbeschreibung: 'Test Storage Provider mit Multi-Pool & 2-Ebenen-Migration',
+        version: '0.3.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        minCoreVersion: '0.3.0',
+        catalogCategory: 'core',
+        icon: 'hard-drive',
+        permissions: ['storage:provider'],
+        navigation: { surface: 'system', scopes: ['global'] },
+      },
+      storageProvider: {
+        ...erstelleMockStorageAdapter(providerAufrufe),
+        providerId: 'mp-storage',
+        presignUpload: async (p) => {
+          recordedUploads.push({
+            nodeId: p.nodeId,
+            key: p.key,
+            entityUri: p.entityUri,
+            ownerScope: p.ownerScope,
+          });
+          return { url: `https://mock-s3/${p.nodeId}/${p.key}?upload=1`, key: p.key, expiresIn: p.expiresInSeconds };
+        },
+        resolveObjectLocations: async (p) =>
+          (p.objectKeys ?? [`${p.prefix ?? ''}sample.mp4`]).map((k) => ({
+            objectKey: k,
+            nodeId: 'mp-s3:team-byo',
+            driverId: 'mp-s3',
+            poolType: 'byo' as const,
+            ownerScope: p.ownerScope,
+            pluginId: p.pluginId,
+            entityUri: p.entityUri ?? 'sideline://video/clip/42',
+            sizeBytes: 2048,
+          })),
+        migrateObjects: async (p) => {
+          recordedMigrations.push({
+            ownerScope: p.ownerScope,
+            pluginId: p.pluginId,
+            targetNodeId: p.targetNodeId,
+            objectKeys: p.objectKeys,
+            entityUri: p.entityUri,
+          });
+          return {
+            jobId: 'mig-job-1',
+            targetNodeId: p.targetNodeId,
+            migratedCount: p.objectKeys?.length ?? 1,
+            skippedCount: 0,
+            failedCount: 0,
+            bytesMoved: 4096,
+            cleanupScheduledAt: '2026-12-16T10:00:00Z',
+          };
+        },
+        copyObjectsAcrossScopes: async (p) => {
+          recordedCopies.push({
+            sourceOwnerScope: p.sourceOwnerScope,
+            targetOwnerScope: p.targetOwnerScope,
+            targetNodeId: p.targetNodeId,
+            items: p.items,
+          });
+          return {
+            targetOwnerScope: p.targetOwnerScope,
+            targetNodeId: p.targetNodeId,
+            copiedCount: p.items.length,
+            failedCount: 0,
+            bytesCopied: 3_000 * p.items.length,
+            items: p.items.map((item) => ({
+              sourceKey: item.sourceKey,
+              targetKey: item.targetKey,
+              sizeBytes: 3_000,
+              etag: '"etag-copy-1"',
+              nodeId: p.targetNodeId,
+            })),
+          };
+        },
+      },
+    });
+
+    const videoMpPlugin = definiereBackendPlugin({
+      manifest: {
+        id: 'video-mp',
+        name: 'Video MultiPool',
+        kurzbeschreibung: 'Video mit Multi-Pool & Cross-Scope-Kopie',
+        version: '0.3.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        minCoreVersion: '0.3.0',
+        catalogCategory: 'tactics',
+        icon: 'film',
+        permissions: ['storage:space-rw', 'storage:user-rw'],
+        navigation: { surface: 'app', scopes: ['space', 'user'], section: 'tactics' },
+      },
+      async handleRequest() {
+        return { status: 200, body: { ok: true } };
+      },
+    });
+
+    await appBundle.pluginHost.registriereBackendPlugin(mpDriverPlugin, ['storage:driver']);
+    await appBundle.pluginHost.registriereBackendPlugin(mpProviderPlugin, ['storage:provider']);
+    await appBundle.repo.speichereInstalliertesPlugin({
+      manifest: videoMpPlugin.manifest,
+      enabledGlobally: true,
+      approvedCapabilities: [],
+    });
+    await appBundle.pluginHost.registriereBackendPlugin(videoMpPlugin, []);
+    await appBundle.repo.setzeScopeModulAktiv('space', clubSpace.id, 'video-mp', true);
+    await appBundle.repo.setzeScopeModulAktiv('user', coach.uuid, 'video-mp', true);
+
+    const coachLogin = (await fetch(`${baseUrl}/api/v3/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kennung: 'mp_coach', passwort: 'Geheim1234!' }),
+    }).then((r) => r.json())) as { token: string };
+
+    const memberLogin = (await fetch(`${baseUrl}/api/v3/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kennung: 'mp_member', passwort: 'Geheim1234!' }),
+    }).then((r) => r.json())) as { token: string };
+
+    // 1) listAvailablePools über Gateway: sieht System + eigenen Team-BYO + geerbten Club-BYO, aber NICHT fremde BYO-Nodes
+    const poolsRes = await fetch(
+      `${baseUrl}/api/v3/plugins/video-mp/spaces/${teamSpace.id}/_storage/pools`,
+      { headers: { Authorization: `Bearer ${coachLogin.token}` } }
+    );
+    assert.equal(poolsRes.status, 200);
+    const poolsBody = (await poolsRes.json()) as {
+      pools: Array<{ qualifiedNodeId: string; poolType: string; inheritedFromSpaceId?: string | null }>;
+    };
+    const poolIds = poolsBody.pools.map((p) => p.qualifiedNodeId).sort();
+    assert.deepEqual(poolIds, [
+      'mp-s3:club-archive',
+      'mp-s3:sys-hot',
+      'mp-s3:team-byo',
+      'mp-s3:team-draining',
+    ]);
+    assert.equal(
+      poolsBody.pools.find((p) => p.qualifiedNodeId === 'mp-s3:club-archive')?.poolType,
+      'inherited'
+    );
+    assert.equal(
+      poolsBody.pools.find((p) => p.qualifiedNodeId === 'mp-s3:club-archive')?.inheritedFromSpaceId,
+      clubSpace.id
+    );
+    assert.equal(
+      poolsBody.pools.find((p) => p.qualifiedNodeId === 'mp-s3:team-byo')?.poolType,
+      'byo'
+    );
+
+    // 2) Upload gezielt auf eigenen BYO-Node inkl. entityUri & sizeBytes (BYO überspringt System-Quota!)
+    const byoUploadRes = await fetch(
+      `${baseUrl}/api/v3/plugins/video-mp/spaces/${teamSpace.id}/_storage/presign-upload`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${coachLogin.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          objectPath: 'games/week1.mp4',
+          contentType: 'video/mp4',
+          sizeBytes: 8_000, // größer als System-Quota (5000), aber auf eigenem BYO erlaubt!
+          targetNodeId: 'mp-s3:team-byo',
+          entityUri: 'sideline://video/clip/42',
+        }),
+      }
+    );
+    assert.equal(byoUploadRes.status, 200);
+    const byoUploadBody = (await byoUploadRes.json()) as {
+      nodeId: string;
+      objectPath: string;
+      key: string;
+    };
+    assert.equal(byoUploadBody.nodeId, 'mp-s3:team-byo');
+    assert.equal(byoUploadBody.objectPath, byoUploadBody.key);
+    assert.equal(recordedUploads[0]?.entityUri, 'sideline://video/clip/42');
+    assert.equal(recordedUploads[0]?.ownerScope, `space:${teamSpace.id}`);
+
+    // Fremder BYO-Node -> 403 STORAGE_NODE_SCOPE_MISMATCH
+    const foreignUploadRes = await fetch(
+      `${baseUrl}/api/v3/plugins/video-mp/spaces/${teamSpace.id}/_storage/presign-upload`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${coachLogin.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          objectPath: 'games/hack.mp4',
+          contentType: 'video/mp4',
+          targetNodeId: 'mp-s3:foreign-byo',
+        }),
+      }
+    );
+    assert.equal(foreignUploadRes.status, 403);
+
+    // DRAINING-Node als Ziel -> 409 STORAGE_NODE_UNAVAILABLE
+    const drainingRes = await fetch(
+      `${baseUrl}/api/v3/plugins/video-mp/spaces/${teamSpace.id}/_storage/presign-upload`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${coachLogin.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          objectPath: 'games/drain.mp4',
+          contentType: 'video/mp4',
+          targetNodeId: 'mp-s3:team-draining',
+        }),
+      }
+    );
+    assert.equal(drainingRes.status, 409);
+
+    // 3) getObjectLocations über Gateway (inkl. Path-Traversal-Schutz)
+    const locRes = await fetch(
+      `${baseUrl}/api/v3/plugins/video-mp/spaces/${teamSpace.id}/_storage/locations`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${memberLogin.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          objectKeys: ['games/week1.mp4'],
+          entityUri: 'sideline://video/clip/42',
+        }),
+      }
+    );
+    assert.equal(locRes.status, 200);
+    const locBody = (await locRes.json()) as {
+      locations: Array<{ objectKey: string; nodeId: string; poolType: string }>;
+    };
+    assert.equal(locBody.locations.length, 1);
+    assert.equal(locBody.locations[0]?.nodeId, 'mp-s3:team-byo');
+    assert.ok(locBody.locations[0]?.objectKey.endsWith('/plugins/video-mp/games/week1.mp4'));
+
+    const traversalLocRes = await fetch(
+      `${baseUrl}/api/v3/plugins/video-mp/spaces/${teamSpace.id}/_storage/locations`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${coachLogin.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ objectKeys: ['../andere-plugins/secret.mp4'] }),
+      }
+    );
+    assert.equal(traversalLocRes.status, 400);
+
+    // 4) Ebene 1: In-Scope-Migration auf geerbten Club-Archiv-Node (MEMBER -> 403, SPACE_ADMIN -> 200)
+    const memberMigrateRes = await fetch(
+      `${baseUrl}/api/v3/plugins/video-mp/spaces/${teamSpace.id}/_storage/migrate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${memberLogin.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          entityUri: 'sideline://video/clip/42',
+          targetNodeId: 'mp-s3:club-archive',
+        }),
+      }
+    );
+    assert.equal(memberMigrateRes.status, 403);
+
+    const adminMigrateRes = await fetch(
+      `${baseUrl}/api/v3/plugins/video-mp/spaces/${teamSpace.id}/_storage/migrate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${coachLogin.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          objectKeys: ['games/week1.mp4'],
+          entityUri: 'sideline://video/clip/42',
+          targetNodeId: 'mp-s3:club-archive',
+          cleanupDelayMinutes: 60,
+        }),
+      }
+    );
+    assert.equal(adminMigrateRes.status, 200);
+    const migrateBody = (await adminMigrateRes.json()) as { migratedCount: number; targetNodeId: string };
+    assert.equal(migrateBody.migratedCount, 1);
+    assert.equal(migrateBody.targetNodeId, 'mp-s3:club-archive');
+    assert.equal(recordedMigrations[0]?.ownerScope, `space:${teamSpace.id}`);
+
+    // 5) Ebene 2: Cross-Scope-Kopie aus ARCHIVIERTEM Team-Space in persönlichen User-Storage (erlaubt!)
+    await appBundle.repo.setzeSpaceStatus(teamSpace.id, 'ARCHIVED');
+
+    // Kopie in fremdes Benutzerkonto muss blockiert werden (403)
+    const otherUserCopyRes = await fetch(
+      `${baseUrl}/api/v3/plugins/video-mp/spaces/${teamSpace.id}/_storage/copy-to-scope`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${coachLogin.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          targetOwnerScope: `user:${otherUser.uuid}`,
+          items: [{ sourceKey: 'games/week1.mp4', targetKey: 'saved/week1.mp4' }],
+        }),
+      }
+    );
+    assert.equal(otherUserCopyRes.status, 403);
+
+    // Kopie in fremden Space ohne Schreibrecht muss blockiert werden (403)
+    const foreignSpaceCopyRes = await fetch(
+      `${baseUrl}/api/v3/plugins/video-mp/spaces/${teamSpace.id}/_storage/copy-to-scope`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${coachLogin.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          targetOwnerScope: `space:${foreignSpace.id}`,
+          items: [{ sourceKey: 'games/week1.mp4', targetKey: 'copied/week1.mp4' }],
+        }),
+      }
+    );
+    assert.equal(foreignSpaceCopyRes.status, 403);
+
+    // Kopie aus archiviertem Team-Space in eigenen System-User-Storage -> 200 & aktualisiert User-Quota-Verbrauch
+    const userCopyRes = await fetch(
+      `${baseUrl}/api/v3/plugins/video-mp/spaces/${teamSpace.id}/_storage/copy-to-scope`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${coachLogin.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          targetOwnerScope: `user:${coach.uuid}`,
+          items: [
+            {
+              sourceKey: 'games/week1.mp4',
+              targetKey: 'personal/week1.mp4',
+              entityUri: 'sideline://video/clip/personal-1',
+            },
+          ],
+        }),
+      }
+    );
+    assert.equal(userCopyRes.status, 200);
+    const userCopyBody = (await userCopyRes.json()) as {
+      copiedCount: number;
+      bytesCopied: number;
+      items: Array<{ sourceKey: string; targetKey: string }>;
+    };
+    assert.equal(userCopyBody.copiedCount, 1);
+    assert.equal(userCopyBody.bytesCopied, 3_000);
+    assert.ok(userCopyBody.items[0]?.targetKey.startsWith(`users/${coach.uuid}/plugins/video-mp/`));
+    assert.equal(recordedCopies[0]?.sourceOwnerScope, `space:${teamSpace.id}`);
+    assert.equal(recordedCopies[0]?.targetOwnerScope, `user:${coach.uuid}`);
+
+    const coachNachKopie = await appBundle.repo.findeBenutzerNachUuid(coach.uuid);
+    assert.equal(coachNachKopie?.konto.speicher?.usedBytes, 3_000);
+
+    // Locations-Abfrage auf archiviertem Space bleibt ebenfalls lesend offen
+    const archivedLocRes = await fetch(
+      `${baseUrl}/api/v3/plugins/video-mp/spaces/${teamSpace.id}/_storage/locations`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${coachLogin.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ objectKeys: ['games/week1.mp4'] }),
+      }
+    );
+    assert.equal(archivedLocRes.status, 200);
+
+    appBundle.pluginHost.entferneBackendPlugin('mp-driver-s3');
+    appBundle.pluginHost.entferneBackendPlugin('mp-storage-provider');
+    appBundle.pluginHost.entferneBackendPlugin('video-mp');
+  });
 });

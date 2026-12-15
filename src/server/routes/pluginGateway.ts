@@ -81,9 +81,48 @@ export function erstellePluginGatewayRouter(params: {
     const expiresInSeconds =
       typeof body.expiresInSeconds === 'number' ? body.expiresInSeconds : undefined;
 
+    const targetNodeId =
+      typeof body.targetNodeId === 'string' ? body.targetNodeId : undefined;
+    const entityUri = typeof body.entityUri === 'string' ? body.entityUri : undefined;
+    const objectKeys = Array.isArray(body.objectKeys)
+      ? body.objectKeys.filter((k): k is string => typeof k === 'string')
+      : undefined;
+    const prefix = typeof body.prefix === 'string' ? body.prefix : undefined;
+
     try {
+      if (req.method === 'GET' && subPfad === '/_storage/pools') {
+        const pools = await scope.listAvailablePools();
+        res.json({ pools });
+        return true;
+      }
+
+      if (req.method === 'POST' && subPfad === '/_storage/locations') {
+        const locations = await scope.getObjectLocations({
+          objectKeys,
+          entityUri,
+          prefix,
+        });
+        res.json({ locations });
+        return true;
+      }
+
       if (req.method === 'POST' && subPfad === '/_storage/presign-download') {
         const result = await scope.getSignedDownloadUrl({ objectPath, expiresInSeconds });
+        res.json(result);
+        return true;
+      }
+
+      // Ebene 2: Cross-Scope-Kopie liest aus dem Quell-Scope (auch bei ARCHIVED/LOCKED oder MEMBER-Rolle)
+      // und prüft Schreibrechte, Modul-Aktivierung & Quota strikt im Ziel-Scope im StorageBroker.
+      if (req.method === 'POST' && subPfad === '/_storage/copy-to-scope') {
+        const result = await scope.copyObjectsToScope({
+          targetOwnerScope:
+            typeof body.targetOwnerScope === 'string'
+              ? (body.targetOwnerScope as `space:${string}` | `user:${string}`)
+              : ('' as `space:${string}`),
+          targetNodeId,
+          items: Array.isArray(body.items) ? body.items : [],
+        });
         res.json(result);
         return true;
       }
@@ -98,7 +137,10 @@ export function erstellePluginGatewayRouter(params: {
           objectPath,
           contentType: typeof body.contentType === 'string' ? body.contentType : undefined,
           fileSizeBytes: typeof body.fileSizeBytes === 'number' ? body.fileSizeBytes : undefined,
+          sizeBytes: typeof body.sizeBytes === 'number' ? body.sizeBytes : undefined,
           expiresInSeconds,
+          targetNodeId,
+          entityUri,
         });
         res.json(result);
         return true;
@@ -109,6 +151,9 @@ export function erstellePluginGatewayRouter(params: {
           objectPath,
           contentType: typeof body.contentType === 'string' ? body.contentType : undefined,
           fileSizeBytes: typeof body.fileSizeBytes === 'number' ? body.fileSizeBytes : undefined,
+          sizeBytes: typeof body.sizeBytes === 'number' ? body.sizeBytes : undefined,
+          targetNodeId,
+          entityUri,
         });
         res.json(result);
         return true;
@@ -120,6 +165,7 @@ export function erstellePluginGatewayRouter(params: {
           uploadId: typeof body.uploadId === 'string' ? body.uploadId : '',
           partNumber: typeof body.partNumber === 'number' ? body.partNumber : 0,
           expiresInSeconds,
+          targetNodeId,
         });
         res.json(result);
         return true;
@@ -130,6 +176,7 @@ export function erstellePluginGatewayRouter(params: {
           objectPath,
           uploadId: typeof body.uploadId === 'string' ? body.uploadId : '',
           parts: Array.isArray(body.parts) ? (body.parts as StorageMultipartPartRef[]) : [],
+          targetNodeId,
         });
         res.json(result);
         return true;
@@ -139,8 +186,22 @@ export function erstellePluginGatewayRouter(params: {
         await scope.abortMultipartUpload({
           objectPath,
           uploadId: typeof body.uploadId === 'string' ? body.uploadId : '',
+          targetNodeId,
         });
         res.json({ ok: true });
+        return true;
+      }
+
+      if (req.method === 'POST' && subPfad === '/_storage/migrate') {
+        const result = await scope.migrateObjects({
+          objectKeys,
+          entityUri,
+          prefix,
+          targetNodeId: targetNodeId ?? '',
+          cleanupDelayMinutes:
+            typeof body.cleanupDelayMinutes === 'number' ? body.cleanupDelayMinutes : undefined,
+        });
+        res.json(result);
         return true;
       }
 
@@ -264,8 +325,12 @@ export function erstellePluginGatewayRouter(params: {
       return;
     }
 
-    const istDownloadRoute = req.method === 'POST' && subPfad === '/_storage/presign-download';
-    if (istSchreibMethode(req.method) && !istDownloadRoute) {
+    const istLeseErlaubteStoragePostRoute =
+      req.method === 'POST' &&
+      (subPfad === '/_storage/presign-download' ||
+        subPfad === '/_storage/locations' ||
+        subPfad === '/_storage/copy-to-scope');
+    if (istSchreibMethode(req.method) && !istLeseErlaubteStoragePostRoute) {
       if (space.status === 'ARCHIVED') {
         res.status(409).json({
           fehler: 'Dieser Space ist archiviert und befindet sich im Lesemodus.',
@@ -297,7 +362,12 @@ export function erstellePluginGatewayRouter(params: {
         });
         return;
       }
-      const spaceStorage = storageBroker.erstelleSpacePluginScope({ space, manifest });
+      const spaceStorage = storageBroker.erstelleSpacePluginScope({
+        space,
+        manifest,
+        user,
+        effectiveRole,
+      });
       await fuehreStorageSubRouteAus({
         req,
         res,

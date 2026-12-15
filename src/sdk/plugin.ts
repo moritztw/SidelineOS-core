@@ -418,7 +418,13 @@ export interface StoragePresignUploadParams {
   objectPath: string;
   contentType?: string;
   fileSizeBytes?: number;
+  /** Alias für `fileSizeBytes` (Multi-Pool-Erweiterung). */
+  sizeBytes?: number;
   expiresInSeconds?: number;
+  /** Optionale Ziel-Pool-Node-ID (System-Node oder eigener/geerbter BYO-Node desselben Scopes). */
+  targetNodeId?: string;
+  /** Optionale `sideline://`-Entity-URI zur Verknüpfung in der Objekt-Standort-Registry. */
+  entityUri?: string;
 }
 
 export interface StoragePresignDownloadParams {
@@ -426,11 +432,88 @@ export interface StoragePresignDownloadParams {
   expiresInSeconds?: number;
 }
 
+export type StoragePoolType = 'system' | 'byo' | 'inherited';
+
+export interface ScopePoolSummary {
+  nodeId: string;
+  qualifiedNodeId: string;
+  driverId: string | null;
+  label: string;
+  poolType: StoragePoolType;
+  ownerScope: StorageNodeOwnerScope;
+  status: StorageDriverNodeStatus;
+  isDefault: boolean;
+  isByo: boolean;
+  inheritedFromSpaceId?: string | null;
+}
+
+export interface ObjectLocation {
+  objectKey: string;
+  nodeId: string;
+  driverId?: string | null;
+  poolType: StoragePoolType;
+  ownerScope: StorageNodeOwnerScope;
+  pluginId?: string | null;
+  entityUri?: string | null;
+  sizeBytes?: number | null;
+  contentType?: string | null;
+  etag?: string | null;
+  updatedAt?: string;
+}
+
+export interface MigrateScopeObjectsParams {
+  objectKeys?: string[];
+  entityUri?: string;
+  prefix?: string;
+  targetNodeId: string;
+  cleanupDelayMinutes?: number;
+}
+
+export interface MigrateScopeObjectsResult {
+  jobId?: string;
+  targetNodeId: string;
+  migratedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  bytesMoved: number;
+  cleanupScheduledAt?: string | null;
+  errors?: Array<{ objectKey: string; message: string }>;
+}
+
+export interface CopyScopeObjectsItem {
+  sourceKey: string;
+  targetKey: string;
+  entityUri?: string;
+}
+
+export interface CopyScopeObjectsParams {
+  targetOwnerScope: `space:${string}` | `user:${string}`;
+  targetNodeId?: string;
+  items: CopyScopeObjectsItem[];
+}
+
+export interface CopyScopeObjectsResult {
+  targetOwnerScope: `space:${string}` | `user:${string}`;
+  targetNodeId: string;
+  copiedCount: number;
+  failedCount: number;
+  bytesCopied: number;
+  quotaAlreadyUpdated?: boolean;
+  items: Array<{
+    sourceKey: string;
+    targetKey: string;
+    sizeBytes: number;
+    etag?: string;
+    nodeId: string;
+  }>;
+  errors?: Array<{ sourceKey: string; targetKey: string; message: string }>;
+}
+
 export interface PluginStorageScope {
   readonly prefix: string;
   getSignedUploadUrl(
     params: StoragePresignUploadParams
-  ): Promise<{ url: string; key: string; expiresIn: number }>;
+  ): Promise<{ url: string; key: string; objectPath: string; expiresIn: number; nodeId: string }>;
   getSignedDownloadUrl(
     params: StoragePresignDownloadParams
   ): Promise<{ url: string; key: string; expiresIn: number }>;
@@ -438,20 +521,45 @@ export interface PluginStorageScope {
     objectPath: string;
     contentType?: string;
     fileSizeBytes?: number;
-  }): Promise<{ uploadId: string; key: string; maxFileSizeBytes: number }>;
+    sizeBytes?: number;
+    targetNodeId?: string;
+    entityUri?: string;
+  }): Promise<{ uploadId: string; key: string; maxFileSizeBytes: number; nodeId: string }>;
   getSignedMultipartPartUrl(params: {
     objectPath: string;
     uploadId: string;
     partNumber: number;
     expiresInSeconds?: number;
+    targetNodeId?: string;
   }): Promise<{ url: string; key: string; partNumber: number; expiresIn: number }>;
   completeMultipartUpload(params: {
     objectPath: string;
     uploadId: string;
     parts: StorageMultipartPartRef[];
+    targetNodeId?: string;
   }): Promise<{ key: string; etag?: string; location?: string }>;
-  abortMultipartUpload(params: { objectPath: string; uploadId: string }): Promise<void>;
+  abortMultipartUpload(params: {
+    objectPath: string;
+    uploadId: string;
+    targetNodeId?: string;
+  }): Promise<void>;
   deleteObject(objectPath: string, estimatedBytes?: number): Promise<void>;
+
+  /** Listet alle für den aktuellen Scope nutzbaren Pools (geerbt + System + BYO). */
+  listAvailablePools(): Promise<ScopePoolSummary[]>;
+
+  /** Liefert den physischen Speicherort (Node + Pool-Typ) für Objekt-Pfade, Präfix oder eine entityUri. */
+  getObjectLocations(params?: {
+    objectKeys?: string[];
+    entityUri?: string;
+    prefix?: string;
+  }): Promise<ObjectLocation[]>;
+
+  /** Ebene 1: Verschiebt Objekte oder einen gesamten Plugin-Datensatz auf einen anderen Pool desselben Scopes. */
+  migrateObjects(params: MigrateScopeObjectsParams): Promise<MigrateScopeObjectsResult>;
+
+  /** Ebene 2: Verifizierte Server-zu-Server-Kopie über Scope-Grenzen (z. B. Space -> User). */
+  copyObjectsToScope(params: CopyScopeObjectsParams): Promise<CopyScopeObjectsResult>;
 }
 
 export interface StorageProviderAdapter {
@@ -462,6 +570,10 @@ export interface StorageProviderAdapter {
     key: string;
     contentType?: string;
     expiresInSeconds: number;
+    ownerScope?: StorageNodeOwnerScope;
+    pluginId?: string;
+    entityUri?: string;
+    sizeBytes?: number;
   }): Promise<{ url: string; key: string; expiresIn: number }>;
   presignDownload(params: {
     nodeId: string;
@@ -472,6 +584,10 @@ export interface StorageProviderAdapter {
     nodeId: string;
     key: string;
     contentType?: string;
+    ownerScope?: StorageNodeOwnerScope;
+    pluginId?: string;
+    entityUri?: string;
+    sizeBytes?: number;
   }): Promise<{ uploadId: string; key: string }>;
   presignMultipartPart(params: {
     nodeId: string;
@@ -494,6 +610,34 @@ export interface StorageProviderAdapter {
   deleteObject(params: { nodeId: string; key: string }): Promise<void>;
   healthCheck?(nodeId?: string): Promise<{ ok: boolean; nachricht: string }>;
   attachStorageDrivers?(storageDrivers: PluginCoreStorageDriversScope, db?: PluginDbScope): void;
+
+  /** Multi-Pool & 2-Ebenen-Migration (SDK v3.0 Storage-Ökosystem, implementiert in SidelineOS-storage). */
+  resolveObjectLocations?(params: {
+    ownerScope: `space:${string}` | `user:${string}`;
+    pluginId: string;
+    objectKeys?: string[];
+    entityUri?: string;
+    prefix?: string;
+  }): Promise<ObjectLocation[]>;
+
+  migrateObjects?(params: {
+    ownerScope: `space:${string}` | `user:${string}`;
+    pluginId: string;
+    objectKeys?: string[];
+    entityUri?: string;
+    prefix?: string;
+    targetNodeId: string;
+    cleanupDelayMinutes?: number;
+  }): Promise<MigrateScopeObjectsResult>;
+
+  copyObjectsAcrossScopes?(params: {
+    sourceOwnerScope: `space:${string}` | `user:${string}`;
+    targetOwnerScope: `space:${string}` | `user:${string}`;
+    pluginId: string;
+    sourceDefaultNodeId: string;
+    targetNodeId: string;
+    items: CopyScopeObjectsItem[];
+  }): Promise<CopyScopeObjectsResult>;
 }
 
 export type StorageDriverNodeStatus = 'ACTIVE' | 'DRAINING' | 'READONLY';
