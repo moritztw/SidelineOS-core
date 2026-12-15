@@ -171,7 +171,7 @@ export function ClubAdminHost({
   };
 
   return (
-    <section className="max-w-4xl space-y-6">
+    <section className="w-full space-y-6">
       <header className="border-b border-sl-border pb-4">
         <h1 className="font-display text-lg font-semibold text-sl-heading">{space.name}</h1>
         <p className="mt-1 text-xs text-sl-muted">

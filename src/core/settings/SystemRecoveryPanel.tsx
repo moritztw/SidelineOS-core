@@ -415,7 +415,7 @@ export function SystemRecoveryPanel({
   }
 
   return (
-    <section className="max-w-5xl space-y-6">
+    <section className="w-full space-y-6">
       <header className="border-b border-sl-border pb-4">
         <h1 className="font-display text-lg font-semibold text-sl-heading">
           Notfall-Administration & Systemstatus

@@ -615,6 +615,18 @@ export default function App() {
     [geladenePlugins, settingsSpaceAktiveIds, settingsZielSpace]
   );
 
+  // Adaptiver Fallback: Wenn ein aktives Plugin mit `core:org-manage` (z. B. SidelineOS-org-admin)
+  // eigene Space-Settings-Panels liefert, übernimmt es die Space-Verwaltung ohne Core-Redundanz.
+  const orgAdminSpacePanels = useMemo(
+    () =>
+      panelsFuerZiel('space').filter((p) =>
+        p.plugin.manifest.permissions.includes('core:org-manage')
+      ),
+    [panelsFuerZiel]
+  );
+  const hatOrgAdminSpacePanels = orgAdminSpacePanels.length > 0;
+  const standardSpaceSettingsRoute = orgAdminSpacePanels[0]?.def.routeSegment ?? 'overview';
+
   // 3-teilige Settings-Seitenleiste (Mein Account / Space-Einstellungen / System)
   const settingsSidebarKonfig = useMemo<SettingsSidebarKonfig>(() => {
     const accountPanels = panelsFuerZiel('account');
@@ -636,11 +648,13 @@ export default function App() {
 
     const spacePanels = panelsFuerZiel('space');
     const spaceGruppenMap = new Map<string, SidebarNavGruppe>();
-    spaceGruppenMap.set('Space', {
-      id: 'space-core',
-      label: 'Space',
-      items: [{ id: 'overview', label: 'Allgemein & Bereiche', routeSegment: 'overview' }],
-    });
+    if (!hatOrgAdminSpacePanels) {
+      spaceGruppenMap.set('Space', {
+        id: 'space-core',
+        label: 'Space',
+        items: [{ id: 'overview', label: 'Allgemein & Bereiche', routeSegment: 'overview' }],
+      });
+    }
     for (const p of spacePanels) {
       const gruppe = spaceGruppenMap.get(p.def.group) ?? {
         id: `space-${p.def.group}`,
@@ -683,7 +697,7 @@ export default function App() {
       adminSpaces,
       ausgewaehlterSettingsSpace: settingsZielSpace,
     };
-  }, [panelsFuerZiel, adminSpaces, settingsZielSpace]);
+  }, [panelsFuerZiel, hatOrgAdminSpacePanels, adminSpaces, settingsZielSpace]);
 
   const aktivesModulPlugin = useMemo(
     () =>
@@ -722,13 +736,18 @@ export default function App() {
 
   const aktivesSegment = useMemo(() => {
     if (ansicht.bereich === 'account') return ansicht.subRoute || 'profile';
-    if (ansicht.bereich === 'space-settings') return ansicht.subRoute || 'overview';
+    if (ansicht.bereich === 'space-settings') {
+      if (hatOrgAdminSpacePanels && (!ansicht.subRoute || ansicht.subRoute === 'overview')) {
+        return standardSpaceSettingsRoute;
+      }
+      return ansicht.subRoute || standardSpaceSettingsRoute;
+    }
     if (ansicht.bereich === 'system-admin') return ansicht.subRoute || 'recovery';
     if (ansicht.bereich === 'modul') {
       return ansicht.subRoute || aktivesModulGruppen[0]?.items[0]?.routeSegment || '';
     }
     return '';
-  }, [ansicht, aktivesModulGruppen]);
+  }, [ansicht, aktivesModulGruppen, hatOrgAdminSpacePanels, standardSpaceSettingsRoute]);
 
   const pluginSidebarHintCollapsed =
     ansicht.bereich === 'modul' && aktivesModulPlugin
@@ -799,15 +818,18 @@ export default function App() {
     subRoute?: string,
     expliziteSpaceId?: string | null
   ) => {
+    const ersetzeOverview =
+      bereich === 'space-settings' && hatOrgAdminSpacePanels && subRoute === 'overview';
     const standardSubRoute =
-      subRoute ??
-      (bereich === 'account'
-        ? 'profile'
-        : bereich === 'space-settings'
-          ? 'overview'
-          : bereich === 'system-admin'
-            ? 'recovery'
-            : '');
+      subRoute && !ersetzeOverview
+        ? subRoute
+        : bereich === 'account'
+          ? 'profile'
+          : bereich === 'space-settings'
+            ? standardSpaceSettingsRoute
+            : bereich === 'system-admin'
+              ? 'recovery'
+              : '';
 
     const spaceId =
       bereich === 'space-settings'
@@ -1209,7 +1231,13 @@ export default function App() {
   };
 
   const renderSettingsPluginPanel = (ziel: SettingsPanelZiel) => {
-    const treffer = panelsFuerZiel(ziel).find((p) => p.def.routeSegment === ansicht.subRoute);
+    const effektiveSubRoute =
+      ziel === 'space' &&
+      hatOrgAdminSpacePanels &&
+      (!ansicht.subRoute || ansicht.subRoute === 'overview')
+        ? standardSpaceSettingsRoute
+        : ansicht.subRoute;
+    const treffer = panelsFuerZiel(ziel).find((p) => p.def.routeSegment === effektiveSubRoute);
     if (!treffer || !treffer.plugin.SettingsPanel) return null;
     const PanelComp = treffer.plugin.SettingsPanel;
     const panelSpace = ziel === 'space' ? settingsZielSpace : aktiverSpace;
@@ -1503,7 +1531,7 @@ export default function App() {
           onSegmentWaehlen={handleSidebarSegmentWaehlen}
           onSettingsSpaceWechseln={(spaceId) => {
             setSettingsSpaceId(spaceId);
-            handleBereichWechseln('space-settings', 'overview', spaceId);
+            handleBereichWechseln('space-settings', undefined, spaceId);
           }}
         />
 
