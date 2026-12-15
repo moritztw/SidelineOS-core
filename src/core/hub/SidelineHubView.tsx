@@ -1,26 +1,32 @@
-import { Component, type ReactNode } from 'react';
+import { Component, useMemo, useState, type ReactNode } from 'react';
 import {
   ArrowRight,
-  BookOpen,
-  ClipboardCheck,
-  Film,
-  GitBranch,
-  HardDrive,
-  Layers,
-  Mail,
-  Puzzle,
-  Shield,
-  Store,
+  ChevronDown,
+  ChevronRight,
+  FolderTree,
+  Plus,
+  Settings,
+  SlidersHorizontal,
   Users,
 } from 'lucide-react';
 import type {
   PluginHomeWidgetDef,
-  PluginIconName,
   PluginLaufzeitKontext,
   SidelinePlugin,
 } from '../../sdk/plugin.ts';
-import type { ActiveScope, PluginId } from '../../shared/types.ts';
-import type { SessionClubDTO, SessionTeamDTO, VerfuegbaresUserModulDTO } from '../apiClient.ts';
+import {
+  MAX_SPACE_DEPTH,
+  holeSpaceKindLabel,
+  holeSpaceRollenLabel,
+  type ActiveScope,
+  type PluginId,
+} from '../../shared/types.ts';
+import type { SessionSpaceDTO, VerfuegbaresUserModulDTO } from '../apiClient.ts';
+import {
+  gruppiereAppPluginsNachSektion,
+  holePluginIcon,
+  ordneSpacesHierarchisch,
+} from '../layout/pluginUiHelpers.ts';
 
 interface WidgetErrorBoundaryProps {
   widgetTitle: string;
@@ -31,10 +37,6 @@ interface WidgetErrorBoundaryState {
   hatFehler: boolean;
 }
 
-/**
- * Isoliert einzelne Plugin-Widgets auf dem Start-Hub (#33), damit ein fehlerhaftes
- * Drittanbieter-Widget niemals den gesamten Hub abstürzen lässt.
- */
 class WidgetErrorBoundary extends Component<WidgetErrorBoundaryProps, WidgetErrorBoundaryState> {
   state: WidgetErrorBoundaryState = { hatFehler: false };
 
@@ -46,7 +48,7 @@ class WidgetErrorBoundary extends Component<WidgetErrorBoundaryProps, WidgetErro
     if (this.state.hatFehler) {
       return (
         <div className="sl-card border-sl-danger/40 text-xs text-sl-danger-text">
-          Widget „{this.props.widgetTitle}“ konnte nicht geladen werden.
+          Ansicht „{this.props.widgetTitle}“ konnte nicht geladen werden.
         </div>
       );
     }
@@ -64,89 +66,139 @@ interface SidelineHubViewProps {
   activeScope: ActiveScope;
   aktivePlugins: SidelinePlugin[];
   homeWidgets?: HubHomeWidgetEintrag[];
-  aktiverClub: SessionClubDTO | null;
-  aktivesTeam: SessionTeamDTO | null;
+  spaces: SessionSpaceDTO[];
+  aktiverSpace: SessionSpaceDTO | null;
   verfuegbareUserModule?: VerfuegbaresUserModulDTO[];
   aktiveUserModulIds?: PluginId[];
   istSysadmin: boolean;
-  darfClubAdmin: boolean;
+  darfSpaceAdmin: boolean;
+  onSpaceWechseln: (spaceId: string) => void;
+  onNeuerSpace: (parentSpaceId?: string | null) => void;
+  onMitgliederOeffnen: () => void;
   onModulOeffnen: (pluginId: PluginId) => void;
   onPersoenlichesModulUmschalten?: (pluginId: PluginId, enabled: boolean) => Promise<void>;
-  onClubModuleOeffnen: () => void;
+  onSpaceEinstellungenOeffnen: () => void;
   onSystemOeffnen: () => void;
 }
 
-const ICON_MAP: Record<PluginIconName, typeof Film> = {
-  film: Film,
-  'book-open': BookOpen,
-  'clipboard-check': ClipboardCheck,
-  layers: Layers,
-  puzzle: Puzzle,
-  users: Users,
-  'hard-drive': HardDrive,
-  mail: Mail,
-  store: Store,
-  'git-branch': GitBranch,
-  shield: Shield,
-};
-
 /**
- * Ebene 1 — Start-Hub:
- * - Zeigt Kacheln für freigeschaltete Fach-Plugins (`surface === 'app'`) im aktiven Scope
- *   (persönlicher Bereich „Mein Bereich“, Verein oder Team).
- * - Rendert registrierte `home:widget`-Karten isoliert über ErrorBoundaries (#33).
+ * Space-zentrierte Startseite für „Mein Bereich“ (`user`) und Space-Arbeitsbereiche (`space`).
+ * Verzichtet vollständig auf technischen Plugin-Jargon in der regulären Nutzer-UI.
  */
 export function SidelineHubView({
   activeScope,
   aktivePlugins,
   homeWidgets = [],
-  aktiverClub,
-  aktivesTeam,
+  spaces,
+  aktiverSpace,
   verfuegbareUserModule = [],
   aktiveUserModulIds = [],
   istSysadmin,
-  darfClubAdmin,
+  darfSpaceAdmin,
+  onSpaceWechseln,
+  onNeuerSpace,
+  onMitgliederOeffnen,
   onModulOeffnen,
   onPersoenlichesModulUmschalten,
-  onClubModuleOeffnen,
+  onSpaceEinstellungenOeffnen,
   onSystemOeffnen,
 }: SidelineHubViewProps) {
-  const appPlugins = aktivePlugins.filter(
-    (plugin) => plugin.manifest.navigation.surface === 'app' && Boolean(plugin.HauptAnsicht)
-  );
+  const [persoenlicheFunktionenOffen, setPersoenlicheFunktionenOffen] = useState(false);
+
   const istUserScope = activeScope.type === 'user';
-  const aktiveUserSet = new Set(aktiveUserModulIds);
+  const aktiveUserSet = useMemo(() => new Set(aktiveUserModulIds), [aktiveUserModulIds]);
+  const sektionen = useMemo(() => gruppiereAppPluginsNachSektion(aktivePlugins), [aktivePlugins]);
+  const hatAktiveBereiche = sektionen.length > 0;
+
+  const aktiveSpacesHierarchisch = useMemo(
+    () => ordneSpacesHierarchisch(spaces.filter((s) => s.status !== 'ARCHIVED')),
+    [spaces]
+  );
+
+  const direkteSubspaces = useMemo(() => {
+    if (istUserScope || !aktiverSpace) return [];
+    return spaces
+      .filter((s) => s.parentSpaceId === aktiverSpace.id && s.status !== 'ARCHIVED')
+      .sort((a, b) => a.name.localeCompare(b.name, 'de'));
+  }, [istUserScope, aktiverSpace, spaces]);
+
+  const kannSubspaceAnlegen =
+    !istUserScope &&
+    darfSpaceAdmin &&
+    aktiverSpace !== null &&
+    aktiverSpace.status === 'ACTIVE' &&
+    aktiverSpace.depth < MAX_SPACE_DEPTH;
 
   return (
-    <section aria-label="Start-Hub" className="mx-auto max-w-5xl space-y-6 py-4 sm:py-8">
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-sl-border pb-4">
-        <div>
+    <section aria-label="Übersicht" className="mx-auto max-w-5xl space-y-8">
+      {/* Kopfzeile */}
+      <header className="flex flex-wrap items-end justify-between gap-4 border-b border-sl-border pb-4">
+        <div className="min-w-0 space-y-1">
           <h1 className="font-display text-xl font-semibold text-sl-heading">
             {istUserScope
               ? 'Mein Bereich'
-              : aktivesTeam
-                ? aktivesTeam.name
-                : aktiverClub
-                  ? aktiverClub.name
-                  : 'Arbeitsbereich'}
+              : aktiverSpace
+                ? aktiverSpace.name
+                : 'Arbeitsbereich'}
           </h1>
-          <p className="mt-1 text-xs text-sl-muted">
+          <p className="text-xs text-sl-muted">
             {istUserScope
-              ? 'Persönlicher Arbeitsbereich · Aktivierte Module & Widgets'
-              : aktiverClub && aktivesTeam
-                ? `${aktiverClub.name} · Aktivierte Module`
-                : 'Wähle ein freigeschaltetes Modul aus.'}
+              ? 'Dein persönlicher Arbeitsbereich und Zugang zu allen deinen Spaces'
+              : aktiverSpace
+                ? [
+                    holeSpaceKindLabel(aktiverSpace.kind),
+                    holeSpaceRollenLabel(aktiverSpace.effectiveRole),
+                    aktiverSpace.tags.length > 0 ? aktiverSpace.tags.join(', ') : null,
+                    aktiverSpace.status === 'ARCHIVED' ? 'Archiviert (Lesemodus)' : null,
+                    aktiverSpace.status === 'LOCKED' ? 'Gesperrt (Lesemodus)' : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')
+                : ''}
           </p>
+          {!istUserScope && aktiverSpace?.description && (
+            <p className="max-w-2xl pt-1 text-xs leading-relaxed text-sl-primary">
+              {aktiverSpace.description}
+            </p>
+          )}
         </div>
-        {!istUserScope && aktivesTeam && (
-          <div className="font-mono text-xs text-sl-subtle">
-            Rolle: {aktivesTeam.effektiveTeamRolle}
-            {aktivesTeam.groups.length > 0 ? ` · ${aktivesTeam.groups.join(', ')}` : ''}
-          </div>
-        )}
-      </div>
 
-      {/* Erweiterungs-Slot: home:widget (#33) */}
+        <div className="flex flex-wrap items-center gap-2">
+          {istUserScope ? (
+            <button
+              type="button"
+              onClick={() => onNeuerSpace(null)}
+              className="sl-btn-primary text-xs whitespace-nowrap"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Neuen Space erstellen</span>
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={onMitgliederOeffnen}
+                className="sl-btn-secondary text-xs whitespace-nowrap"
+              >
+                <Users className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Mitglieder</span>
+              </button>
+              {darfSpaceAdmin && (
+                <button
+                  type="button"
+                  onClick={onSpaceEinstellungenOeffnen}
+                  className="sl-btn-secondary text-xs whitespace-nowrap"
+                >
+                  <Settings className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Einstellungen</span>
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      </header>
+
+      {/* Live-Widgets (`home:widget`) */}
       {homeWidgets.length > 0 && (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           {homeWidgets.map(({ plugin, widget, ctx }) => {
@@ -161,9 +213,7 @@ export function SidelineHubView({
                   <div className="sl-panel space-y-3">
                     <div className="flex items-center justify-between gap-2 border-b border-sl-border pb-2">
                       <h2 className="text-xs font-semibold text-sl-heading">{widget.title}</h2>
-                      <span className="font-mono text-[10px] text-sl-subtle">
-                        {plugin.manifest.name}
-                      </span>
+                      <span className="text-[11px] text-sl-subtle">{plugin.manifest.name}</span>
                     </div>
                     <WidgetComp
                       widgetId={widget.id}
@@ -183,136 +233,291 @@ export function SidelineHubView({
         </div>
       )}
 
-      {appPlugins.length === 0 ? (
-        <div className="sl-panel p-8 text-center">
-          <div className="mx-auto inline-flex h-10 w-10 items-center justify-center rounded-sl-md border border-sl-border bg-sl-canvas text-sl-muted">
-            <Puzzle className="h-5 w-5" aria-hidden="true" />
+      {/* In „Mein Bereich“: Meine Spaces */}
+      {istUserScope && (
+        <div className="space-y-3">
+          <div className="flex items-baseline justify-between gap-2">
+            <h2 className="font-display text-sm font-semibold text-sl-heading">Meine Spaces</h2>
+            <span className="font-mono text-xs text-sl-subtle tabular-nums">
+              {aktiveSpacesHierarchisch.length}
+            </span>
           </div>
-          <h2 className="mt-4 text-sm font-semibold text-sl-heading">
-            {istUserScope
-              ? 'Noch keine persönlichen Module aktiviert'
-              : 'Noch keine Fach-Module aktiviert'}
-          </h2>
-          <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-sl-muted">
-            {istUserScope
-              ? verfuegbareUserModule.length > 0
-                ? 'Aktiviere unten ein für den persönlichen Bereich freigegebenes Modul.'
-                : 'Aktuell sind keine Module für den persönlichen Bereich installiert.'
-              : darfClubAdmin
-                ? 'Aktiviere installierte Fachmodule unter Verein → Module für diesen Verein oder einzelne Teams.'
-                : istSysadmin
-                  ? 'Installiere System- oder Fach-Plugins über die System-Administration oder konfiguriere CORE_BOOTSTRAP_PLUGINS.'
-                  : 'Für diesen Verein oder dieses Team wurden noch keine Module freigeschaltet.'}
-          </p>
-          <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
-            {!istUserScope && darfClubAdmin && (
-              <button
-                type="button"
-                onClick={onClubModuleOeffnen}
-                className="sl-btn-primary text-xs"
-              >
-                <span>Module im Verein verwalten</span>
-                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            )}
-            {istSysadmin && (
-              <button
-                type="button"
-                onClick={onSystemOeffnen}
-                className="sl-btn-secondary text-xs"
-              >
-                <span>System-Administration öffnen</span>
-                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            )}
-          </div>
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
-          {appPlugins.map((plugin) => {
-            const { manifest } = plugin;
-            const Icon = ICON_MAP[manifest.icon] ?? Puzzle;
 
-            return (
+          {aktiveSpacesHierarchisch.length === 0 ? (
+            <div className="sl-panel flex flex-col items-center justify-center py-8 text-center">
+              <div className="inline-flex h-10 w-10 items-center justify-center rounded-sl-md border border-sl-border bg-sl-canvas text-sl-muted">
+                <FolderTree className="h-5 w-5" aria-hidden="true" />
+              </div>
+              <h3 className="mt-3 text-sm font-semibold text-sl-heading">
+                Noch kein Space vorhanden
+              </h3>
+              <p className="mt-1 max-w-md text-xs leading-relaxed text-sl-muted">
+                Erstelle einen Space für dein Team, deinen Verein, eine Trainingsgruppe oder ein
+                Projekt – oder tritt über einen Einladungslink bei.
+              </p>
               <button
-                key={manifest.id}
                 type="button"
-                onClick={() => onModulOeffnen(manifest.id)}
-                className="sl-card sl-card-interactive group flex min-h-[172px] flex-col justify-between text-left"
+                onClick={() => onNeuerSpace(null)}
+                className="sl-btn-primary mt-4 text-xs"
               >
-                <div>
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="rounded-sl-md border border-sl-border bg-sl-canvas p-2.5 text-sl-accent">
-                      <Icon className="h-5 w-5" aria-hidden="true" />
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Ersten Space erstellen</span>
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+              {aktiveSpacesHierarchisch.map(({ space, pfadNamen }) => (
+                <button
+                  key={space.id}
+                  type="button"
+                  onClick={() => onSpaceWechseln(space.id)}
+                  className="sl-card sl-card-interactive group flex flex-col justify-between gap-4 text-left"
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex h-8 w-8 items-center justify-center rounded-sl-sm border border-sl-border bg-sl-canvas text-sl-accent">
+                        <FolderTree
+                          className="h-4 w-4"
+                          style={space.accentColor ? { color: space.accentColor } : undefined}
+                          aria-hidden="true"
+                        />
+                      </span>
+                      <span className="text-[11px] text-sl-subtle">
+                        {holeSpaceKindLabel(space.kind)}
+                      </span>
                     </div>
-                    <span className="font-mono text-[11px] text-sl-subtle tabular-nums">
-                      v{manifest.version}
-                    </span>
+
+                    <div className="pt-1">
+                      {pfadNamen.length > 0 && (
+                        <div className="truncate text-[11px] text-sl-subtle">
+                          {pfadNamen.join(' / ')}
+                        </div>
+                      )}
+                      <h3 className="truncate font-display text-sm font-semibold text-sl-heading group-hover:text-sl-accent">
+                        {space.name}
+                      </h3>
+                    </div>
+
+                    {space.description && (
+                      <p className="line-clamp-2 text-xs leading-relaxed text-sl-muted">
+                        {space.description}
+                      </p>
+                    )}
                   </div>
 
-                  <h2 className="mt-4 font-display text-base text-sl-heading group-hover:text-sl-accent">
-                    {manifest.name}
-                  </h2>
-                  <p className="mt-1.5 text-xs leading-relaxed text-sl-muted">
-                    {manifest.kurzbeschreibung}
-                  </p>
-                </div>
-
-                <div className="mt-5 flex items-center justify-end">
-                  <ArrowRight
-                    className="h-4 w-4 text-sl-subtle transition-transform group-hover:translate-x-0.5 group-hover:text-sl-accent"
-                    aria-hidden="true"
-                  />
-                </div>
-              </button>
-            );
-          })}
+                  <div className="flex items-center justify-between border-t border-sl-border/70 pt-2.5 text-[11px] text-sl-subtle">
+                    <span>{holeSpaceRollenLabel(space.effectiveRole)}</span>
+                    <ArrowRight
+                      className="h-3.5 w-3.5 text-sl-subtle transition-transform group-hover:translate-x-0.5 group-hover:text-sl-accent"
+                      aria-hidden="true"
+                    />
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
-      {/* Persönliche Modul-Verwaltung im user-Scope (#31) */}
-      {istUserScope && verfuegbareUserModule.length > 0 && onPersoenlichesModulUmschalten && (
-        <div className="sl-panel space-y-3">
-          <div>
-            <h2 className="text-sm font-semibold text-sl-heading">
-              Verfügbare persönliche Module
-            </h2>
-            <p className="mt-0.5 text-xs text-sl-muted">
-              Aktiviere oder deaktiviere Module für deinen persönlichen Bereich.
+      {/* Aktive fachliche Arbeitsbereiche */}
+      <div className="space-y-4">
+        <div className="flex items-baseline justify-between gap-2">
+          <h2 className="font-display text-sm font-semibold text-sl-heading">
+            {istUserScope ? 'Persönliche Bereiche' : 'Arbeitsbereiche'}
+          </h2>
+        </div>
+
+        {!hatAktiveBereiche ? (
+          <div className="sl-panel py-8 text-center">
+            <h3 className="text-sm font-semibold text-sl-heading">
+              {istUserScope
+                ? 'Noch keine persönlichen Bereiche aktiv'
+                : 'Noch keine Arbeitsbereiche freigeschaltet'}
+            </h3>
+            <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-sl-muted">
+              {istUserScope
+                ? verfuegbareUserModule.length > 0
+                  ? 'Aktiviere unten die Funktionen, die du in deinem persönlichen Bereich nutzen möchtest.'
+                  : 'Nutze einen deiner Spaces oben oder frage deinen Administrator nach zusätzlichen Funktionen.'
+                : darfSpaceAdmin
+                  ? 'Aktiviere in den Space-Einstellungen die gewünschten Bereiche für dieses Team.'
+                  : 'Für diesen Space wurden noch keine Arbeitsbereiche aktiviert.'}
             </p>
-          </div>
-          <div className="divide-y divide-sl-border">
-            {verfuegbareUserModule.map((mod) => {
-              const aktiv = aktiveUserSet.has(mod.pluginId);
-              return (
-                <div
-                  key={mod.pluginId}
-                  className="flex flex-wrap items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+              {!istUserScope && darfSpaceAdmin && (
+                <button
+                  type="button"
+                  onClick={onSpaceEinstellungenOeffnen}
+                  className="sl-btn-primary text-xs"
                 >
-                  <div>
-                    <div className="text-xs font-semibold text-sl-heading">
-                      {mod.name}{' '}
-                      <span className="font-mono text-[11px] font-normal text-sl-subtle">
-                        v{mod.version}
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-sl-muted">{mod.kurzbeschreibung}</p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void onPersoenlichesModulUmschalten(mod.pluginId, !aktiv)}
-                    className={`rounded-md border px-3 py-1 text-xs font-medium ${
-                      aktiv
-                        ? 'border-sl-success/50 bg-sl-success/10 text-sl-success-text'
-                        : 'border-sl-border bg-sl-canvas text-sl-muted hover:text-sl-heading'
-                    }`}
-                  >
-                    {aktiv ? 'Aktiviert' : 'Aktivieren'}
-                  </button>
-                </div>
-              );
-            })}
+                  <span>Bereiche im Space einrichten</span>
+                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              )}
+              {istSysadmin && (
+                <button
+                  type="button"
+                  onClick={onSystemOeffnen}
+                  className="sl-btn-secondary text-xs"
+                >
+                  <span>System-Administration</span>
+                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
           </div>
+        ) : (
+          <div className="space-y-6">
+            {sektionen.map((sek) => (
+              <div key={sek.section} className="space-y-2.5">
+                {sektionen.length > 1 && (
+                  <h3 className="text-xs font-semibold text-sl-subtle">{sek.label}</h3>
+                )}
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {sek.plugins.map((plugin) => {
+                    const { manifest } = plugin;
+                    const Icon = holePluginIcon(manifest.icon);
+                    return (
+                      <button
+                        key={manifest.id}
+                        type="button"
+                        onClick={() => onModulOeffnen(manifest.id)}
+                        className="sl-card sl-card-interactive group flex min-h-[144px] flex-col justify-between text-left"
+                      >
+                        <div>
+                          <div className="inline-flex rounded-sl-sm border border-sl-border bg-sl-canvas p-2 text-sl-accent">
+                            <Icon className="h-4 w-4" aria-hidden="true" />
+                          </div>
+                          <h4 className="mt-3 font-display text-sm font-semibold text-sl-heading group-hover:text-sl-accent">
+                            {manifest.name}
+                          </h4>
+                          <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-sl-muted">
+                            {manifest.kurzbeschreibung}
+                          </p>
+                        </div>
+
+                        <div className="mt-4 flex items-center justify-end">
+                          <ArrowRight
+                            className="h-4 w-4 text-sl-subtle transition-transform group-hover:translate-x-0.5 group-hover:text-sl-accent"
+                            aria-hidden="true"
+                          />
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Im Space: Direkte Unter-Spaces */}
+      {!istUserScope && aktiverSpace && (direkteSubspaces.length > 0 || kannSubspaceAnlegen) && (
+        <div className="space-y-3 border-t border-sl-border pt-6">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-sm font-semibold text-sl-heading">Unter-Spaces</h2>
+              <p className="text-xs text-sl-muted">
+                Direkte Untergruppen und Teams innerhalb von {aktiverSpace.name}.
+              </p>
+            </div>
+            {kannSubspaceAnlegen && (
+              <button
+                type="button"
+                onClick={() => onNeuerSpace(aktiverSpace.id)}
+                className="sl-btn-secondary text-xs whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Unter-Space anlegen</span>
+              </button>
+            )}
+          </div>
+
+          {direkteSubspaces.length === 0 ? (
+            <p className="text-xs text-sl-subtle">Noch keine Unter-Spaces angelegt.</p>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {direkteSubspaces.map((child) => (
+                <button
+                  key={child.id}
+                  type="button"
+                  onClick={() => onSpaceWechseln(child.id)}
+                  className="sl-card sl-card-interactive group flex items-center justify-between gap-3 py-3 text-left"
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <FolderTree
+                      className="h-4 w-4 shrink-0 text-sl-accent"
+                      style={child.accentColor ? { color: child.accentColor } : undefined}
+                      aria-hidden="true"
+                    />
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-semibold text-sl-heading group-hover:text-sl-accent">
+                        {child.name}
+                      </div>
+                      <div className="truncate text-[11px] text-sl-muted">
+                        {holeSpaceKindLabel(child.kind)} · {holeSpaceRollenLabel(child.effectiveRole)}
+                      </div>
+                    </div>
+                  </div>
+                  <ArrowRight
+                    className="h-3.5 w-3.5 shrink-0 text-sl-subtle group-hover:text-sl-accent"
+                    aria-hidden="true"
+                  />
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Sekundärer Bereich in „Mein Bereich“: Persönliche Funktionen ein-/ausschalten */}
+      {istUserScope && verfuegbareUserModule.length > 0 && onPersoenlichesModulUmschalten && (
+        <div className="border-t border-sl-border pt-5">
+          <button
+            type="button"
+            onClick={() => setPersoenlicheFunktionenOffen((v) => !v)}
+            aria-expanded={persoenlicheFunktionenOffen}
+            className="inline-flex items-center gap-2 text-xs font-medium text-sl-muted hover:text-sl-heading"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Persönliche Funktionen anpassen</span>
+            {persoenlicheFunktionenOffen ? (
+              <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+          </button>
+
+          {persoenlicheFunktionenOffen && (
+            <div className="sl-panel mt-3 divide-y divide-sl-border">
+              {verfuegbareUserModule.map((mod) => {
+                const aktiv = aktiveUserSet.has(mod.pluginId);
+                return (
+                  <div
+                    key={mod.pluginId}
+                    className="flex flex-wrap items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-sl-heading">{mod.name}</div>
+                      <p className="text-[11px] text-sl-muted">{mod.kurzbeschreibung}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void onPersoenlichesModulUmschalten(mod.pluginId, !aktiv)}
+                      className={`rounded-sl-sm border px-3 py-1 text-xs font-medium whitespace-nowrap ${
+                        aktiv
+                          ? 'border-sl-success/50 bg-sl-success/10 text-sl-success-text'
+                          : 'border-sl-border bg-sl-canvas text-sl-muted hover:text-sl-heading'
+                      }`}
+                    >
+                      {aktiv ? 'Aktiv' : 'Aktivieren'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
     </section>

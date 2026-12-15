@@ -31,10 +31,9 @@ function validiereLinkPath(raw: unknown): string | undefined {
 }
 
 /**
- * Schlanker Core-Notification-Dispatcher (v0.2.0):
+ * Schlanker Core-Notification-Dispatcher (v0.3.0 / Unified Spaces):
  * - In-App-Posteingang im Core.
- * - Alle externen Kanäle (inkl. SMTP via `SidelineOS-channel-smtp`) laufen einheitlich
- *   über `notifications:channel`-Plugins ohne Core-Sonderwege.
+ * - Externe Kanäle laufen einheitlich über `notifications:channel`-Plugins.
  */
 export class NotificationService implements NotificationDispatcherBridge {
   constructor(
@@ -43,7 +42,7 @@ export class NotificationService implements NotificationDispatcherBridge {
     private readonly pluginHost: PluginBackendHost
   ) {}
 
-  async listeKanaele(kontext?: { clubId?: string; teamId?: string }): Promise<PluginNotificationChannelInfo[]> {
+  async listeKanaele(kontext?: { spaceId?: string }): Promise<PluginNotificationChannelInfo[]> {
     const kanaele: PluginNotificationChannelInfo[] = [
       {
         id: 'in-app',
@@ -58,10 +57,8 @@ export class NotificationService implements NotificationDispatcherBridge {
       const status = await this.repo.findePlugin(plugin.manifest.id);
       if (!status?.enabledGlobally) continue;
       let scopeAktiv = true;
-      if (kontext?.teamId && plugin.manifest.navigation.scopes.includes('team')) {
-        scopeAktiv = await this.repo.istScopeModulAktiv('team', kontext.teamId, plugin.manifest.id);
-      } else if (kontext?.clubId && plugin.manifest.navigation.scopes.includes('club')) {
-        scopeAktiv = await this.repo.istScopeModulAktiv('club', kontext.clubId, plugin.manifest.id);
+      if (kontext?.spaceId && plugin.manifest.navigation.scopes.includes('space')) {
+        scopeAktiv = await this.repo.istScopeModulAktiv('space', kontext.spaceId, plugin.manifest.id);
       }
       for (const ch of plugin.notificationChannels ?? []) {
         kanaele.push({
@@ -79,8 +76,7 @@ export class NotificationService implements NotificationDispatcherBridge {
 
   async dispatch(params: {
     sourcePluginId: string;
-    clubId?: string;
-    teamId?: string;
+    spaceId?: string;
     payload: NotificationPayload;
   }): Promise<NotificationDispatchErgebnis> {
     const title = typeof params.payload.title === 'string' ? params.payload.title.trim() : '';
@@ -110,8 +106,7 @@ export class NotificationService implements NotificationDispatcherBridge {
         : {};
 
     const zielBenutzer = await this.loeseEmpfaengerAuf(
-      params.clubId,
-      params.teamId,
+      params.spaceId,
       params.payload.recipientUserUuids
     );
 
@@ -138,13 +133,11 @@ export class NotificationService implements NotificationDispatcherBridge {
     const notificationIds: string[] = [];
     const channelResults: NotificationChannelErgebnis[] = [];
 
-    // 1. Core In-App-Posteingang
     if (sollKanal('in-app', false)) {
       for (const user of zielBenutzer) {
         const gespeichert = await this.repo.erstelleNotification({
           userUuid: user.uuid,
-          clubId: params.clubId,
-          teamId: params.teamId,
+          spaceId: params.spaceId,
           sourcePluginId: params.sourcePluginId,
           eventType,
           title,
@@ -163,7 +156,6 @@ export class NotificationService implements NotificationDispatcherBridge {
       });
     }
 
-    // 2. Externe Channel-Plugins (z. B. SidelineOS-channel-smtp, Push, Webhook)
     const dispatchEvent: NotificationDispatchEvent = {
       eventType,
       title,
@@ -171,8 +163,7 @@ export class NotificationService implements NotificationDispatcherBridge {
       ...(linkPath ? { linkPath } : {}),
       priority,
       sourcePluginId: params.sourcePluginId,
-      ...(params.clubId ? { clubId: params.clubId } : {}),
-      ...(params.teamId ? { teamId: params.teamId } : {}),
+      ...(params.spaceId ? { spaceId: params.spaceId } : {}),
       recipients: empfaengerInfos,
       metadata,
       createdAt: new Date().toISOString(),
@@ -218,22 +209,15 @@ export class NotificationService implements NotificationDispatcherBridge {
   }
 
   private async loeseEmpfaengerAuf(
-    clubId: string | undefined,
-    teamId: string | undefined,
+    spaceId: string | undefined,
     requestedUuids?: string[]
   ): Promise<BenutzerKonto[]> {
     const angefordert = Array.isArray(requestedUuids)
       ? new Set(requestedUuids.filter((u): u is string => typeof u === 'string' && u.trim().length > 0))
       : null;
 
-    if (teamId) {
-      const mitglieder = await this.repo.listeTeamMitglieder(teamId);
-      const aktive = mitglieder.filter((m) => m.status === 'ACTIVE').map((m) => m.user);
-      return angefordert ? aktive.filter((u) => angefordert.has(u.uuid)) : aktive;
-    }
-
-    if (clubId) {
-      const mitglieder = await this.repo.listeClubMitglieder(clubId);
+    if (spaceId) {
+      const mitglieder = await this.repo.listeSpaceMitglieder(spaceId);
       const aktive = mitglieder.filter((m) => m.status === 'ACTIVE').map((m) => m.user);
       return angefordert ? aktive.filter((u) => angefordert.has(u.uuid)) : aktive;
     }

@@ -7,30 +7,39 @@ import type {
 import { istPrivilegierteCapability } from '../../sdk/plugin.ts';
 import { normalisiereSprache } from '../../shared/i18n.ts';
 import {
-  berechneClubSpeicherStatus,
-  berechneTeamSpeicherStatus,
-  ermittleEffektiveTeamRolle,
+  MAX_SPACE_DEPTH,
+  berechneSpeicherStatus,
+  hatMindestensGrantPermission,
+  hatMindestensSpaceRolle,
+  istGueltigerPrincipalRef,
   type BenutzerAccountStatus,
   type BenutzerKonto,
   type BenutzerSpeicherStatus,
-  type ClubKontext,
-  type ClubMitgliedschaft,
-  type ClubRolle,
-  type ClubSpeicherStatus,
-  type EffektiveTeamBerechtigung,
+  type EffektiveSpaceBerechtigung,
   type EinladungEintrag,
+  type GrantPermission,
+  type MemberSpaceSummary,
   type MitgliedschaftStatus,
   type NotificationEintrag,
   type NotificationPrioritaet,
   type PluginId,
+  type PrincipalRef,
   type ProfilSichtbarkeit,
   type RegistrierungsModus,
+  type ResourceGrantRecord,
   type ScopeTyp,
-  type TeamKontext,
-  type TeamMitgliedschaft,
-  type TeamRolle,
-  type TeamSpeicherStatus,
-  type TeamStatus,
+  type SpaceBreadcrumbEintrag,
+  type SpaceDepth,
+  type SpaceJoinPolicy,
+  type SpaceKind,
+  type SpaceKontext,
+  type SpaceMemberListVisibility,
+  type SpaceMitgliedschaft,
+  type SpaceRolle,
+  type SpaceSpeicherStatus,
+  type SpaceStatus,
+  type SpaceStorageMode,
+  type SpaceVisibility,
   type WartungsModusStatus,
 } from '../../shared/types.ts';
 import type { CoreDatabaseClient } from './client.ts';
@@ -39,6 +48,7 @@ export const STORAGE_DEFAULTS_SETTING_KEY = 'storage.defaults';
 export const USER_STORAGE_DEFAULTS_SETTING_KEY = 'storage.user_defaults';
 export const MAINTENANCE_MODE_SETTING_KEY = 'system.maintenance';
 export const REGISTRATION_MODE_SETTING_KEY = 'auth.registration_mode';
+export const ANALYTICS_ENABLED_SETTING_KEY = 'analytics.enabled';
 
 export const DEFAULT_STORAGE_QUOTA_CONFIG: CoreStorageDefaultQuota = {
   defaultQuotaBytes: 25 * 1024 * 1024 * 1024, // 25 GiB
@@ -46,7 +56,6 @@ export const DEFAULT_STORAGE_QUOTA_CONFIG: CoreStorageDefaultQuota = {
   defaultNodeId: 'default',
 };
 
-/** Standard-Speicherpool fuer neue Benutzer (#31): 0 MB (Uploads standardmaessig deaktiviert). */
 export const DEFAULT_USER_STORAGE_QUOTA_CONFIG: CoreStorageDefaultQuota = {
   defaultQuotaBytes: 0,
   defaultSoftLimitPercent: 90,
@@ -56,11 +65,29 @@ export const DEFAULT_USER_STORAGE_QUOTA_CONFIG: CoreStorageDefaultQuota = {
 const MIN_STORAGE_QUOTA_BYTES = 1_048_576; // 1 MiB
 const QUALIFIZIERTE_NODE_ID_REGEX = /^[a-z0-9][a-z0-9._:-]{0,127}$/i;
 const DRIVER_ID_PREFIX_REGEX = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const GUELTIGER_SPACE_SLUG_REGEX = /^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]?$/;
+
+const ERLAUBTE_SPACE_KINDS: readonly SpaceKind[] = [
+  'club',
+  'department',
+  'team',
+  'unit',
+  'event',
+  'group',
+  'project',
+];
+const ERLAUBTE_SPACE_VISIBILITIES: readonly SpaceVisibility[] = ['private', 'org', 'public'];
+const ERLAUBTE_JOIN_POLICIES: readonly SpaceJoinPolicy[] = ['invite_only', 'approval', 'open'];
+const ERLAUBTE_SPACE_ROLLEN: readonly SpaceRolle[] = ['SPACE_ADMIN', 'STAFF', 'MEMBER', 'GUEST'];
+
+function erstelleStatusFehler(status: number, message: string): Error & { status: number } {
+  const err = new Error(message) as Error & { status: number };
+  err.status = status;
+  return err;
+}
 
 function erstelleValidierungsFehler(message: string): Error & { status: number } {
-  const err = new Error(message) as Error & { status: number };
-  err.status = 400;
-  return err;
+  return erstelleStatusFehler(400, message);
 }
 
 export function validiereQualifizierteStorageNodeId(rawNodeId: string): string {
@@ -81,6 +108,21 @@ export function validiereQualifizierteStorageNodeId(rawNodeId: string): string {
     }
   }
   return clean;
+}
+
+export function normalisiereSpaceSlug(raw: string): string {
+  const slug = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  if (!slug || !GUELTIGER_SPACE_SLUG_REGEX.test(slug)) {
+    throw erstelleValidierungsFehler(
+      'Ungültiger Space-Slug (erlaubt: a-z, 0-9, Bindestrich, max. 64 Zeichen).'
+    );
+  }
+  return slug;
 }
 
 export interface BenutzerMitHash {
@@ -153,8 +195,7 @@ function mapUserRow(row: Record<string, unknown>): BenutzerMitHash {
     rawVisibility === 'public' || rawVisibility === 'authenticated' ? rawVisibility : 'private';
 
   const quotaRaw = row.storage_quota_bytes;
-  const quotaBytes =
-    quotaRaw === null || quotaRaw === undefined ? null : Number(quotaRaw);
+  const quotaBytes = quotaRaw === null || quotaRaw === undefined ? null : Number(quotaRaw);
   const usedBytes = Number(row.storage_used_bytes ?? 0);
   const softLimitPercent = Number(row.storage_soft_limit_percent ?? 90);
   const nodeId = String(row.storage_node_id ?? 'default');
@@ -168,7 +209,7 @@ function mapUserRow(row: Record<string, unknown>): BenutzerMitHash {
       istSysadmin: Boolean(row.is_sysadmin),
       accountStatus,
       profileVisibility,
-      speicher: berechneClubSpeicherStatus({
+      speicher: berechneSpeicherStatus({
         nodeId,
         quotaBytes,
         usedBytes,
@@ -178,91 +219,103 @@ function mapUserRow(row: Record<string, unknown>): BenutzerMitHash {
       ...(typeof row.preferred_theme === 'string' && row.preferred_theme
         ? { preferredTheme: row.preferred_theme }
         : {}),
+      ...(typeof row.actor_uri === 'string' && row.actor_uri
+        ? { actorUri: row.actor_uri }
+        : { actorUri: null }),
+      ...(typeof row.home_instance === 'string' && row.home_instance
+        ? { homeInstance: row.home_instance }
+        : { homeInstance: null }),
       metadata: parseJsonObject(row.metadata),
       erstelltAm: isoString(row.created_at),
     },
-    passwordHash: String(row.password_hash),
+    passwordHash: String(row.password_hash ?? ''),
   };
 }
 
-function mapClubRow(row: Record<string, unknown>): ClubKontext {
+function mapSpaceRow(row: Record<string, unknown>): SpaceKontext {
+  const rawDepth = Number(row.depth ?? 0);
+  const depth = (Math.max(0, Math.min(MAX_SPACE_DEPTH, Math.floor(rawDepth))) as SpaceDepth);
+  const rawKind = String(row.kind ?? 'group') as SpaceKind;
+  const kind: SpaceKind = ERLAUBTE_SPACE_KINDS.includes(rawKind) ? rawKind : 'group';
+  const rawVis = String(row.visibility ?? 'private') as SpaceVisibility;
+  const visibility: SpaceVisibility = ERLAUBTE_SPACE_VISIBILITIES.includes(rawVis)
+    ? rawVis
+    : 'private';
+  const rawJoin = String(row.join_policy ?? 'invite_only') as SpaceJoinPolicy;
+  const joinPolicy: SpaceJoinPolicy = ERLAUBTE_JOIN_POLICIES.includes(rawJoin)
+    ? rawJoin
+    : 'invite_only';
+  const memberListVisibility: SpaceMemberListVisibility =
+    row.member_list_visibility === 'admins_only' ? 'admins_only' : 'members';
+  const rawStatus = String(row.status ?? 'ACTIVE');
+  const status: SpaceStatus =
+    rawStatus === 'ARCHIVED' || rawStatus === 'LOCKED' ? rawStatus : 'ACTIVE';
+  const storageMode: SpaceStorageMode =
+    row.storage_mode === 'own' || !row.parent_space_id ? 'own' : 'inherit_parent';
+
   const quotaRaw = row.storage_quota_bytes;
-  const quotaBytes =
-    quotaRaw === null || quotaRaw === undefined ? null : Number(quotaRaw);
+  const quotaBytes = quotaRaw === null || quotaRaw === undefined ? null : Number(quotaRaw);
   const usedBytes = Number(row.storage_used_bytes ?? 0);
   const softLimitPercent = Number(row.storage_soft_limit_percent ?? 90);
   const nodeId = String(row.storage_node_id ?? 'default');
 
   return {
     id: String(row.id),
+    parentSpaceId: row.parent_space_id ? String(row.parent_space_id) : null,
+    rootSpaceId: String(row.root_space_id ?? row.id),
+    depth,
     slug: String(row.slug),
     name: String(row.name),
-    speicher: berechneClubSpeicherStatus({
+    kind,
+    description: typeof row.description === 'string' ? row.description : '',
+    accentColor: String(row.accent_color ?? '#F59E0B'),
+    visibility,
+    joinPolicy,
+    memberListVisibility,
+    status,
+    lockOwnerNode: typeof row.lock_owner_node === 'string' ? row.lock_owner_node : null,
+    lockExpiresAt: row.lock_expires_at ? isoString(row.lock_expires_at) : null,
+    inheritParentAdmins: row.inherit_parent_admins !== false,
+    storageMode,
+    speicher: berechneSpeicherStatus({
       nodeId,
       quotaBytes,
       usedBytes,
       softLimitPercent,
     }),
+    legacyClubId: typeof row.legacy_club_id === 'string' ? row.legacy_club_id : null,
+    legacyTeamId: typeof row.legacy_team_id === 'string' ? row.legacy_team_id : null,
+    actorUri: typeof row.actor_uri === 'string' ? row.actor_uri : null,
+    homeInstance: typeof row.home_instance === 'string' ? row.home_instance : null,
     metadata: parseJsonObject(row.metadata),
-    erstelltAm: isoString(row.created_at),
+    createdBy: typeof row.created_by === 'string' ? row.created_by : null,
+    createdAt: isoString(row.created_at),
   };
 }
 
-function mapTeamRow(row: Record<string, unknown>): TeamKontext {
-  const status = row.status === 'ARCHIVED' ? 'ARCHIVED' : 'ACTIVE';
-  const quotaRaw = row.storage_quota_bytes;
-  const quotaBytes =
-    quotaRaw === null || quotaRaw === undefined ? null : Number(quotaRaw);
-  const usedBytes = Number(row.storage_used_bytes ?? 0);
-  const softLimitPercent = Number(row.storage_soft_limit_percent ?? 90);
-  return {
-    id: String(row.id),
-    clubId: String(row.club_id),
-    slug: String(row.slug),
-    name: String(row.name),
-    status,
-    akzentFarbe: String(row.accent_color ?? '#F59E0B'),
-    speicher: berechneTeamSpeicherStatus({
-      quotaBytes,
-      usedBytes,
-      softLimitPercent,
-    }),
-    metadata: parseJsonObject(row.metadata),
-    erstelltAm: isoString(row.created_at),
-  };
-}
-
-function mapClubMembershipRow(row: Record<string, unknown>): ClubMitgliedschaft {
+function mapSpaceMembershipRow(row: Record<string, unknown>): SpaceMitgliedschaft {
+  const rawRole = String(row.role ?? 'MEMBER') as SpaceRolle;
+  const rolle: SpaceRolle = ERLAUBTE_SPACE_ROLLEN.includes(rawRole) ? rawRole : 'MEMBER';
   return {
     id: String(row.id),
     userUuid: String(row.user_uuid),
-    clubId: String(row.club_id),
-    rolle: row.role === 'CLUB_ADMIN' ? 'CLUB_ADMIN' : 'CLUB_MEMBER',
-    status: (row.status as MitgliedschaftStatus) ?? 'ACTIVE',
-    beigetretenAm: isoString(row.joined_at),
-  };
-}
-
-function mapTeamMembershipRow(row: Record<string, unknown>): TeamMitgliedschaft {
-  return {
-    id: String(row.id),
-    userUuid: String(row.user_uuid),
-    teamId: String(row.team_id),
-    rolle: (row.role as TeamRolle) ?? 'MEMBER',
-    groups: parseStringArray(row.groups),
+    spaceId: String(row.space_id),
+    rolle,
+    tags: parseStringArray(row.tags),
     status: (row.status as MitgliedschaftStatus) ?? 'ACTIVE',
     beigetretenAm: isoString(row.joined_at),
   };
 }
 
 function mapInvitationRow(row: Record<string, unknown>): EinladungEintrag {
+  const rawRole = String(row.role ?? 'MEMBER') as SpaceRolle;
+  const rolle: SpaceRolle = ERLAUBTE_SPACE_ROLLEN.includes(rawRole) ? rawRole : 'MEMBER';
   return {
     id: String(row.id),
-    clubId: String(row.club_id),
-    teamId: row.team_id ? String(row.team_id) : null,
-    clubRolle: row.club_role === 'CLUB_ADMIN' ? 'CLUB_ADMIN' : 'CLUB_MEMBER',
-    teamRolle: (row.team_role as TeamRolle) ?? 'MEMBER',
-    groups: parseStringArray(row.groups),
+    spaceId: String(row.space_id),
+    rolle,
+    tags: parseStringArray(row.tags),
+    alsoJoinRoot: row.also_join_root !== false,
     ...(typeof row.target_email === 'string' && row.target_email
       ? { zielEmail: row.target_email }
       : {}),
@@ -270,6 +323,24 @@ function mapInvitationRow(row: Record<string, unknown>): EinladungEintrag {
     gueltigBis: isoString(row.expires_at),
     aktiv: Boolean(row.active),
     erstelltAm: isoString(row.created_at),
+  };
+}
+
+function mapResourceGrantRow(row: Record<string, unknown>): ResourceGrantRecord {
+  const perm = String(row.permission ?? 'read');
+  const permission: GrantPermission =
+    perm === 'write' || perm === 'comment' ? perm : 'read';
+  return {
+    id: String(row.id),
+    pluginId: String(row.plugin_id),
+    resourceType: String(row.resource_type),
+    resourceId: String(row.resource_id),
+    ownerPrincipal: String(row.owner_principal) as PrincipalRef,
+    granteePrincipal: String(row.grantee_principal) as PrincipalRef,
+    permission,
+    grantedBy: typeof row.granted_by === 'string' ? row.granted_by : null,
+    expiresAt: row.expires_at ? isoString(row.expires_at) : null,
+    createdAt: isoString(row.created_at),
   };
 }
 
@@ -317,8 +388,7 @@ function mapNotificationRow(row: Record<string, unknown>): NotificationEintrag {
   return {
     id: String(row.id),
     userUuid: String(row.user_uuid),
-    ...(row.club_id ? { clubId: String(row.club_id) } : {}),
-    ...(row.team_id ? { teamId: String(row.team_id) } : {}),
+    ...(row.space_id ? { spaceId: String(row.space_id) } : {}),
     sourcePluginId: String(row.source_plugin_id ?? 'core'),
     eventType: String(row.event_type),
     title: String(row.title),
@@ -336,12 +406,12 @@ export function hashEinladungsToken(token: string): string {
 }
 
 /**
- * Schlankes Micro-Kernel-Repository für das v0.2.0-Schema `core`.
+ * Micro-Kernel-Repository für SidelineOS v0.3.0 (Unified Space Model, Principal Grants, Analytics).
  */
 export class CoreRepository {
   constructor(
     private readonly db: CoreDatabaseClient,
-    private readonly envDefaultClubQuotaBytes?: number
+    private readonly envDefaultSpaceQuotaBytes?: number
   ) {}
 
   // ---- Benutzer & Sessions ----
@@ -394,6 +464,8 @@ export class CoreRepository {
       storageSoftLimitPercent?: number;
       preferredLocale?: string;
       preferredTheme?: string | null;
+      actorUri?: string | null;
+      homeInstance?: string | null;
       metadata?: Record<string, unknown>;
     },
     passwordHash: string
@@ -429,8 +501,8 @@ export class CoreRepository {
          uuid, username, display_name, email, password_hash,
          is_sysadmin, account_status, profile_visibility,
          storage_node_id, storage_quota_bytes, storage_soft_limit_percent,
-         preferred_locale, preferred_theme, metadata
-       ) VALUES ($1, $2, $3, $4, $5, $6, 'ACTIVE', $7, $8, $9, $10, $11, $12, $13::jsonb)
+         preferred_locale, preferred_theme, actor_uri, home_instance, metadata
+       ) VALUES ($1, $2, $3, $4, $5, $6, 'ACTIVE', $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb)
        RETURNING *`,
       [
         uuid,
@@ -445,6 +517,8 @@ export class CoreRepository {
         storageSoftLimitPercent,
         normalisiereSprache(input.preferredLocale, 'de'),
         input.preferredTheme ?? null,
+        input.actorUri?.trim() || null,
+        input.homeInstance?.trim() || null,
         JSON.stringify(input.metadata ?? {}),
       ]
     );
@@ -461,6 +535,8 @@ export class CoreRepository {
       profileVisibility?: ProfilSichtbarkeit;
       preferredLocale?: string;
       preferredTheme?: string | null;
+      actorUri?: string | null;
+      homeInstance?: string | null;
       metadata?: Record<string, unknown>;
       passwordHash?: string;
     }
@@ -482,6 +558,12 @@ export class CoreRepository {
         patch.preferredTheme === undefined
           ? vorhanden.konto.preferredTheme ?? null
           : patch.preferredTheme,
+      actorUri:
+        patch.actorUri === undefined ? vorhanden.konto.actorUri ?? null : patch.actorUri,
+      homeInstance:
+        patch.homeInstance === undefined
+          ? vorhanden.konto.homeInstance ?? null
+          : patch.homeInstance,
       metadata: patch.metadata ?? vorhanden.konto.metadata,
       passwordHash: patch.passwordHash ?? vorhanden.passwordHash,
     };
@@ -495,8 +577,10 @@ export class CoreRepository {
            profile_visibility = $6,
            preferred_locale = $7,
            preferred_theme = $8,
-           metadata = $9::jsonb,
-           password_hash = $10
+           actor_uri = $9,
+           home_instance = $10,
+           metadata = $11::jsonb,
+           password_hash = $12
        WHERE uuid = $1
        RETURNING *`,
       [
@@ -508,6 +592,8 @@ export class CoreRepository {
         next.profileVisibility,
         next.preferredLocale,
         next.preferredTheme,
+        next.actorUri,
+        next.homeInstance,
         JSON.stringify(next.metadata),
         next.passwordHash,
       ]
@@ -521,8 +607,20 @@ export class CoreRepository {
   }
 
   async loescheBenutzerDsgvo(uuid: string): Promise<boolean> {
-    const res = await this.db.query(`DELETE FROM core.users WHERE uuid = $1`, [uuid]);
-    return res.rowCount > 0;
+    return this.db.transaction(async (tx) => {
+      const principal = `user:${uuid}`;
+      await tx.query(
+        `DELETE FROM core.resource_grants
+         WHERE grantee_principal = $1 OR owner_principal = $1`,
+        [principal]
+      );
+      await tx.query(
+        `DELETE FROM core.scope_modules WHERE scope_type = 'user' AND scope_id = $1`,
+        [uuid]
+      );
+      const res = await tx.query(`DELETE FROM core.users WHERE uuid = $1`, [uuid]);
+      return res.rowCount > 0;
+    });
   }
 
   async setzePasswortResetToken(
@@ -657,10 +755,7 @@ export class CoreRepository {
       params.softLimitPercent !== undefined
         ? Math.max(50, Math.min(99, Math.floor(params.softLimitPercent)))
         : (vorhanden.konto.speicher?.softLimitPercent ?? 90);
-    const quota =
-      params.quotaBytes === null
-        ? null
-        : Math.max(0, Math.floor(params.quotaBytes));
+    const quota = params.quotaBytes === null ? null : Math.max(0, Math.floor(params.quotaBytes));
 
     const res = await this.db.query(
       `UPDATE core.users
@@ -742,22 +837,12 @@ export class CoreRepository {
     await this.db.query(`DELETE FROM core.sessions WHERE user_uuid = $1`, [userUuid]);
   }
 
-  // ---- Clubs (#21, #22, #23, #24) ----
-
-  async listeClubs(): Promise<ClubKontext[]> {
-    const res = await this.db.query(`SELECT * FROM core.clubs ORDER BY name ASC`);
-    return res.rows.map(mapClubRow);
-  }
-
-  async findeClubNachId(clubId: string): Promise<ClubKontext | null> {
-    const res = await this.db.query(`SELECT * FROM core.clubs WHERE id = $1 LIMIT 1`, [clubId]);
-    return res.rows[0] ? mapClubRow(res.rows[0]) : null;
-  }
+  // ---- Standard-Speicherquota für Spaces ----
 
   private holeEnvFallbackStandardQuota(): CoreStorageDefaultQuota {
     let fallbackBytes = DEFAULT_STORAGE_QUOTA_CONFIG.defaultQuotaBytes;
     const kandidat =
-      this.envDefaultClubQuotaBytes ??
+      this.envDefaultSpaceQuotaBytes ??
       (process.env.DEFAULT_CLUB_STORAGE_QUOTA_BYTES?.trim()
         ? Number(process.env.DEFAULT_CLUB_STORAGE_QUOTA_BYTES.trim())
         : NaN);
@@ -806,11 +891,7 @@ export class CoreRepository {
       }
     }
 
-    return {
-      defaultQuotaBytes,
-      defaultSoftLimitPercent,
-      defaultNodeId,
-    };
+    return { defaultQuotaBytes, defaultSoftLimitPercent, defaultNodeId };
   }
 
   async speichereStandardSpeicherQuota(
@@ -861,306 +942,569 @@ export class CoreRepository {
     return validiert;
   }
 
-  async erstelleClub(input: {
+  // ---- Unified Spaces (Tiefe 0..3, zyklenfreier Baum) ----
+
+  async listeSpaces(optionen: {
+    parentSpaceId?: string | null;
+    rootSpaceId?: string;
+    includeArchived?: boolean;
+  } = {}): Promise<SpaceKontext[]> {
+    const bedingungen: string[] = [];
+    const params: unknown[] = [];
+
+    if (optionen.parentSpaceId === null) {
+      bedingungen.push(`parent_space_id IS NULL`);
+    } else if (typeof optionen.parentSpaceId === 'string' && optionen.parentSpaceId.trim()) {
+      params.push(optionen.parentSpaceId.trim());
+      bedingungen.push(`parent_space_id = $${params.length}`);
+    }
+
+    if (typeof optionen.rootSpaceId === 'string' && optionen.rootSpaceId.trim()) {
+      params.push(optionen.rootSpaceId.trim());
+      bedingungen.push(`root_space_id = $${params.length}`);
+    }
+
+    if (!optionen.includeArchived) {
+      bedingungen.push(`status <> 'ARCHIVED'`);
+    }
+
+    const where = bedingungen.length > 0 ? `WHERE ${bedingungen.join(' AND ')}` : '';
+    const res = await this.db.query(
+      `SELECT * FROM core.spaces ${where} ORDER BY depth ASC, name ASC`,
+      params
+    );
+    return res.rows.map(mapSpaceRow);
+  }
+
+  async findeSpaceNachId(spaceId: string): Promise<SpaceKontext | null> {
+    const res = await this.db.query(`SELECT * FROM core.spaces WHERE id = $1 LIMIT 1`, [spaceId]);
+    return res.rows[0] ? mapSpaceRow(res.rows[0]) : null;
+  }
+
+  /**
+   * Liefert die Vorfahren-Kette eines Spaces von der Wurzel (depth 0) bis zum Space selbst.
+   * Schützt dank Tiefen-Cap (max. 4 Iterationen) vor Endlosschleifen.
+   */
+  async holeSpaceVorfahrenKette(spaceId: string): Promise<SpaceKontext[]> {
+    const kette: SpaceKontext[] = [];
+    const besucht = new Set<string>();
+    let aktuellId: string | null = spaceId;
+
+    while (aktuellId && !besucht.has(aktuellId) && kette.length <= MAX_SPACE_DEPTH + 1) {
+      besucht.add(aktuellId);
+      const space = await this.findeSpaceNachId(aktuellId);
+      if (!space) break;
+      kette.unshift(space);
+      aktuellId = space.parentSpaceId;
+    }
+
+    return kette;
+  }
+
+  async holeSpaceBreadcrumbs(spaceId: string): Promise<SpaceBreadcrumbEintrag[]> {
+    const kette = await this.holeSpaceVorfahrenKette(spaceId);
+    return kette.map((s) => ({
+      id: s.id,
+      name: s.name,
+      slug: s.slug,
+      kind: s.kind,
+      depth: s.depth,
+    }));
+  }
+
+  async listeKindSpaces(
+    parentSpaceId: string,
+    optionen: { includeArchived?: boolean } = {}
+  ): Promise<SpaceKontext[]> {
+    return this.listeSpaces({
+      parentSpaceId,
+      includeArchived: optionen.includeArchived ?? false,
+    });
+  }
+
+  async listeNachkommenSpaces(
+    spaceId: string,
+    optionen: { includeArchived?: boolean } = {}
+  ): Promise<SpaceKontext[]> {
+    const start = await this.findeSpaceNachId(spaceId);
+    if (!start) return [];
+
+    const alleImBaum = await this.listeSpaces({
+      rootSpaceId: start.rootSpaceId,
+      includeArchived: optionen.includeArchived ?? true,
+    });
+    const kinderMap = new Map<string, SpaceKontext[]>();
+    for (const s of alleImBaum) {
+      if (!s.parentSpaceId) continue;
+      const list = kinderMap.get(s.parentSpaceId) ?? [];
+      list.push(s);
+      kinderMap.set(s.parentSpaceId, list);
+    }
+
+    const ergebnis: SpaceKontext[] = [];
+    const queue: string[] = [spaceId];
+    const gesehen = new Set<string>([spaceId]);
+
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      const kinder = kinderMap.get(current) ?? [];
+      for (const kind of kinder) {
+        if (gesehen.has(kind.id)) continue;
+        gesehen.add(kind.id);
+        ergebnis.push(kind);
+        queue.push(kind.id);
+      }
+    }
+
+    return ergebnis;
+  }
+
+  /**
+   * Löst den verantwortlichen Storage-Pool-Space auf:
+   * - Bei `storageMode === 'own'` ist der Space selbst der Pool.
+   * - Bei `storageMode === 'inherit_parent'` wird die Vorfahrenkette bis zum nächsten
+   *   Space mit `storageMode === 'own'` (spätestens Root-Space) hochgelaufen.
+   */
+  async loeseSpeicherPoolSpaceAuf(spaceId: string): Promise<SpaceKontext | null> {
+    const kette = await this.holeSpaceVorfahrenKette(spaceId);
+    if (kette.length === 0) return null;
+
+    for (let i = kette.length - 1; i >= 0; i--) {
+      if (kette[i].storageMode === 'own' || kette[i].parentSpaceId === null) {
+        return kette[i];
+      }
+    }
+    return kette[0];
+  }
+
+  async erstelleSpace(input: {
     id?: string;
+    parentSpaceId?: string | null;
     slug: string;
     name: string;
+    kind?: SpaceKind;
+    description?: string;
+    accentColor?: string;
+    visibility?: SpaceVisibility;
+    joinPolicy?: SpaceJoinPolicy;
+    memberListVisibility?: SpaceMemberListVisibility;
+    status?: SpaceStatus;
+    inheritParentAdmins?: boolean;
+    storageMode?: SpaceStorageMode;
     storageNodeId?: string;
     storageQuotaBytes?: number | null;
     storageSoftLimitPercent?: number;
+    actorUri?: string | null;
+    homeInstance?: string | null;
     metadata?: Record<string, unknown>;
-  }): Promise<ClubKontext> {
-    const id = input.id ?? `club-${crypto.randomUUID()}`;
-    const brauchtDefaults =
-      input.storageQuotaBytes === undefined ||
-      input.storageSoftLimitPercent === undefined ||
-      !input.storageNodeId?.trim();
-    const defaults = brauchtDefaults ? await this.holeStandardSpeicherQuota() : null;
+    createdBy?: string | null;
+  }): Promise<SpaceKontext> {
+    const id = input.id?.trim() || `spc-${crypto.randomUUID()}`;
+    const slug = normalisiereSpaceSlug(input.slug);
+    const name = input.name.trim();
+    if (!name || name.length > 120) {
+      throw erstelleValidierungsFehler('Space-Name darf nicht leer sein (max. 120 Zeichen).');
+    }
 
-    const storageNodeId = input.storageNodeId?.trim()
-      ? validiereQualifizierteStorageNodeId(input.storageNodeId)
-      : (defaults?.defaultNodeId ?? 'default');
-    const storageQuotaBytes =
-      input.storageQuotaBytes !== undefined
-        ? input.storageQuotaBytes
-        : (defaults?.defaultQuotaBytes ?? DEFAULT_STORAGE_QUOTA_CONFIG.defaultQuotaBytes);
-    const storageSoftLimitPercent =
-      input.storageSoftLimitPercent !== undefined
-        ? Math.max(50, Math.min(99, Math.floor(input.storageSoftLimitPercent)))
-        : (defaults?.defaultSoftLimitPercent ?? DEFAULT_STORAGE_QUOTA_CONFIG.defaultSoftLimitPercent);
+    const kind: SpaceKind =
+      input.kind && ERLAUBTE_SPACE_KINDS.includes(input.kind) ? input.kind : 'group';
+    const visibility: SpaceVisibility =
+      input.visibility && ERLAUBTE_SPACE_VISIBILITIES.includes(input.visibility)
+        ? input.visibility
+        : 'private';
+    const joinPolicy: SpaceJoinPolicy =
+      input.joinPolicy && ERLAUBTE_JOIN_POLICIES.includes(input.joinPolicy)
+        ? input.joinPolicy
+        : 'invite_only';
+    const memberListVisibility: SpaceMemberListVisibility =
+      input.memberListVisibility === 'admins_only' ? 'admins_only' : 'members';
+
+    const parentId = input.parentSpaceId?.trim() || null;
+    let depth: SpaceDepth = 0;
+    let rootSpaceId = id;
+
+    if (parentId) {
+      const parent = await this.findeSpaceNachId(parentId);
+      if (!parent) {
+        throw erstelleStatusFehler(404, 'Übergeordneter Space nicht gefunden.');
+      }
+      if (parent.depth >= MAX_SPACE_DEPTH) {
+        throw erstelleValidierungsFehler(
+          `Maximale Space-Verschachtelungstiefe (${MAX_SPACE_DEPTH + 1} Ebenen) erreicht.`
+        );
+      }
+      if (parent.status !== 'ACTIVE') {
+        throw erstelleStatusFehler(
+          parent.status === 'LOCKED' ? 423 : 409,
+          'In einem archivierten oder gesperrten Space können keine Unter-Spaces angelegt werden.'
+        );
+      }
+      depth = (parent.depth + 1) as SpaceDepth;
+      rootSpaceId = parent.rootSpaceId;
+    }
+
+    const storageMode: SpaceStorageMode =
+      parentId === null ? 'own' : input.storageMode === 'own' ? 'own' : 'inherit_parent';
+
+    let storageNodeId = 'default';
+    let storageQuotaBytes: number | null = null;
+    let storageSoftLimitPercent = 90;
+
+    if (storageMode === 'own') {
+      const brauchtDefaults =
+        input.storageQuotaBytes === undefined ||
+        input.storageSoftLimitPercent === undefined ||
+        !input.storageNodeId?.trim();
+      const defaults = brauchtDefaults ? await this.holeStandardSpeicherQuota() : null;
+      storageNodeId = input.storageNodeId?.trim()
+        ? validiereQualifizierteStorageNodeId(input.storageNodeId)
+        : (defaults?.defaultNodeId ?? 'default');
+      storageQuotaBytes =
+        input.storageQuotaBytes !== undefined
+          ? input.storageQuotaBytes
+          : (defaults?.defaultQuotaBytes ?? DEFAULT_STORAGE_QUOTA_CONFIG.defaultQuotaBytes);
+      storageSoftLimitPercent =
+        input.storageSoftLimitPercent !== undefined
+          ? Math.max(50, Math.min(99, Math.floor(input.storageSoftLimitPercent)))
+          : (defaults?.defaultSoftLimitPercent ??
+            DEFAULT_STORAGE_QUOTA_CONFIG.defaultSoftLimitPercent);
+    } else {
+      if (input.storageQuotaBytes !== undefined) {
+        storageQuotaBytes =
+          input.storageQuotaBytes === null
+            ? null
+            : Math.max(0, Math.floor(input.storageQuotaBytes));
+      }
+      if (input.storageSoftLimitPercent !== undefined) {
+        storageSoftLimitPercent = Math.max(50, Math.min(99, Math.floor(input.storageSoftLimitPercent)));
+      }
+    }
+
+    const status: SpaceStatus =
+      input.status === 'ARCHIVED' || input.status === 'LOCKED' ? input.status : 'ACTIVE';
 
     const res = await this.db.query(
-      `INSERT INTO core.clubs (
-         id, slug, name, storage_node_id, storage_quota_bytes,
-         storage_soft_limit_percent, metadata
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+      `INSERT INTO core.spaces (
+         id, parent_space_id, root_space_id, depth, slug, name, kind,
+         description, accent_color, visibility, join_policy, member_list_visibility,
+         status, inherit_parent_admins, storage_mode, storage_node_id,
+         storage_quota_bytes, storage_soft_limit_percent,
+         actor_uri, home_instance, metadata, created_by
+       ) VALUES (
+         $1, $2, $3, $4, $5, $6, $7,
+         $8, $9, $10, $11, $12,
+         $13, $14, $15, $16,
+         $17, $18,
+         $19, $20, $21::jsonb, $22
+       )
        RETURNING *`,
       [
         id,
-        input.slug.trim().toLowerCase(),
-        input.name.trim(),
+        parentId,
+        rootSpaceId,
+        depth,
+        slug,
+        name,
+        kind,
+        (input.description ?? '').trim().slice(0, 1000),
+        input.accentColor?.trim() || '#F59E0B',
+        visibility,
+        joinPolicy,
+        memberListVisibility,
+        status,
+        input.inheritParentAdmins !== false,
+        storageMode,
         storageNodeId,
         storageQuotaBytes,
         storageSoftLimitPercent,
+        input.actorUri?.trim() || null,
+        input.homeInstance?.trim() || null,
         JSON.stringify(input.metadata ?? {}),
+        input.createdBy ?? null,
       ]
     );
-    return mapClubRow(res.rows[0]);
+
+    return mapSpaceRow(res.rows[0]);
   }
 
-  async aktualisiereClub(
-    clubId: string,
-    patch: { name?: string; metadata?: Record<string, unknown> }
-  ): Promise<ClubKontext | null> {
-    const vorhanden = await this.findeClubNachId(clubId);
+  async aktualisiereSpace(
+    spaceId: string,
+    patch: {
+      name?: string;
+      kind?: SpaceKind;
+      description?: string;
+      accentColor?: string;
+      visibility?: SpaceVisibility;
+      joinPolicy?: SpaceJoinPolicy;
+      memberListVisibility?: SpaceMemberListVisibility;
+      inheritParentAdmins?: boolean;
+      storageMode?: SpaceStorageMode;
+      metadata?: Record<string, unknown>;
+    }
+  ): Promise<SpaceKontext | null> {
+    const vorhanden = await this.findeSpaceNachId(spaceId);
     if (!vorhanden) return null;
+
+    const nextStorageMode: SpaceStorageMode =
+      vorhanden.parentSpaceId === null
+        ? 'own'
+        : patch.storageMode === 'own' || patch.storageMode === 'inherit_parent'
+          ? patch.storageMode
+          : vorhanden.storageMode;
+
     const res = await this.db.query(
-      `UPDATE core.clubs SET name = $2, metadata = $3::jsonb WHERE id = $1 RETURNING *`,
-      [clubId, patch.name?.trim() || vorhanden.name, JSON.stringify(patch.metadata ?? vorhanden.metadata)]
+      `UPDATE core.spaces
+       SET name = $2,
+           kind = $3,
+           description = $4,
+           accent_color = $5,
+           visibility = $6,
+           join_policy = $7,
+           member_list_visibility = $8,
+           inherit_parent_admins = $9,
+           storage_mode = $10,
+           metadata = $11::jsonb
+       WHERE id = $1
+       RETURNING *`,
+      [
+        spaceId,
+        patch.name?.trim() || vorhanden.name,
+        patch.kind && ERLAUBTE_SPACE_KINDS.includes(patch.kind) ? patch.kind : vorhanden.kind,
+        patch.description !== undefined
+          ? patch.description.trim().slice(0, 1000)
+          : vorhanden.description,
+        patch.accentColor?.trim() || vorhanden.accentColor,
+        patch.visibility && ERLAUBTE_SPACE_VISIBILITIES.includes(patch.visibility)
+          ? patch.visibility
+          : vorhanden.visibility,
+        patch.joinPolicy && ERLAUBTE_JOIN_POLICIES.includes(patch.joinPolicy)
+          ? patch.joinPolicy
+          : vorhanden.joinPolicy,
+        patch.memberListVisibility === 'admins_only' || patch.memberListVisibility === 'members'
+          ? patch.memberListVisibility
+          : vorhanden.memberListVisibility,
+        typeof patch.inheritParentAdmins === 'boolean'
+          ? patch.inheritParentAdmins
+          : vorhanden.inheritParentAdmins,
+        nextStorageMode,
+        JSON.stringify(patch.metadata ?? vorhanden.metadata),
+      ]
     );
-    return res.rows[0] ? mapClubRow(res.rows[0]) : null;
+    return res.rows[0] ? mapSpaceRow(res.rows[0]) : null;
   }
 
-  async setzeClubSpeicherQuota(
-    clubId: string,
+  async setzeSpaceStatus(
+    spaceId: string,
+    status: 'ACTIVE' | 'ARCHIVED'
+  ): Promise<SpaceKontext | null> {
+    const res = await this.db.query(
+      `UPDATE core.spaces
+       SET status = $2,
+           lock_owner_node = CASE WHEN $2 = 'ACTIVE' THEN NULL ELSE lock_owner_node END,
+           lock_expires_at = CASE WHEN $2 = 'ACTIVE' THEN NULL ELSE lock_expires_at END
+       WHERE id = $1
+       RETURNING *`,
+      [spaceId, status]
+    );
+    return res.rows[0] ? mapSpaceRow(res.rows[0]) : null;
+  }
+
+  async sperreSpaceFuerCheckout(
+    spaceId: string,
+    params: { ownerNode: string; expiresAt?: string | null }
+  ): Promise<SpaceKontext | null> {
+    const owner = params.ownerNode.trim();
+    if (!owner) {
+      throw erstelleValidierungsFehler('lockOwnerNode darf nicht leer sein.');
+    }
+    const vorhanden = await this.findeSpaceNachId(spaceId);
+    if (!vorhanden) return null;
+    if (vorhanden.status === 'ARCHIVED') {
+      throw erstelleStatusFehler(409, 'Ein archivierter Space kann nicht ausgecheckt werden.');
+    }
+    if (
+      vorhanden.status === 'LOCKED' &&
+      vorhanden.lockOwnerNode &&
+      vorhanden.lockOwnerNode !== owner
+    ) {
+      throw erstelleStatusFehler(
+        423,
+        `Space ist bereits durch Knoten "${vorhanden.lockOwnerNode}" ausgecheckt.`
+      );
+    }
+
+    const res = await this.db.query(
+      `UPDATE core.spaces
+       SET status = 'LOCKED',
+           lock_owner_node = $2,
+           lock_expires_at = $3
+       WHERE id = $1
+       RETURNING *`,
+      [spaceId, owner, params.expiresAt ?? null]
+    );
+    return res.rows[0] ? mapSpaceRow(res.rows[0]) : null;
+  }
+
+  async entsperreSpaceCheckout(
+    spaceId: string,
+    params?: { ownerNode?: string; force?: boolean }
+  ): Promise<SpaceKontext | null> {
+    const vorhanden = await this.findeSpaceNachId(spaceId);
+    if (!vorhanden) return null;
+    if (
+      !params?.force &&
+      vorhanden.status === 'LOCKED' &&
+      vorhanden.lockOwnerNode &&
+      params?.ownerNode &&
+      vorhanden.lockOwnerNode !== params.ownerNode
+    ) {
+      throw erstelleStatusFehler(
+        403,
+        `Space ist durch Knoten "${vorhanden.lockOwnerNode}" gesperrt und kann nur durch diesen Knoten oder einen Sysadmin entsperrt werden.`
+      );
+    }
+    const res = await this.db.query(
+      `UPDATE core.spaces
+       SET status = CASE WHEN status = 'LOCKED' THEN 'ACTIVE' ELSE status END,
+           lock_owner_node = NULL,
+           lock_expires_at = NULL
+       WHERE id = $1
+       RETURNING *`,
+      [spaceId]
+    );
+    return res.rows[0] ? mapSpaceRow(res.rows[0]) : null;
+  }
+
+  async setzeSpaceSpeicherQuota(
+    spaceId: string,
     params: { quotaBytes: number | null; softLimitPercent?: number }
-  ): Promise<ClubSpeicherStatus | null> {
-    const vorhanden = await this.findeClubNachId(clubId);
+  ): Promise<SpaceSpeicherStatus | null> {
+    const vorhanden = await this.findeSpaceNachId(spaceId);
     if (!vorhanden) return null;
     const soft =
       params.softLimitPercent !== undefined
         ? Math.max(50, Math.min(99, Math.floor(params.softLimitPercent)))
         : vorhanden.speicher.softLimitPercent;
-    const quota =
-      params.quotaBytes === null
-        ? null
-        : Math.max(1, Math.floor(params.quotaBytes));
+    const quota = params.quotaBytes === null ? null : Math.max(0, Math.floor(params.quotaBytes));
 
     const res = await this.db.query(
-      `UPDATE core.clubs
+      `UPDATE core.spaces
        SET storage_quota_bytes = $2, storage_soft_limit_percent = $3
        WHERE id = $1
        RETURNING *`,
-      [clubId, quota, soft]
+      [spaceId, quota, soft]
     );
-    return res.rows[0] ? mapClubRow(res.rows[0]).speicher : null;
+    return res.rows[0] ? mapSpaceRow(res.rows[0]).speicher : null;
   }
 
-  async setzeClubStorageNode(clubId: string, nodeId: string): Promise<ClubSpeicherStatus | null> {
+  async setzeSpaceStorageNode(
+    spaceId: string,
+    nodeId: string
+  ): Promise<SpaceSpeicherStatus | null> {
     const clean = validiereQualifizierteStorageNodeId(nodeId);
     const res = await this.db.query(
-      `UPDATE core.clubs SET storage_node_id = $2 WHERE id = $1 RETURNING *`,
-      [clubId, clean]
+      `UPDATE core.spaces SET storage_node_id = $2 WHERE id = $1 RETURNING *`,
+      [spaceId, clean]
     );
-    return res.rows[0] ? mapClubRow(res.rows[0]).speicher : null;
+    return res.rows[0] ? mapSpaceRow(res.rows[0]).speicher : null;
   }
 
-  async passeClubSpeicherVerbrauchAn(
-    clubId: string,
+  async passeSpaceSpeicherVerbrauchAn(
+    spaceId: string,
     deltaBytes: number
-  ): Promise<ClubSpeicherStatus | null> {
+  ): Promise<SpaceSpeicherStatus | null> {
     const delta = Math.trunc(deltaBytes);
     const res = await this.db.query(
-      `UPDATE core.clubs
+      `UPDATE core.spaces
        SET storage_used_bytes = GREATEST(0, storage_used_bytes + $2)
        WHERE id = $1
        RETURNING *`,
-      [clubId, delta]
+      [spaceId, delta]
     );
-    return res.rows[0] ? mapClubRow(res.rows[0]).speicher : null;
+    return res.rows[0] ? mapSpaceRow(res.rows[0]).speicher : null;
   }
 
-  async setzeExaktenClubSpeicherVerbrauch(
-    clubId: string,
+  async setzeExaktenSpaceSpeicherVerbrauch(
+    spaceId: string,
     exactUsedBytes: number
-  ): Promise<ClubSpeicherStatus | null> {
+  ): Promise<SpaceSpeicherStatus | null> {
     const bytes = Math.max(0, Math.floor(exactUsedBytes));
     const res = await this.db.query(
-      `UPDATE core.clubs SET storage_used_bytes = $2 WHERE id = $1 RETURNING *`,
-      [clubId, bytes]
+      `UPDATE core.spaces SET storage_used_bytes = $2 WHERE id = $1 RETURNING *`,
+      [spaceId, bytes]
     );
-    return res.rows[0] ? mapClubRow(res.rows[0]).speicher : null;
+    return res.rows[0] ? mapSpaceRow(res.rows[0]).speicher : null;
   }
 
-  // ---- Teams (#23, #25) ----
+  // ---- Space-Mitgliedschaften & Hierarchische RBAC-Auflösung ----
 
-  async listeTeamsNachClub(
-    clubId: string,
-    optionen: { includeArchived?: boolean } = {}
-  ): Promise<TeamKontext[]> {
-    const sql = optionen.includeArchived
-      ? `SELECT * FROM core.teams WHERE club_id = $1 ORDER BY status ASC, name ASC`
-      : `SELECT * FROM core.teams WHERE club_id = $1 AND status = 'ACTIVE' ORDER BY name ASC`;
-    const res = await this.db.query(sql, [clubId]);
-    return res.rows.map(mapTeamRow);
-  }
-
-  async findeTeamNachId(teamId: string): Promise<TeamKontext | null> {
-    const res = await this.db.query(`SELECT * FROM core.teams WHERE id = $1 LIMIT 1`, [teamId]);
-    return res.rows[0] ? mapTeamRow(res.rows[0]) : null;
-  }
-
-  async erstelleTeam(input: {
-    id?: string;
-    clubId: string;
-    slug: string;
-    name: string;
-    status?: TeamStatus;
-    akzentFarbe?: string;
-    metadata?: Record<string, unknown>;
-  }): Promise<TeamKontext> {
-    const id = input.id ?? `team-${crypto.randomUUID()}`;
+  async speichereSpaceMitgliedschaft(input: {
+    userUuid: string;
+    spaceId: string;
+    rolle: SpaceRolle;
+    tags?: string[];
+    status?: MitgliedschaftStatus;
+  }): Promise<SpaceMitgliedschaft> {
+    if (!ERLAUBTE_SPACE_ROLLEN.includes(input.rolle)) {
+      throw erstelleValidierungsFehler(`Ungültige Space-Rolle "${String(input.rolle)}".`);
+    }
+    const id = `smem-${crypto.randomUUID()}`;
+    const bereinigteTags = Array.from(
+      new Set((input.tags ?? []).map((t) => t.trim()).filter(Boolean))
+    );
     const res = await this.db.query(
-      `INSERT INTO core.teams (id, club_id, slug, name, status, accent_color, metadata)
-       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+      `INSERT INTO core.space_memberships (id, user_uuid, space_id, role, tags, status)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+       ON CONFLICT (user_uuid, space_id)
+       DO UPDATE SET role = EXCLUDED.role, tags = EXCLUDED.tags, status = EXCLUDED.status
        RETURNING *`,
       [
         id,
-        input.clubId,
-        input.slug.trim().toLowerCase(),
-        input.name.trim(),
-        input.status === 'ARCHIVED' ? 'ARCHIVED' : 'ACTIVE',
-        input.akzentFarbe?.trim() || '#F59E0B',
-        JSON.stringify(input.metadata ?? {}),
+        input.userUuid,
+        input.spaceId,
+        input.rolle,
+        JSON.stringify(bereinigteTags),
+        input.status ?? 'ACTIVE',
       ]
     );
-    return mapTeamRow(res.rows[0]);
+    return mapSpaceMembershipRow(res.rows[0]);
   }
 
-  async aktualisiereTeam(
-    teamId: string,
-    patch: { name?: string; akzentFarbe?: string; metadata?: Record<string, unknown> }
-  ): Promise<TeamKontext | null> {
-    const vorhanden = await this.findeTeamNachId(teamId);
-    if (!vorhanden) return null;
-    const res = await this.db.query(
-      `UPDATE core.teams
-       SET name = $2, accent_color = $3, metadata = $4::jsonb
-       WHERE id = $1
-       RETURNING *`,
-      [
-        teamId,
-        patch.name?.trim() || vorhanden.name,
-        patch.akzentFarbe?.trim() || vorhanden.akzentFarbe,
-        JSON.stringify(patch.metadata ?? vorhanden.metadata),
-      ]
-    );
-    return res.rows[0] ? mapTeamRow(res.rows[0]) : null;
-  }
-
-  async setzeTeamStatus(teamId: string, status: TeamStatus): Promise<TeamKontext | null> {
-    const res = await this.db.query(
-      `UPDATE core.teams SET status = $2 WHERE id = $1 RETURNING *`,
-      [teamId, status]
-    );
-    return res.rows[0] ? mapTeamRow(res.rows[0]) : null;
-  }
-
-  /** Setzt ein optionales hartes Team-Unterkontingent (NULL = kein eigenes Limit, Handshake 2.5). */
-  async setzeTeamSpeicherQuota(
-    teamId: string,
-    params: { quotaBytes: number | null; softLimitPercent?: number }
-  ): Promise<TeamSpeicherStatus | null> {
-    const vorhanden = await this.findeTeamNachId(teamId);
-    if (!vorhanden) return null;
-    const soft =
-      params.softLimitPercent !== undefined
-        ? Math.max(50, Math.min(99, Math.floor(params.softLimitPercent)))
-        : (vorhanden.speicher?.softLimitPercent ?? 90);
-    const quota =
-      params.quotaBytes === null ? null : Math.max(0, Math.floor(params.quotaBytes));
-
-    const res = await this.db.query(
-      `UPDATE core.teams
-       SET storage_quota_bytes = $2, storage_soft_limit_percent = $3
-       WHERE id = $1
-       RETURNING *`,
-      [teamId, quota, soft]
-    );
-    return res.rows[0] ? mapTeamRow(res.rows[0]).speicher ?? null : null;
-  }
-
-  async passeTeamSpeicherVerbrauchAn(
-    teamId: string,
-    deltaBytes: number
-  ): Promise<TeamSpeicherStatus | null> {
-    const delta = Math.trunc(deltaBytes);
-    const res = await this.db.query(
-      `UPDATE core.teams
-       SET storage_used_bytes = GREATEST(0, storage_used_bytes + $2)
-       WHERE id = $1
-       RETURNING *`,
-      [teamId, delta]
-    );
-    return res.rows[0] ? mapTeamRow(res.rows[0]).speicher ?? null : null;
-  }
-
-  async setzeExaktenTeamSpeicherVerbrauch(
-    teamId: string,
-    exactUsedBytes: number
-  ): Promise<TeamSpeicherStatus | null> {
-    const bytes = Math.max(0, Math.floor(exactUsedBytes));
-    const res = await this.db.query(
-      `UPDATE core.teams SET storage_used_bytes = $2 WHERE id = $1 RETURNING *`,
-      [teamId, bytes]
-    );
-    return res.rows[0] ? mapTeamRow(res.rows[0]).speicher ?? null : null;
-  }
-
-  // ---- Getrennte Club- & Team-Mitgliedschaften + RBAC-Kaskade (#23, #26) ----
-
-  async speichereClubMitgliedschaft(input: {
-    userUuid: string;
-    clubId: string;
-    rolle: ClubRolle;
-    status?: MitgliedschaftStatus;
-  }): Promise<ClubMitgliedschaft> {
-    const id = `cmem-${crypto.randomUUID()}`;
-    const res = await this.db.query(
-      `INSERT INTO core.club_memberships (id, user_uuid, club_id, role, status)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (user_uuid, club_id)
-       DO UPDATE SET role = EXCLUDED.role, status = EXCLUDED.status
-       RETURNING *`,
-      [id, input.userUuid, input.clubId, input.rolle, input.status ?? 'ACTIVE']
-    );
-    return mapClubMembershipRow(res.rows[0]);
-  }
-
-  async findeClubMitgliedschaft(
+  async findeSpaceMitgliedschaft(
     userUuid: string,
-    clubId: string
-  ): Promise<ClubMitgliedschaft | null> {
+    spaceId: string
+  ): Promise<SpaceMitgliedschaft | null> {
     const res = await this.db.query(
-      `SELECT * FROM core.club_memberships WHERE user_uuid = $1 AND club_id = $2 LIMIT 1`,
-      [userUuid, clubId]
+      `SELECT * FROM core.space_memberships WHERE user_uuid = $1 AND space_id = $2 LIMIT 1`,
+      [userUuid, spaceId]
     );
-    return res.rows[0] ? mapClubMembershipRow(res.rows[0]) : null;
+    return res.rows[0] ? mapSpaceMembershipRow(res.rows[0]) : null;
   }
 
-  async listeClubMitgliedschaftenFuerUser(userUuid: string): Promise<ClubMitgliedschaft[]> {
+  async listeSpaceMitgliedschaftenFuerUser(userUuid: string): Promise<SpaceMitgliedschaft[]> {
     const res = await this.db.query(
-      `SELECT * FROM core.club_memberships WHERE user_uuid = $1 ORDER BY joined_at ASC`,
+      `SELECT * FROM core.space_memberships WHERE user_uuid = $1 ORDER BY joined_at ASC`,
       [userUuid]
     );
-    return res.rows.map(mapClubMembershipRow);
+    return res.rows.map(mapSpaceMembershipRow);
   }
 
-  async listeClubMitglieder(
-    clubId: string
-  ): Promise<Array<ClubMitgliedschaft & { user: BenutzerKonto }>> {
+  async listeSpaceMitglieder(
+    spaceId: string
+  ): Promise<Array<SpaceMitgliedschaft & { user: BenutzerKonto }>> {
     const res = await this.db.query(
       `SELECT m.*, u.username, u.display_name, u.email, u.is_sysadmin,
+              u.account_status, u.profile_visibility,
               u.preferred_locale, u.preferred_theme, u.metadata AS user_metadata,
               u.created_at AS user_created_at
-       FROM core.club_memberships m
+       FROM core.space_memberships m
        JOIN core.users u ON u.uuid = m.user_uuid
-       WHERE m.club_id = $1
+       WHERE m.space_id = $1
        ORDER BY u.display_name ASC`,
-      [clubId]
+      [spaceId]
     );
     return res.rows.map((r) => ({
-      ...mapClubMembershipRow(r),
+      ...mapSpaceMembershipRow(r),
       user: mapUserRow({
         uuid: r.user_uuid,
         username: r.username,
@@ -1168,6 +1512,8 @@ export class CoreRepository {
         email: r.email,
         password_hash: '',
         is_sysadmin: r.is_sysadmin,
+        account_status: r.account_status,
+        profile_visibility: r.profile_visibility,
         preferred_locale: r.preferred_locale,
         preferred_theme: r.preferred_theme,
         metadata: r.user_metadata,
@@ -1176,255 +1522,280 @@ export class CoreRepository {
     }));
   }
 
-  async speichereTeamMitgliedschaft(input: {
-    userUuid: string;
-    teamId: string;
-    rolle: TeamRolle;
-    groups?: string[];
-    status?: MitgliedschaftStatus;
-  }): Promise<TeamMitgliedschaft> {
-    const id = `tmem-${crypto.randomUUID()}`;
-    const bereinigteGroups = Array.from(
-      new Set((input.groups ?? []).map((g) => g.trim()).filter(Boolean))
-    );
-    const res = await this.db.query(
-      `INSERT INTO core.team_memberships (id, user_uuid, team_id, role, groups, status)
-       VALUES ($1, $2, $3, $4, $5::jsonb, $6)
-       ON CONFLICT (user_uuid, team_id)
-       DO UPDATE SET role = EXCLUDED.role, groups = EXCLUDED.groups, status = EXCLUDED.status
-       RETURNING *`,
-      [
-        id,
-        input.userUuid,
-        input.teamId,
-        input.rolle,
-        JSON.stringify(bereinigteGroups),
-        input.status ?? 'ACTIVE',
-      ]
-    );
-    return mapTeamMembershipRow(res.rows[0]);
-  }
-
-  async findeTeamMitgliedschaft(
-    userUuid: string,
-    teamId: string
-  ): Promise<TeamMitgliedschaft | null> {
-    const res = await this.db.query(
-      `SELECT * FROM core.team_memberships WHERE user_uuid = $1 AND team_id = $2 LIMIT 1`,
-      [userUuid, teamId]
-    );
-    return res.rows[0] ? mapTeamMembershipRow(res.rows[0]) : null;
-  }
-
-  async listeTeamMitgliedschaftenFuerUser(userUuid: string): Promise<TeamMitgliedschaft[]> {
-    const res = await this.db.query(
-      `SELECT * FROM core.team_memberships WHERE user_uuid = $1 ORDER BY joined_at ASC`,
-      [userUuid]
-    );
-    return res.rows.map(mapTeamMembershipRow);
-  }
-
   /**
-   * Entfernt die Vereinsmitgliedschaft sowie atomar alle zugehörigen Teammitgliedschaften
-   * desselben Benutzers in Teams dieses Vereins. Das Benutzerkonto bleibt unberührt.
+   * Entfernt die Mitgliedschaft in einem Space sowie (bei Root-Spaces oder falls gewünscht)
+   * optional kaskadierend aus allen Unter-Spaces.
    */
-  async entferneClubMitgliedschaft(clubId: string, userUuid: string): Promise<boolean> {
+  async entferneSpaceMitgliedschaft(
+    spaceId: string,
+    userUuid: string,
+    optionen: { cascadeDescendants?: boolean } = {}
+  ): Promise<boolean> {
+    const nachkommenIds = optionen.cascadeDescendants
+      ? (await this.listeNachkommenSpaces(spaceId, { includeArchived: true })).map((s) => s.id)
+      : [];
+
     return this.db.transaction(async (tx) => {
-      await tx.query(
-        `DELETE FROM core.team_memberships
-         WHERE user_uuid = $1
-           AND team_id IN (SELECT id FROM core.teams WHERE club_id = $2)`,
-        [userUuid, clubId]
-      );
+      if (nachkommenIds.length > 0) {
+        await tx.query(
+          `DELETE FROM core.space_memberships
+           WHERE user_uuid = $1 AND space_id = ANY($2::text[])`,
+          [userUuid, nachkommenIds]
+        );
+      }
       const res = await tx.query(
-        `DELETE FROM core.club_memberships
-         WHERE club_id = $1 AND user_uuid = $2`,
-        [clubId, userUuid]
+        `DELETE FROM core.space_memberships WHERE space_id = $1 AND user_uuid = $2`,
+        [spaceId, userUuid]
       );
       return res.rowCount > 0;
     });
   }
 
   /**
-   * Entfernt ausschließlich die Teammitgliedschaft für `(teamId, userUuid)`.
-   * Vereinsmitgliedschaft und Benutzerkonto bleiben unberührt.
+   * Ermittelt die effektive Berechtigung eines Benutzers für einen Space unter Berücksichtigung
+   * der konfigurierbaren Parent-Admin-Vererbung (`inheritParentAdmins`) sowie ARCHIVED / LOCKED.
    */
-  async entferneTeamMitgliedschaft(teamId: string, userUuid: string): Promise<boolean> {
-    const res = await this.db.query(
-      `DELETE FROM core.team_memberships
-       WHERE team_id = $1 AND user_uuid = $2`,
-      [teamId, userUuid]
-    );
-    return res.rowCount > 0;
-  }
-
-  async listeTeamMitglieder(
-    teamId: string
-  ): Promise<Array<TeamMitgliedschaft & { user: BenutzerKonto }>> {
-    const res = await this.db.query(
-      `SELECT m.*, u.username, u.display_name, u.email, u.is_sysadmin,
-              u.preferred_locale, u.preferred_theme, u.metadata AS user_metadata,
-              u.created_at AS user_created_at
-       FROM core.team_memberships m
-       JOIN core.users u ON u.uuid = m.user_uuid
-       WHERE m.team_id = $1
-       ORDER BY u.display_name ASC`,
-      [teamId]
-    );
-    return res.rows.map((r) => ({
-      ...mapTeamMembershipRow(r),
-      user: mapUserRow({
-        uuid: r.user_uuid,
-        username: r.username,
-        display_name: r.display_name,
-        email: r.email,
-        password_hash: '',
-        is_sysadmin: r.is_sysadmin,
-        preferred_locale: r.preferred_locale,
-        preferred_theme: r.preferred_theme,
-        metadata: r.user_metadata,
-        created_at: r.user_created_at,
-      }).konto,
-    }));
-  }
-
-  /**
-   * Ermittelt die effektive Team-Berechtigung inklusive unveränderlicher
-   * Vereinsadmin -> Teamadmin Rollenkaskade (#23) sowie Archiv-Status (#25).
-   */
-  async ermittleEffektiveTeamBerechtigung(
+  async ermittleEffektiveSpaceBerechtigung(
     userUuid: string,
-    teamId: string
-  ): Promise<EffektiveTeamBerechtigung | null> {
-    const team = await this.findeTeamNachId(teamId);
-    if (!team) return null;
+    spaceId: string
+  ): Promise<EffektiveSpaceBerechtigung | null> {
+    const kette = await this.holeSpaceVorfahrenKette(spaceId);
+    if (kette.length === 0) return null;
+    const ziel = kette[kette.length - 1];
 
-    const [clubM, teamM] = await Promise.all([
-      this.findeClubMitgliedschaft(userUuid, team.clubId),
-      this.findeTeamMitgliedschaft(userUuid, team.id),
-    ]);
+    const ids = kette.map((s) => s.id);
+    const res = await this.db.query(
+      `SELECT * FROM core.space_memberships
+       WHERE user_uuid = $1 AND space_id = ANY($2::text[]) AND status = 'ACTIVE'`,
+      [userUuid, ids]
+    );
+    const memMap = new Map(
+      res.rows.map((r) => {
+        const m = mapSpaceMembershipRow(r);
+        return [m.spaceId, m] as const;
+      })
+    );
 
-    const aufgeloest = ermittleEffektiveTeamRolle({
-      clubMitgliedschaft: clubM,
-      teamMitgliedschaft: teamM,
-    });
+    const direkt = memMap.get(ziel.id) ?? null;
+    let geerbtAdmin = false;
+
+    // Von Ziel-Space nach oben laufen, solange `inheritParentAdmins === true` gilt
+    let vererbungAktiv = ziel.inheritParentAdmins;
+    for (let i = kette.length - 2; i >= 0 && vererbungAktiv; i--) {
+      const vorfahre = kette[i];
+      const vorfahreMem = memMap.get(vorfahre.id);
+      if (vorfahreMem?.rolle === 'SPACE_ADMIN') {
+        geerbtAdmin = true;
+        break;
+      }
+      vererbungAktiv = vorfahre.inheritParentAdmins;
+    }
+
+    const effektiveRolle: SpaceRolle | null = geerbtAdmin
+      ? 'SPACE_ADMIN'
+      : direkt?.rolle ?? null;
+
+    const istLesemodus =
+      ziel.status === 'ARCHIVED' ||
+      ziel.status === 'LOCKED' ||
+      effektiveRolle === 'GUEST';
 
     return {
-      clubId: team.clubId,
-      teamId: team.id,
-      clubRolle: aufgeloest.clubRolle,
-      effektiveTeamRolle: aufgeloest.effektiveTeamRolle,
-      istKaskadiertVonClubAdmin: aufgeloest.istKaskadiertVonClubAdmin,
-      groups: aufgeloest.groups,
-      teamStatus: team.status,
-      istLesemodus: team.status === 'ARCHIVED',
+      spaceId: ziel.id,
+      rootSpaceId: ziel.rootSpaceId,
+      effektiveRolle,
+      direkteRolle: direkt?.rolle ?? null,
+      istGeerbtVonParentAdmin: geerbtAdmin && direkt?.rolle !== 'SPACE_ADMIN',
+      tags: direkt?.tags ? [...direkt.tags] : [],
+      spaceStatus: ziel.status,
+      istLesemodus,
+      lockInfo:
+        ziel.status === 'LOCKED' && ziel.lockOwnerNode
+          ? { ownerNode: ziel.lockOwnerNode, expiresAt: ziel.lockExpiresAt ?? null }
+          : null,
     };
   }
 
   /**
-   * Liefert alle Clubs und Teams, auf die ein Benutzer Zugriff hat (inkl. Kaskade #23).
+   * Lädt alle Spaces, auf die ein Benutzer aktiven Zugriff hat (direkt oder via
+   * `inheritParentAdmins` eines übergeordneten Spaces, in dem er `SPACE_ADMIN` ist).
    */
-  async ladeBenutzerKontext(userUuid: string): Promise<{
-    clubs: Array<ClubKontext & { clubRolle: ClubRolle }>;
-    teams: Array<
-      TeamKontext & {
-        effektiveTeamRolle: TeamRolle;
-        istKaskadiertVonClubAdmin: boolean;
-        groups: string[];
+  async ladeBenutzerSpaces(userUuid: string): Promise<{
+    spaces: Array<
+      SpaceKontext & {
+        effectiveRole: SpaceRolle;
+        inheritedFromAncestor: boolean;
+        tags: string[];
       }
     >;
+    memberSpaces: MemberSpaceSummary[];
   }> {
-    const [clubMems, teamMems] = await Promise.all([
-      this.listeClubMitgliedschaftenFuerUser(userUuid),
-      this.listeTeamMitgliedschaftenFuerUser(userUuid),
-    ]);
+    const alleMems = await this.listeSpaceMitgliedschaftenFuerUser(userUuid);
+    const aktiveMems = alleMems.filter((m) => m.status === 'ACTIVE');
+    if (aktiveMems.length === 0) {
+      return { spaces: [], memberSpaces: [] };
+    }
 
-    const aktiveClubMems = clubMems.filter((m) => m.status === 'ACTIVE');
-    const aktiveTeamMap = new Map(
-      teamMems.filter((m) => m.status === 'ACTIVE').map((m) => [m.teamId, m])
-    );
-
-    const clubs: Array<ClubKontext & { clubRolle: ClubRolle }> = [];
-    const teams: Array<
-      TeamKontext & {
-        effektiveTeamRolle: TeamRolle;
-        istKaskadiertVonClubAdmin: boolean;
-        groups: string[];
+    const direkteMemMap = new Map(aktiveMems.map((m) => [m.spaceId, m]));
+    const spaceMap = new Map<
+      string,
+      SpaceKontext & {
+        effectiveRole: SpaceRolle;
+        inheritedFromAncestor: boolean;
+        tags: string[];
       }
-    > = [];
-    const geseheneTeams = new Set<string>();
+    >();
 
-    for (const cm of aktiveClubMems) {
-      const club = await this.findeClubNachId(cm.clubId);
-      if (!club) continue;
-      clubs.push({ ...club, clubRolle: cm.rolle });
+    // Alle direkt betroffenen Spaces laden
+    const direkteIds = aktiveMems.map((m) => m.spaceId);
+    const direkteRes = await this.db.query(
+      `SELECT * FROM core.spaces WHERE id = ANY($1::text[])`,
+      [direkteIds]
+    );
+    const direkteSpaces = direkteRes.rows.map(mapSpaceRow);
 
-      // Ein CLUB_ADMIN sieht automatisch alle Teams (auch archivierte) seines Clubs (#23, #25)
-      if (cm.rolle === 'CLUB_ADMIN') {
-        const clubTeams = await this.listeTeamsNachClub(club.id, { includeArchived: true });
-        for (const t of clubTeams) {
-          geseheneTeams.add(t.id);
-          const tm = aktiveTeamMap.get(t.id);
-          teams.push({
-            ...t,
-            effektiveTeamRolle: 'TEAM_ADMIN',
-            istKaskadiertVonClubAdmin: true,
-            groups: tm?.groups ?? [],
+    for (const s of direkteSpaces) {
+      const m = direkteMemMap.get(s.id)!;
+      spaceMap.set(s.id, {
+        ...s,
+        effectiveRole: m.rolle,
+        inheritedFromAncestor: false,
+        tags: [...m.tags],
+      });
+    }
+
+    // Für jeden Space, in dem der User SPACE_ADMIN ist, alle Nachkommen mit intakter Vererbungskette hinzufügen
+    const adminSpaces = direkteSpaces.filter(
+      (s) => direkteMemMap.get(s.id)?.rolle === 'SPACE_ADMIN'
+    );
+    const geladeneRoots = new Map<string, SpaceKontext[]>();
+
+    for (const adminSpace of adminSpaces) {
+      let baum = geladeneRoots.get(adminSpace.rootSpaceId);
+      if (!baum) {
+        baum = await this.listeSpaces({
+          rootSpaceId: adminSpace.rootSpaceId,
+          includeArchived: true,
+        });
+        geladeneRoots.set(adminSpace.rootSpaceId, baum);
+      }
+
+      const kinderMap = new Map<string, SpaceKontext[]>();
+      for (const node of baum) {
+        if (!node.parentSpaceId) continue;
+        const arr = kinderMap.get(node.parentSpaceId) ?? [];
+        arr.push(node);
+        kinderMap.set(node.parentSpaceId, arr);
+      }
+
+      const queue: string[] = [adminSpace.id];
+      const gesehen = new Set<string>([adminSpace.id]);
+      while (queue.length > 0) {
+        const curr = queue.shift()!;
+        for (const kind of kinderMap.get(curr) ?? []) {
+          if (gesehen.has(kind.id)) continue;
+          gesehen.add(kind.id);
+          if (!kind.inheritParentAdmins) {
+            // Vererbungskette unterbrochen
+            continue;
+          }
+          const direkt = direkteMemMap.get(kind.id);
+          spaceMap.set(kind.id, {
+            ...kind,
+            effectiveRole: 'SPACE_ADMIN',
+            inheritedFromAncestor: direkt?.rolle !== 'SPACE_ADMIN',
+            tags: direkt?.tags ? [...direkt.tags] : [],
           });
+          queue.push(kind.id);
         }
       }
     }
 
-    for (const [teamId, tm] of aktiveTeamMap.entries()) {
-      if (geseheneTeams.has(teamId)) continue;
-      const team = await this.findeTeamNachId(teamId);
-      if (!team) continue;
-      geseheneTeams.add(team.id);
-      teams.push({
-        ...team,
-        effektiveTeamRolle: tm.rolle,
-        istKaskadiertVonClubAdmin: false,
-        groups: tm.groups,
-      });
-    }
+    const sortiert = Array.from(spaceMap.values()).sort((a, b) => {
+      if (a.rootSpaceId !== b.rootSpaceId) return a.rootSpaceId.localeCompare(b.rootSpaceId);
+      if (a.depth !== b.depth) return a.depth - b.depth;
+      return a.name.localeCompare(b.name, 'de');
+    });
 
-    return { clubs, teams };
+    const memberSpaces: MemberSpaceSummary[] = sortiert.map((s) => ({
+      spaceId: s.id,
+      parentSpaceId: s.parentSpaceId,
+      rootSpaceId: s.rootSpaceId,
+      depth: s.depth,
+      slug: s.slug,
+      name: s.name,
+      kind: s.kind,
+      accentColor: s.accentColor,
+      status: s.status,
+      effectiveRole: s.effectiveRole,
+      inheritedFromAncestor: s.inheritedFromAncestor,
+      tags: [...s.tags],
+    }));
+
+    return { spaces: sortiert, memberSpaces };
   }
 
-  // ---- Einladungen mit atomarem Club+Team-Beitritt (#26) ----
+  /**
+   * Berechnet alle aktiven PrincipalRefs eines Benutzers für schnelle Grant-Prüfungen.
+   */
+  async ermittleAktivePrincipalsFuerUser(userUuid: string): Promise<PrincipalRef[]> {
+    const principals = new Set<PrincipalRef>([`user:${userUuid}`]);
+    const { memberSpaces } = await this.ladeBenutzerSpaces(userUuid);
+
+    for (const ms of memberSpaces) {
+      principals.add(`space:${ms.spaceId}`);
+      // Rollenhierarchie: SPACE_ADMIN erfüllt auch STAFF/MEMBER/GUEST-Grants für denselben Space
+      for (const rolle of ERLAUBTE_SPACE_ROLLEN) {
+        if (hatMindestensSpaceRolle(ms.effectiveRole, rolle)) {
+          principals.add(`space-role:${ms.spaceId}:${rolle}`);
+        }
+      }
+    }
+
+    return Array.from(principals);
+  }
+
+  // ---- Einladungen (Unified Space) ----
 
   async erstelleEinladung(input: {
-    clubId: string;
-    teamId?: string | null;
-    clubRolle?: ClubRolle;
-    teamRolle?: TeamRolle;
-    groups?: string[];
+    spaceId: string;
+    rolle?: SpaceRolle;
+    tags?: string[];
+    alsoJoinRoot?: boolean;
     zielEmail?: string;
     bestaetigungErforderlich?: boolean;
     gueltigBis: string;
     tokenOverride?: string;
   }): Promise<{ einladung: EinladungEintrag; token: string; pfad: string }> {
+    const space = await this.findeSpaceNachId(input.spaceId);
+    if (!space) {
+      throw erstelleStatusFehler(404, 'Ziel-Space für Einladung nicht gefunden.');
+    }
+
     const id = `inv-${crypto.randomUUID()}`;
     const token = input.tokenOverride?.trim() || crypto.randomBytes(20).toString('base64url');
     const tokenHash = hashEinladungsToken(token);
-    const bereinigteGroups = Array.from(
-      new Set((input.groups ?? []).map((g) => g.trim()).filter(Boolean))
+    const bereinigteTags = Array.from(
+      new Set((input.tags ?? []).map((t) => t.trim()).filter(Boolean))
     );
+    const rolle: SpaceRolle =
+      input.rolle && ERLAUBTE_SPACE_ROLLEN.includes(input.rolle) ? input.rolle : 'MEMBER';
+    const alsoJoinRoot =
+      input.alsoJoinRoot !== undefined ? Boolean(input.alsoJoinRoot) : space.parentSpaceId !== null;
 
     const res = await this.db.query(
       `INSERT INTO core.invitations (
-         id, token_hash, club_id, team_id, club_role, team_role,
-         groups, target_email, requires_approval, expires_at, active
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, TRUE)
+         id, token_hash, space_id, role, tags, also_join_root,
+         target_email, requires_approval, expires_at, active
+       ) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, TRUE)
        RETURNING *`,
       [
         id,
         tokenHash,
-        input.clubId,
-        input.teamId ?? null,
-        input.clubRolle ?? 'CLUB_MEMBER',
-        input.teamRolle ?? 'MEMBER',
-        JSON.stringify(bereinigteGroups),
+        space.id,
+        rolle,
+        JSON.stringify(bereinigteTags),
+        alsoJoinRoot,
         input.zielEmail?.trim().toLowerCase() || null,
         Boolean(input.bestaetigungErforderlich),
         input.gueltigBis,
@@ -1449,10 +1820,10 @@ export class CoreRepository {
     return res.rows[0] ? mapInvitationRow(res.rows[0]) : null;
   }
 
-  async listeEinladungenNachClub(clubId: string): Promise<EinladungEintrag[]> {
+  async listeEinladungenNachSpace(spaceId: string): Promise<EinladungEintrag[]> {
     const res = await this.db.query(
-      `SELECT * FROM core.invitations WHERE club_id = $1 ORDER BY created_at DESC`,
-      [clubId]
+      `SELECT * FROM core.invitations WHERE space_id = $1 ORDER BY created_at DESC`,
+      [spaceId]
     );
     return res.rows.map(mapInvitationRow);
   }
@@ -1466,74 +1837,85 @@ export class CoreRepository {
   }
 
   /**
-   * Atomarer Onboarding-Workflow (#26):
-   * Ein Nutzer, der einem Team-Link folgt, wird automatisch Mitglied im übergeordneten Club
-   * (ohne bestehende CLUB_ADMIN-Rolle herabzustufen) und erhält direkt die Team-Zuweisung.
+   * Atomarer Onboarding-Workflow für Unified Spaces:
+   * Tritt dem Ziel-Space mit der Einladungsrolle bei und (falls `alsoJoinRoot` und Kind-Space)
+   * zusätzlich als `MEMBER` im Root-Space, ohne eine bestehende höhere Rolle herabzustufen.
    */
   async loeseEinladungFuerUserEin(params: {
     userUuid: string;
     einladung: EinladungEintrag;
   }): Promise<{
-    clubMitgliedschaft: ClubMitgliedschaft;
-    teamMitgliedschaft: TeamMitgliedschaft | null;
+    spaceMitgliedschaft: SpaceMitgliedschaft;
+    rootMitgliedschaft: SpaceMitgliedschaft | null;
   }> {
+    const zielSpace = await this.findeSpaceNachId(params.einladung.spaceId);
+    if (!zielSpace) {
+      throw erstelleStatusFehler(404, 'Ziel-Space existiert nicht mehr.');
+    }
+
     const zielStatus: MitgliedschaftStatus = params.einladung.bestaetigungErforderlich
       ? 'PENDING'
       : 'ACTIVE';
 
     return this.db.transaction(async (tx) => {
-      const existingClub = await tx.query(
-        `SELECT * FROM core.club_memberships WHERE user_uuid = $1 AND club_id = $2 LIMIT 1`,
-        [params.userUuid, params.einladung.clubId]
+      let rootMitgliedschaft: SpaceMitgliedschaft | null = null;
+
+      if (params.einladung.alsoJoinRoot && zielSpace.rootSpaceId !== zielSpace.id) {
+        const existingRoot = await tx.query(
+          `SELECT * FROM core.space_memberships WHERE user_uuid = $1 AND space_id = $2 LIMIT 1`,
+          [params.userUuid, zielSpace.rootSpaceId]
+        );
+        if (existingRoot.rows[0]) {
+          rootMitgliedschaft = mapSpaceMembershipRow(existingRoot.rows[0]);
+        } else {
+          const insRoot = await tx.query(
+            `INSERT INTO core.space_memberships (id, user_uuid, space_id, role, tags, status)
+             VALUES ($1, $2, $3, 'MEMBER', '[]'::jsonb, $4)
+             RETURNING *`,
+            [`smem-${crypto.randomUUID()}`, params.userUuid, zielSpace.rootSpaceId, zielStatus]
+          );
+          rootMitgliedschaft = mapSpaceMembershipRow(insRoot.rows[0]);
+        }
+      }
+
+      const existing = await tx.query(
+        `SELECT * FROM core.space_memberships WHERE user_uuid = $1 AND space_id = $2 LIMIT 1`,
+        [params.userUuid, zielSpace.id]
       );
 
-      let clubRow: Record<string, unknown>;
-      if (existingClub.rows[0]) {
-        const currentRole = existingClub.rows[0].role === 'CLUB_ADMIN' ? 'CLUB_ADMIN' : params.einladung.clubRolle;
-        const currentStatus =
-          existingClub.rows[0].status === 'ACTIVE' ? 'ACTIVE' : zielStatus;
+      let spaceRow: Record<string, unknown>;
+      if (existing.rows[0]) {
+        const alt = mapSpaceMembershipRow(existing.rows[0]);
+        const nextRolle = hatMindestensSpaceRolle(alt.rolle, params.einladung.rolle)
+          ? alt.rolle
+          : params.einladung.rolle;
+        const nextStatus = alt.status === 'ACTIVE' ? 'ACTIVE' : zielStatus;
+        const nextTags = Array.from(new Set([...alt.tags, ...params.einladung.tags]));
         const upd = await tx.query(
-          `UPDATE core.club_memberships SET role = $3, status = $4
-           WHERE user_uuid = $1 AND club_id = $2 RETURNING *`,
-          [params.userUuid, params.einladung.clubId, currentRole, currentStatus]
+          `UPDATE core.space_memberships
+           SET role = $3, tags = $4::jsonb, status = $5
+           WHERE user_uuid = $1 AND space_id = $2
+           RETURNING *`,
+          [params.userUuid, zielSpace.id, nextRolle, JSON.stringify(nextTags), nextStatus]
         );
-        clubRow = upd.rows[0];
+        spaceRow = upd.rows[0];
       } else {
         const ins = await tx.query(
-          `INSERT INTO core.club_memberships (id, user_uuid, club_id, role, status)
-           VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-          [
-            `cmem-${crypto.randomUUID()}`,
-            params.userUuid,
-            params.einladung.clubId,
-            params.einladung.clubRolle,
-            zielStatus,
-          ]
-        );
-        clubRow = ins.rows[0];
-      }
-
-      let teamMitgliedschaft: TeamMitgliedschaft | null = null;
-      if (params.einladung.teamId) {
-        const teamIns = await tx.query(
-          `INSERT INTO core.team_memberships (id, user_uuid, team_id, role, groups, status)
+          `INSERT INTO core.space_memberships (id, user_uuid, space_id, role, tags, status)
            VALUES ($1, $2, $3, $4, $5::jsonb, $6)
-           ON CONFLICT (user_uuid, team_id)
-           DO UPDATE SET role = EXCLUDED.role, groups = EXCLUDED.groups, status = EXCLUDED.status
            RETURNING *`,
           [
-            `tmem-${crypto.randomUUID()}`,
+            `smem-${crypto.randomUUID()}`,
             params.userUuid,
-            params.einladung.teamId,
-            params.einladung.teamRolle,
-            JSON.stringify(params.einladung.groups),
+            zielSpace.id,
+            params.einladung.rolle,
+            JSON.stringify(params.einladung.tags),
             zielStatus,
           ]
         );
-        teamMitgliedschaft = mapTeamMembershipRow(teamIns.rows[0]);
+        spaceRow = ins.rows[0];
       }
 
-      // E-Mail-gebundene Einmal-Einladungen sofort verbrauchen
       if (params.einladung.zielEmail) {
         await tx.query(`UPDATE core.invitations SET active = FALSE WHERE id = $1`, [
           params.einladung.id,
@@ -1541,9 +1923,145 @@ export class CoreRepository {
       }
 
       return {
-        clubMitgliedschaft: mapClubMembershipRow(clubRow),
-        teamMitgliedschaft,
+        spaceMitgliedschaft: mapSpaceMembershipRow(spaceRow),
+        rootMitgliedschaft,
       };
+    });
+  }
+
+  // ---- Principal-Freigaben (`core.resource_grants`) ----
+
+  async speichereResourceGrant(input: {
+    pluginId: PluginId;
+    resourceType: string;
+    resourceId: string;
+    ownerPrincipal: PrincipalRef;
+    granteePrincipal: PrincipalRef;
+    permission?: GrantPermission;
+    grantedBy?: string | null;
+    expiresAt?: string | null;
+  }): Promise<ResourceGrantRecord> {
+    const resourceType = input.resourceType.trim();
+    const resourceId = input.resourceId.trim();
+    if (!/^[a-zA-Z0-9._:-]{1,64}$/.test(resourceType) || !resourceId || resourceId.length > 160) {
+      throw erstelleValidierungsFehler('Ungültige resourceType- oder resourceId-Angabe.');
+    }
+    if (!istGueltigerPrincipalRef(input.ownerPrincipal)) {
+      throw erstelleValidierungsFehler('Ungültiger ownerPrincipal.');
+    }
+    if (!istGueltigerPrincipalRef(input.granteePrincipal)) {
+      throw erstelleValidierungsFehler(
+        'Ungültiger granteePrincipal (erwartet: user:<uuid>, space:<id> oder space-role:<id>:<rolle>).'
+      );
+    }
+
+    const permission: GrantPermission =
+      input.permission === 'write' || input.permission === 'comment' ? input.permission : 'read';
+    const id = `grt-${crypto.randomUUID()}`;
+
+    const res = await this.db.query(
+      `INSERT INTO core.resource_grants (
+         id, plugin_id, resource_type, resource_id,
+         owner_principal, grantee_principal, permission, granted_by, expires_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       ON CONFLICT (plugin_id, resource_type, resource_id, grantee_principal)
+       DO UPDATE SET
+         owner_principal = EXCLUDED.owner_principal,
+         permission = EXCLUDED.permission,
+         granted_by = EXCLUDED.granted_by,
+         expires_at = EXCLUDED.expires_at
+       RETURNING *`,
+      [
+        id,
+        input.pluginId,
+        resourceType,
+        resourceId,
+        input.ownerPrincipal,
+        input.granteePrincipal,
+        permission,
+        input.grantedBy ?? null,
+        input.expiresAt ?? null,
+      ]
+    );
+
+    return mapResourceGrantRow(res.rows[0]);
+  }
+
+  async entferneResourceGrant(input: {
+    pluginId: PluginId;
+    resourceType: string;
+    resourceId: string;
+    granteePrincipal: PrincipalRef;
+  }): Promise<boolean> {
+    const res = await this.db.query(
+      `DELETE FROM core.resource_grants
+       WHERE plugin_id = $1 AND resource_type = $2 AND resource_id = $3 AND grantee_principal = $4`,
+      [input.pluginId, input.resourceType.trim(), input.resourceId.trim(), input.granteePrincipal]
+    );
+    return res.rowCount > 0;
+  }
+
+  async listeGrantsFuerResource(
+    pluginId: PluginId,
+    resourceType: string,
+    resourceId: string
+  ): Promise<ResourceGrantRecord[]> {
+    const res = await this.db.query(
+      `SELECT * FROM core.resource_grants
+       WHERE plugin_id = $1 AND resource_type = $2 AND resource_id = $3
+         AND (expires_at IS NULL OR expires_at > NOW())
+       ORDER BY created_at DESC`,
+      [pluginId, resourceType.trim(), resourceId.trim()]
+    );
+    return res.rows.map(mapResourceGrantRow);
+  }
+
+  async listeZugaenglicheGrantsFuerPrincipals(params: {
+    pluginId: PluginId;
+    principals: readonly PrincipalRef[];
+    resourceType?: string;
+  }): Promise<ResourceGrantRecord[]> {
+    if (params.principals.length === 0) return [];
+    const values: unknown[] = [params.pluginId, params.principals];
+    let filterType = '';
+    if (params.resourceType?.trim()) {
+      values.push(params.resourceType.trim());
+      filterType = `AND resource_type = $3`;
+    }
+    const res = await this.db.query(
+      `SELECT * FROM core.resource_grants
+       WHERE plugin_id = $1
+         AND grantee_principal = ANY($2::text[])
+         ${filterType}
+         AND (expires_at IS NULL OR expires_at > NOW())
+       ORDER BY created_at DESC`,
+      values
+    );
+    return res.rows.map(mapResourceGrantRow);
+  }
+
+  async pruefeGrantZugriffFuerPrincipals(params: {
+    pluginId: PluginId;
+    resourceType: string;
+    resourceId: string;
+    principals: readonly PrincipalRef[];
+    minPermission?: GrantPermission;
+  }): Promise<boolean> {
+    if (params.principals.length === 0) return false;
+    const minPerm: GrantPermission = params.minPermission ?? 'read';
+    const res = await this.db.query<{ permission: string }>(
+      `SELECT permission FROM core.resource_grants
+       WHERE plugin_id = $1
+         AND resource_type = $2
+         AND resource_id = $3
+         AND grantee_principal = ANY($4::text[])
+         AND (expires_at IS NULL OR expires_at > NOW())`,
+      [params.pluginId, params.resourceType.trim(), params.resourceId.trim(), params.principals]
+    );
+    return res.rows.some((r) => {
+      const p: GrantPermission =
+        r.permission === 'write' || r.permission === 'comment' ? r.permission : 'read';
+      return hatMindestensGrantPermission(p, minPerm);
     });
   }
 
@@ -1589,10 +2107,8 @@ export class CoreRepository {
         : vorhanden && vorhanden.activeInstallDir !== activeInstallDir
           ? vorhanden.activeInstallDir
           : vorhanden?.previousInstallDir ?? null;
-    const approved =
-      input.approvedCapabilities ?? vorhanden?.approvedCapabilities ?? [];
-    const pending =
-      input.pendingCapabilities ?? vorhanden?.pendingCapabilities ?? [];
+    const approved = input.approvedCapabilities ?? vorhanden?.approvedCapabilities ?? [];
+    const pending = input.pendingCapabilities ?? vorhanden?.pendingCapabilities ?? [];
 
     const res = await this.db.query(
       `INSERT INTO core.installed_plugins (
@@ -1770,6 +2286,20 @@ export class CoreRepository {
     );
   }
 
+  async istAnalyticsAktiv(): Promise<boolean> {
+    const gespeichert = await this.holeSystemSetting<{ enabled?: unknown }>(
+      ANALYTICS_ENABLED_SETTING_KEY
+    );
+    if (!gespeichert || typeof gespeichert !== 'object') return true;
+    return gespeichert.enabled !== false;
+  }
+
+  async setzeAnalyticsAktiv(enabled: boolean): Promise<boolean> {
+    const val = Boolean(enabled);
+    await this.speichereSystemSetting(ANALYTICS_ENABLED_SETTING_KEY, { enabled: val });
+    return val;
+  }
+
   async holeWartungsModus(): Promise<WartungsModusStatus> {
     const gespeichert = await this.holeSystemSetting<Partial<WartungsModusStatus>>(
       MAINTENANCE_MODE_SETTING_KEY
@@ -1830,8 +2360,7 @@ export class CoreRepository {
 
   async erstelleNotification(input: {
     userUuid: string;
-    clubId?: string;
-    teamId?: string;
+    spaceId?: string;
     sourcePluginId: string;
     eventType: string;
     title: string;
@@ -1843,15 +2372,14 @@ export class CoreRepository {
     const id = `ntf-${crypto.randomUUID()}`;
     const res = await this.db.query(
       `INSERT INTO core.notifications (
-         id, user_uuid, club_id, team_id, source_plugin_id,
+         id, user_uuid, space_id, source_plugin_id,
          event_type, title, message, link_path, priority, metadata_json
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
        RETURNING *`,
       [
         id,
         input.userUuid,
-        input.clubId ?? null,
-        input.teamId ?? null,
+        input.spaceId ?? null,
         input.sourcePluginId,
         input.eventType,
         input.title,

@@ -16,7 +16,12 @@ import {
   type PrivilegiertePluginPermission,
 } from '../../sdk/plugin.ts';
 import { STANDARD_THEME_REF, type VerfuegbaresThemeEintrag } from '../../shared/theme.ts';
-import type { ClubSpeicherStatus, WartungsModusStatus } from '../../shared/types.ts';
+import type {
+  SpaceKind,
+  SpaceSpeicherStatus,
+  SpaceStatus,
+  WartungsModusStatus,
+} from '../../shared/types.ts';
 import {
   CoreApiError,
   coreApi,
@@ -55,8 +60,16 @@ export function SystemRecoveryPanel({
   const [status, setStatus] = useState<SystemStatusDTO | null>(null);
   const [auswahlInstanzTheme, setAuswahlInstanzTheme] = useState<string>(STANDARD_THEME_REF);
   const [plugins, setPlugins] = useState<InstalliertesPluginDTO[]>([]);
-  const [clubsSpeicher, setClubsSpeicher] = useState<
-    Array<{ id: string; slug: string; name: string; speicher: ClubSpeicherStatus }>
+  const [spacesSpeicher, setSpacesSpeicher] = useState<
+    Array<{
+      id: string;
+      slug: string;
+      name: string;
+      kind: SpaceKind;
+      depth: number;
+      status: SpaceStatus;
+      speicher: SpaceSpeicherStatus;
+    }>
   >([]);
   const [defaultQuota, setDefaultQuota] = useState<CoreStorageDefaultQuota | null>(null);
 
@@ -89,17 +102,17 @@ export function SystemRecoveryPanel({
     setLaedt(true);
     setFehler(null);
     try {
-      const [statusRes, pluginsRes, clubsRes, maintRes] = await Promise.all([
+      const [statusRes, pluginsRes, spacesRes, maintRes] = await Promise.all([
         coreApi.holeSystemStatus(),
         coreApi.listeSystemPlugins(),
-        coreApi.listeClubsSpeicher(),
+        coreApi.listeSpacesSpeicher(),
         coreApi.holeWartungUndUpdate(),
       ]);
       setStatus(statusRes);
       setAuswahlInstanzTheme(statusRes.instanzTheme || STANDARD_THEME_REF);
       setPlugins(pluginsRes.plugins);
-      setClubsSpeicher(clubsRes.clubs);
-      setDefaultQuota(clubsRes.defaultQuota ?? null);
+      setSpacesSpeicher(spacesRes.spaces);
+      setDefaultQuota(spacesRes.defaultQuota ?? null);
 
       setMaintenance(maintRes.maintenance);
       setWartungsNachricht(maintRes.maintenance.nachricht ?? '');
@@ -402,7 +415,7 @@ export function SystemRecoveryPanel({
   }
 
   return (
-    <section className="max-w-5xl space-y-6">
+    <section className="w-full space-y-6">
       <header className="border-b border-sl-border pb-4">
         <h1 className="font-display text-lg font-semibold text-sl-heading">
           Notfall-Administration & Systemstatus
@@ -921,19 +934,19 @@ export function SystemRecoveryPanel({
         </div>
       )}
 
-      {/* Reine Speicher-Metadaten pro Verein (#21, #22, #24 — ohne Vereinsinhalte #23) */}
-      {clubsSpeicher.length > 0 && (
+      {/* Reine Speicher-Metadaten pro Space (strikt ohne Space-Inhalte) */}
+      {spacesSpeicher.length > 0 && (
         <div className="sl-panel space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <HardDrive className="h-4 w-4 text-sl-accent" aria-hidden="true" />
               <h2 className="text-sm font-semibold text-sl-heading">
-                Vereins-Speicherkontingente (Metadaten)
+                Space-Speicherkontingente (Metadaten)
               </h2>
             </div>
             {defaultQuota && (
               <span className="font-mono text-[11px] text-sl-subtle">
-                Standard für neue Vereine:{' '}
+                Standard für neue Root-Spaces:{' '}
                 {defaultQuota.defaultQuotaBytes !== null
                   ? formatiereBytes(defaultQuota.defaultQuotaBytes)
                   : 'Unbegrenzt'}{' '}
@@ -945,25 +958,28 @@ export function SystemRecoveryPanel({
             <table className="sl-table text-xs">
               <thead>
                 <tr>
-                  <th className="py-2 pr-4 font-medium">Verein</th>
+                  <th className="py-2 pr-4 font-medium">Space</th>
                   <th className="py-2 pr-4 font-medium">Node</th>
                   <th className="py-2 pr-4 font-medium">Belegt</th>
                   <th className="py-2 font-medium">Limit</th>
                 </tr>
               </thead>
               <tbody>
-                {clubsSpeicher.map((c) => (
-                  <tr key={c.id}>
-                    <td className="py-2.5 pr-4 font-medium text-sl-heading">{c.name}</td>
+                {spacesSpeicher.map((sp) => (
+                  <tr key={sp.id}>
+                    <td className="py-2.5 pr-4 font-medium text-sl-heading">
+                      {sp.name}{' '}
+                      <span className="font-mono text-[10px] text-sl-subtle">({sp.kind})</span>
+                    </td>
                     <td className="py-2.5 pr-4 font-mono text-sl-muted">
-                      {c.speicher.nodeId}
+                      {sp.speicher.nodeId}
                     </td>
                     <td className="py-2.5 pr-4 font-mono text-sl-primary tabular-nums">
-                      {formatiereBytes(c.speicher.usedBytes)}
+                      {formatiereBytes(sp.speicher.usedBytes)}
                     </td>
                     <td className="py-2.5 font-mono text-sl-muted tabular-nums">
-                      {c.speicher.quotaBytes !== null
-                        ? formatiereBytes(c.speicher.quotaBytes)
+                      {sp.speicher.quotaBytes !== null
+                        ? formatiereBytes(sp.speicher.quotaBytes)
                         : 'Unbegrenzt'}
                     </td>
                   </tr>

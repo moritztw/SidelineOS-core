@@ -1,38 +1,68 @@
-<p align="left">
-  <img src="docs/assets/sidelineos-logo.svg" alt="SidelineOS Logo" width="280" />
+<p align="center">
+  <img src="docs/assets/sidelineos-logo.svg" alt="SidelineOS Logo" width="220" />
 </p>
 
-# SidelineOS-Core (`v0.2.0`)
+# SidelineOS – Core (`v0.3.0`)
 
-**SidelineOS-Core** ist ein schlanker, sportart- und speicherort-agnostischer **Micro-Kernel** für selbstgehostete Vereins- und Team-Plattformen. Mit **v0.2.0** wurden S3, SMTP, Organisations-Verwaltung, Plugin-Store und Dev-Git-Tools konsequent in eigenständige System-Plugins ausgelagert (`@sidelineos/plugin-sdk` v2.0).
+> Teil des **[SidelineOS-Ökosystems](https://github.com/moritztw/SidelineOS)** · Kategorie: **`core`** · SDK: **`v3.0`**
 
----
-
-## Was im Core liegt (Micro-Kernel)
-
-* **Auth, Sessions & Ersteinrichtung:** `scrypt`-Passwort-Hashing, `HttpOnly`-Sessions + Bearer-Support, einmalige Ersteinrichtung per ENV (`INITIAL_SYSADMIN_*`) oder Erst-Login sowie atomares Einladungs-Onboarding (`/invite/<token>`, `#26`).
-* **Mandanten- & Rollenmodell (`Club -> Team -> Gruppen`):** Verbindliche 1:n-Hierarchie (`#23`), unveränderliche Kaskade (`CLUB_ADMIN -> TEAM_ADMIN`), sportartneutrale Gruppen/Tags, Team-Archivierung im Read-Only-Modus (`#25`) sowie gemeinsamer Vereins-Speicherpool (`#21`, `#24`).
-* **Plugin-Runtime & Gateway (`/api/v2/plugins/*`):** Isolierte `plugin_<slug>`-DB-Schemas, dynamischer ESM-/Backend-Loader, explizite Freigabe privilegierter Capabilities, minimaler `.tar.gz`-Archiv-Installer und `CORE_BOOTSTRAP_PLUGINS`.
-* **Abstrakter Storage-Broker & Notification-Dispatcher:** Speicherort-agnostisches Multi-Node-Routing über `nodeId` (`#22`), 90 %-Warnung / 100 %-Upload-Stopp bei offenen Downloads (`#24`), In-App-Posteingang und einheitlicher Kanal-Dispatcher für `notifications:channel`-Plugins.
-* **Verbindliche 4-Ebenen-Navigation:** Feste TopBar (Ebene 0), Start-Hub (Ebene 1), einheitliche linke Kontext-Sidebar mit echten URL-Routen (Ebene 2) und getrennte Administrationsbereiche (`/settings/account/*`, `/admin/club/*`, `/admin/system/*`, `#23`).
+**SidelineOS-Core** ist die schlanke, sportart- und speicherort-agnostische **Micro-Kernel-Laufzeit** für selbstgehostete Sport- und Team-Plattformen. Mit **v0.3.0** (und `@sidelineos/plugin-sdk` **v3.0**) führt der Core das **Unified Space Model** (bis zu 4 Hierarchie-Ebenen von Solo-Coach bis Mehrspartenverein), lesende Principal-Freigaben, eine Space-zentrierte 3-Zonen-Oberfläche mit globaler Schnellsuche (`⌘K`) sowie streng DSGVO-konforme Nutzungsstatistiken ein.
 
 ---
 
-## Offizielle System-Plugins (separate Repositories)
+## Zielgruppen
 
-| System-Plugin | Zweck | Blueprint |
+- **Trainer, Spieler & Solo-Nutzer:** Arbeiten direkt im persönlichen Bereich („Mein Bereich“) oder in beliebig strukturierten Spaces (Verein, Abteilung, Team, Unit, Camp, Gruppe) – eigene Playbooks und Vorlagen bleiben beim Vereinswechsel erhalten.
+- **Space- & Vereins-Admins:** Verwalten Spaces, Unter-Spaces, Sichtbarkeit, Beitrittsregeln, Speicherpools und aktive Arbeitsbereiche ohne tiefes Technikwissen über dreiteilige Einstellungen.
+- **System-Admins & Entwickler:** Betreiben einen minimalistischen Micro-Kernel mit isolierten `plugin_<slug>`-Datenbankschemas, Multi-Driver-Storage-Broker, Blue/Green-Plugin-Upgrades und dem typisierten `@sidelineos/plugin-sdk` v3.0.
+
+---
+
+## Abhängigkeiten & Schnittstellen
+
+### Laufzeit- & System-Abhängigkeiten
+
+| Abhängigkeit | Version / Typ | Pflicht | Beschreibung |
+| :--- | :--- | :---: | :--- |
+| **Node.js** | `>= 22.x` | Ja | Server-Laufzeit (Express + Vite-Build) |
+| **PostgreSQL** | `>= 15` *(oder lokales PGlite)* | Ja | Single Source of Truth für `core.*` und `plugin_<slug>.*` |
+| **`@sidelineos/plugin-sdk`** | `3.0` *(im Repo enthalten)* | Ja | Verbindlicher Plugin-Vertrag für Backend & Frontend |
+| **`SidelineOS-org-admin`** | SDK `3.0` (System-Plugin) | Optional | Erweiterte Mitglieder-, Rollen-, Tag- und Einladungsverwaltung |
+| **`SidelineOS-storage`** | SDK `3.0` (System-Plugin) | Optional | Multi-Node-Storage-Verwaltung, Quotas & BYO-Storage-UI |
+| **`SidelineOS-plugin-store`** | SDK `3.0` (System-Plugin) | Optional | Katalog-Browser, Ein-Klick-Installation & Update-Prüfung |
+| **`SidelineOS-channel-smtp`** | SDK `3.0` (System-Plugin) | Optional | E-Mail-Zustellung für Benachrichtigungen & Einladungen |
+
+### Bereitgestellte Endpunkte & Erweiterungspunkte (Ausgehend)
+
+| Typ | Pfad / Schnittstelle | Auth / Scope | Beschreibung |
+| :--- | :--- | :--- | :--- |
+| **Health** | `GET /api/health` | Öffentlich | Systemzustand, Core-Version, SDK-Version, DB-Dialekt |
+| **Auth & Konto** | `/api/v3/auth/*` | Public / Session | Ersteinrichtung, Login, Registrierung, Einladungen, Profil, Passwort-Reset |
+| **Spaces** | `/api/v3/spaces/*` | Session / Space | Space-Liste, Starter-Vorlagen, Space-Anlage, Metadaten, Status, Mitglieder, Module |
+| **Globale Suche** | `GET /api/v3/search` | Session | `⌘K`-Suche über zugängliche Spaces + paralleler Plugin-Fan-Out (800 ms Timeout) |
+| **Benachrichtigungen** | `/api/v3/notifications/*` | Session | In-App-Posteingang, Lesestatus, Sammel-Quittierung |
+| **Plugin-Gateway (`user`)** | `/api/v3/plugins/:id/me/*` | Session (`user`) | Persönliche Plugin-API inkl. `ctx.memberSpaces` für Raum-Aggregation |
+| **Plugin-Gateway (`space`)** | `/api/v3/plugins/:id/spaces/:spaceId/*` | Space-Mitglied | Space-API inkl. Rollenprüfung, `409 ARCHIVED` & `423 LOCKED` Schreibschutz |
+| **Plugin-Gateway (`system`)** | `/api/v3/plugins/:id/system/*` | Sysadmin | System-Admin-API privilegierter Plugins |
+| **Public & Gast** | `/api/v3/public/plugins/:id/*`, `/api/v3/guest/plugins/:id/:token/*` | Öffentlich / Token | Öffentliche Profil-/Share-Routen sowie ablenkungsfreie Token-Gastzugriffe |
+| **Notfall-System-Admin** | `/api/v3/admin/system/*` | Sysadmin | Plugin-Archive (`.tar.gz`), Upgrade/Rollback, Wartung, Self-Update, Theme, Analytics |
+
+### Unterstützte Plugin-Hooks & Core-Services (Eingehend)
+
+| Capability / Hook | Typ | Zweck |
 | :--- | :--- | :--- |
-| **`SidelineOS-org-admin`** | Vereine, Teams, Archivierung (`#25`), zentrale Mitgliederliste & Einladungen (`#23`, `#26`) | [Blueprint](docs/plugins/sidelineos-org-admin.md) |
-| **`SidelineOS-storage-s3`** | Multi-Node S3 / R2 / MinIO / Garage (`#22`), Club-Quotas (`#21`) & Cleanup-Queue (`#24`) | [Blueprint](docs/plugins/sidelineos-storage-s3.md) |
-| **`SidelineOS-channel-smtp`** | E-Mail-Versand als reguläres `notifications:channel`-Plugin (`nodemailer`) | [Blueprint](docs/plugins/sidelineos-channel-smtp.md) |
-| **`SidelineOS-plugin-store`** | Katalog, GitHub-Releases, Update-Checker, Rollback & Scope-Freigabematrix | [Blueprint](docs/plugins/sidelineos-plugin-store.md) |
-| **`SidelineOS-dev-git-tools`** | Isolierte Git-Clone-/Pull-/Build-Toolchain (nur mit `ALLOW_DEV_PLUGINS=true`) | [Blueprint](docs/plugins/sidelineos-dev-git-tools.md) |
-
-Siehe [System-Plugin-Übersicht](docs/plugins/README.md).
+| `db:plugin-schema` | Standard | Isoliertes PostgreSQL-Schema `plugin_<slug>` inkl. Migrations-Runner |
+| `storage:user-rw`, `storage:space-rw` | Standard | Presigned-Upload/Download im persönlichen oder Space-Speicherpool |
+| `grants:manage` | Standard | Lesende (oder erweiterte) Freigaben über `user:`, `space:` und `space-role:` |
+| `metrics:emit` | Standard | DSGVO-konforme Tageszähler mit Crypto-Shredding & k-Anonymität (`k >= 5`) |
+| `notifications:send`, `notifications:channel` | Standard | In-App-Benachrichtigungen & externe Zustellkanäle (z. B. SMTP) |
+| `ui:home-widget`, `ui:entity-slot`, `ui:profile-tab` | Standard | Startseiten-Widgets, Entitäts-Einbettung (z. B. Event-Detail) & Profil-Tabs |
+| `searchEntities`, `listThemePresets` | Backend-Hook | Globale `⌘K`-Suche (800 ms Timeout) & dynamische Theme-Presets (1.500 ms) |
+| `storage:provider`, `storage:driver`, `core:*` | Privilegiert | System-Capabilities (erfordern explizite Freigabe durch Sysadmin) |
 
 ---
 
-## Quickstart (Lokal)
+## Schnellstart (Lokal)
 
 ```bash
 # 1. Abhängigkeiten installieren
@@ -41,7 +71,7 @@ npm install
 # 2. Umgebungsvariablen anlegen
 cp .env.example .env
 
-# 3. Optional: Lokale Dev-Testdaten (Club, Teams, User) anlegen
+# 3. Optional: Lokale Dev-Testdaten (Spaces & Benutzer) anlegen
 npm run seed:dev
 
 # 4. Entwicklungsserver starten (Port 3000)
@@ -51,23 +81,33 @@ npm run dev
 ### Qualitätssicherung & Build
 
 ```bash
-npm run lint       # TypeScript-Prüfung
-npm test           # Unit- & API-Tests (node:test)
-npm run build      # Frontend-Produktions-Build
-npm run build:sdk  # @sidelineos/plugin-sdk v2.0 bauen
+npm run lint       # TypeScript-Prüfung (tsc --noEmit)
+npm test           # Unit- & Integrations-Tests (node:test)
+npm run build      # Frontend-Produktions-Build (Vite)
+npm run build:sdk  # @sidelineos/plugin-sdk v3.0 kompilieren
 ```
 
 ---
 
 ## Dokumentation
 
-* [Verbindliche Navigations- & Menü-Richtlinien (v0.2.0)](docs/navigation-guidelines.md)
-* [SDK-Migrationsleitfaden (v1.0 -> v2.0)](docs/sdk-v2-migration.md)
-* [Blueprints der 5 System-Plugin-Repositories](docs/plugins/README.md)
-* [Proxmox-LXC Deployment-Leitfaden](docs/deployment-proxmox-lxc.md)
+Die vollständige Dokumentation liegt direkt in diesem Repository unter [`docs/`](docs/) (und wird automatisch mit dem zentralen [SidelineOS-Doku-Portal](https://github.com/moritztw/SidelineOS) synchronisiert):
+
+1. **[01 – Überblick](docs/01-ueberblick.md)** – Architektur-Leitbild, Unified Space Model, Katalog-Kategorien und Ökosystem
+2. **[02 – Nutzer Dokumentation](docs/02-nutzer-dokumentation.md)** – Praxis-Handbuch für Trainer, Spieler und Solo-Nutzer
+3. **[03 – Administration](docs/03-administration.md)** – Self-Hosting, Rechte, Speicherpools, Datenschutz/DSGVO & Upgrades *(inkl. [Proxmox-LXC-Leitfaden](docs/03-administration/proxmox-lxc.md))*
+4. **[04 – Entwicklung](docs/04-entwicklung.md)** – SDK v3.0 Referenz, Datenbank- & Gateway-Architektur, [Theme Engine 2.0](docs/04-entwicklung/theme-engine.md) & [SDK-Migration v2 → v3](docs/04-entwicklung/sdk-v3-migration.md)
+
+Für Plugin-Entwicklung und KI-gestützte Sessions stehen zusätzlich die verbindlichen Übergabedokumente unter [`docs/handshakes/`](docs/handshakes/) bereit (inkl. [`SidelineOS-calendar` & Entity-Slots](docs/handshakes/calendar-entity-slots-handshake.md)).
+
+---
+
+## Transparenzhinweis zur Entwicklung
+
+Dieses Repository wurde maßgeblich mit Unterstützung von KI-Werkzeugen entworfen und entwickelt. Der Quellcode wurde bisher nicht vollständig manuell Zeile für Zeile durch Menschen auditiert. Bitte prüfe sicherheitskritische Konfigurationen vor dem produktiven Einsatz und melde Fehler oder Sicherheitslücken gerne als GitHub Issue.
 
 ---
 
 ## Lizenz
 
-Lizenziert unter der **GNU Affero General Public License v3.0 (AGPLv3)** – siehe [LICENSE](LICENSE).
+Veröffentlicht unter der **GNU Affero General Public License v3.0 (AGPL-3.0)** – siehe [`LICENSE`](LICENSE).

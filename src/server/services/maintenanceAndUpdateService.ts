@@ -120,14 +120,14 @@ export class MaintenanceAndUpdateService {
         if (
           !p.startsWith('/api/') ||
           p === '/api/health' ||
-          p.startsWith('/api/v2/auth/bootstrap-status') ||
-          p.startsWith('/api/v2/auth/bootstrap-admin') ||
-          p.startsWith('/api/v2/auth/login') ||
-          p.startsWith('/api/v2/auth/logout') ||
-          p.startsWith('/api/v2/auth/me') ||
-          p.startsWith('/api/v2/admin/system') ||
-          p.startsWith('/api/v2/plugins/runtime/themes') ||
-          p.startsWith('/api/v2/plugins/runtime/_shared/')
+          p.startsWith('/api/v3/auth/bootstrap-status') ||
+          p.startsWith('/api/v3/auth/bootstrap-admin') ||
+          p.startsWith('/api/v3/auth/login') ||
+          p.startsWith('/api/v3/auth/logout') ||
+          p.startsWith('/api/v3/auth/me') ||
+          p.startsWith('/api/v3/admin/system') ||
+          p.startsWith('/api/v3/plugins/runtime/themes') ||
+          p.startsWith('/api/v3/plugins/runtime/_shared/')
         ) {
           next();
           return;

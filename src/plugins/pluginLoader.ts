@@ -12,7 +12,7 @@ function istReactKomponente(kandidat: unknown): boolean {
 }
 
 /**
- * Validiert ein dynamisch geladenes Client-Bundle gegen den SDK-v2.0-Vertrag.
+ * Validiert ein dynamisch geladenes Client-Bundle gegen den SDK-v3.0-Vertrag.
  */
 export function istGueltigesFrontendPlugin(kandidat: unknown): kandidat is SidelinePlugin {
   if (!kandidat || typeof kandidat !== 'object') return false;
@@ -22,9 +22,24 @@ export function istGueltigesFrontendPlugin(kandidat: unknown): kandidat is Sidel
   const hatHauptansicht = istReactKomponente(obj.HauptAnsicht);
   const hatSettingsPanel = istReactKomponente(obj.SettingsPanel);
   const hatPublicShare = istReactKomponente(obj.OeffentlicheAnsicht);
+  const hatPublicRoute = istReactKomponente(obj.OeffentlicheRouteAnsicht);
+  const hatGuestAnsicht = istReactKomponente(obj.GuestAnsicht);
+  const hatHomeWidget = istReactKomponente(obj.HomeWidget);
+  const hatProfileTab = istReactKomponente(obj.ProfileTab);
+  const hatEntitySlot = istReactKomponente(obj.EntitySlot);
   const hatThemes = bereinigePluginThemePresets(obj.manifest.themes).length > 0;
 
-  return hatHauptansicht || hatSettingsPanel || hatPublicShare || hatThemes;
+  return (
+    hatHauptansicht ||
+    hatSettingsPanel ||
+    hatPublicShare ||
+    hatPublicRoute ||
+    hatGuestAnsicht ||
+    hatHomeWidget ||
+    hatProfileTab ||
+    hatEntitySlot ||
+    hatThemes
+  );
 }
 
 function baueQuery(eintrag: RuntimePluginClientDTO): string {

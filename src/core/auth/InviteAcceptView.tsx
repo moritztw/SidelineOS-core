@@ -101,14 +101,18 @@ export function InviteAcceptView({
               </div>
 
               <div className="rounded-sl-sm border border-sl-border bg-sl-canvas p-3 text-xs space-y-1">
-                <div className="font-semibold text-sl-heading">{info.clubName}</div>
-                {info.teamName && (
+                <div className="font-semibold text-sl-heading">{info.spaceName}</div>
+                {info.rootSpaceId !== info.spaceId && info.rootSpaceName && (
                   <div className="text-sl-muted">
-                    Team: <span className="text-sl-primary">{info.teamName}</span> ({info.teamRolle})
+                    Übergeordneter Space:{' '}
+                    <span className="text-sl-primary">{info.rootSpaceName}</span>
                   </div>
                 )}
-                {info.groups.length > 0 && (
-                  <div className="text-sl-muted">Gruppen: {info.groups.join(', ')}</div>
+                <div className="text-sl-muted">
+                  Rolle: <span className="font-mono text-sl-primary">{info.rolle}</span>
+                </div>
+                {info.tags.length > 0 && (
+                  <div className="text-sl-muted">Tags: {info.tags.join(', ')}</div>
                 )}
               </div>
 

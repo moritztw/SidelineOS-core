@@ -110,59 +110,67 @@ export function AccountPanel({
 
   if (subRoute === 'security') {
     return (
-      <section className="max-w-xl space-y-6">
+      <section className="w-full space-y-6">
         <header className="border-b border-sl-border pb-4">
-          <h1 className="font-display text-lg text-sl-heading">Passwort & Sicherheit</h1>
+          <h1 className="font-display text-lg font-semibold text-sl-heading">
+            Passwort & Sicherheit
+          </h1>
           <p className="mt-1 text-xs text-sl-muted">
-            Ändere dein persönliches Anmeldepasswort für @{user.benutzername}.
+            Ändere dein persönliches Anmeldepasswort für <span className="font-mono">@{user.benutzername}</span>.
           </p>
         </header>
 
-        <form onSubmit={aenderePasswort} className="sl-panel space-y-4">
-          <label className="block space-y-1 text-xs text-sl-muted">
-            <span>Aktuelles Passwort</span>
-            <input
-              type="password"
-              required
-              autoComplete="current-password"
-              value={altesPasswort}
-              onChange={(e) => setAltesPasswort(e.target.value)}
-              className="sl-input w-full px-3 py-2 text-xs"
-            />
-          </label>
+        <form onSubmit={aenderePasswort} className="sl-panel space-y-5">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <label className="block space-y-1 text-xs text-sl-muted">
+              <span>Aktuelles Passwort</span>
+              <input
+                type="password"
+                required
+                autoComplete="current-password"
+                value={altesPasswort}
+                onChange={(e) => setAltesPasswort(e.target.value)}
+                className="sl-input w-full px-3 py-2 text-xs"
+              />
+            </label>
 
-          <label className="block space-y-1 text-xs text-sl-muted">
-            <span>Neues Passwort (mind. 8 Zeichen)</span>
-            <input
-              type="password"
-              required
-              minLength={8}
-              autoComplete="new-password"
-              value={neuesPasswort}
-              onChange={(e) => setNeuesPasswort(e.target.value)}
-              className="sl-input w-full px-3 py-2 text-xs"
-            />
-          </label>
+            <label className="block space-y-1 text-xs text-sl-muted">
+              <span>Neues Passwort (mind. 8 Zeichen)</span>
+              <input
+                type="password"
+                required
+                minLength={8}
+                autoComplete="new-password"
+                value={neuesPasswort}
+                onChange={(e) => setNeuesPasswort(e.target.value)}
+                className="sl-input w-full px-3 py-2 text-xs"
+              />
+            </label>
+          </div>
 
           {passwortFehler && <p className="text-xs text-sl-danger-text">{passwortFehler}</p>}
           {passwortMeldung && <p className="text-xs text-sl-success-text">{passwortMeldung}</p>}
 
-          <button
-            type="submit"
-            disabled={speichertPasswort}
-            className="sl-btn-primary text-xs disabled:opacity-60"
-          >
-            {speichertPasswort ? 'Aktualisiere…' : 'Passwort ändern'}
-          </button>
+          <div className="border-t border-sl-border pt-4">
+            <button
+              type="submit"
+              disabled={speichertPasswort}
+              className="sl-btn-primary text-xs disabled:opacity-60"
+            >
+              {speichertPasswort ? 'Aktualisiere…' : 'Passwort ändern'}
+            </button>
+          </div>
         </form>
       </section>
     );
   }
 
   return (
-    <section className="max-w-3xl space-y-6">
+    <section className="w-full space-y-6">
       <header className="border-b border-sl-border pb-4">
-        <h1 className="font-display text-lg text-sl-heading">Profil & Darstellung</h1>
+        <h1 className="font-display text-lg font-semibold text-sl-heading">
+          Profil & Darstellung
+        </h1>
         <p className="mt-1 text-xs text-sl-muted">
           Persönliche Kontodaten, Datenschutz-Sichtbarkeit, Speicherpool und visuelles Theme.
         </p>
@@ -274,7 +282,7 @@ export function AccountPanel({
 
         <div className="sl-panel space-y-4">
           <div>
-            <h2 className="font-display text-sm text-sl-heading">Theme & Erscheinungsbild</h2>
+            <h2 className="text-sm font-semibold text-sl-heading">Theme & Erscheinungsbild</h2>
             <p className="mt-0.5 text-xs text-sl-muted">
               Wähle ein Theme zur sofortigen Live-Vorschau. Erst beim Speichern wird es dauerhaft
               für dein Konto übernommen.

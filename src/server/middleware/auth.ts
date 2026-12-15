@@ -1,9 +1,8 @@
 import type { NextFunction, Request, Response } from 'express';
 import type {
   BenutzerKonto,
-  ClubRolle,
-  EffektiveTeamBerechtigung,
-  TeamRolle,
+  EffektiveSpaceBerechtigung,
+  SpaceRolle,
 } from '../../shared/types.ts';
 import type { CoreServerConfig } from '../config.ts';
 import type { CoreRepository } from '../db/coreRepository.ts';
@@ -21,7 +20,7 @@ declare global {
   namespace Express {
     interface Request {
       coreAuth?: CoreAuthKontext;
-      coreTeamAccess?: EffektiveTeamBerechtigung;
+      coreSpaceAccess?: EffektiveSpaceBerechtigung;
     }
   }
 }
@@ -162,7 +161,7 @@ export function requireAuth(repo: CoreRepository, config: CoreServerConfig) {
 }
 
 /**
- * Löst eine optionale Session für öffentliche Routen auf, ohne Gäste abzuweisen (#33).
+ * Löst eine optionale Session für öffentliche & Gast-Routen auf, ohne Gäste abzuweisen.
  */
 export async function ermittleOptionalenBenutzer(
   req: Request,
@@ -191,35 +190,10 @@ export function requireSysadmin() {
   };
 }
 
-export function requireClubRolle(repo: CoreRepository, erlaubteRollen: readonly ClubRolle[]) {
-  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-    try {
-      const user = req.coreAuth?.user;
-      if (!user) {
-        res.status(401).json({ fehler: 'Anmeldung erforderlich.' });
-        return;
-      }
-      const clubId = String(req.params.clubId ?? '').trim();
-      if (!clubId) {
-        res.status(400).json({ fehler: 'Club-ID fehlt.' });
-        return;
-      }
-      const cm = await repo.findeClubMitgliedschaft(user.uuid, clubId);
-      if (!cm || cm.status !== 'ACTIVE' || !erlaubteRollen.includes(cm.rolle)) {
-        res.status(403).json({ fehler: 'Keine ausreichende Berechtigung für diesen Verein.' });
-        return;
-      }
-      next();
-    } catch (err) {
-      next(err);
-    }
-  };
-}
-
 /**
- * Erzwingt Team-Berechtigung inklusive unveränderlicher CLUB_ADMIN -> TEAM_ADMIN Kaskade (#23).
+ * Erzwingt Space-Berechtigung inklusive konfigurierbarer Parent-Admin-Vererbung (`inheritParentAdmins`).
  */
-export function requireTeamRolle(repo: CoreRepository, erlaubteRollen: readonly TeamRolle[]) {
+export function requireSpaceRolle(repo: CoreRepository, erlaubteRollen: readonly SpaceRolle[]) {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const user = req.coreAuth?.user;
@@ -227,21 +201,21 @@ export function requireTeamRolle(repo: CoreRepository, erlaubteRollen: readonly 
         res.status(401).json({ fehler: 'Anmeldung erforderlich.' });
         return;
       }
-      const teamId = String(req.params.teamId ?? '').trim();
-      if (!teamId) {
-        res.status(400).json({ fehler: 'Team-ID fehlt.' });
+      const spaceId = String(req.params.spaceId ?? '').trim();
+      if (!spaceId) {
+        res.status(400).json({ fehler: 'Space-ID fehlt.' });
         return;
       }
-      const zugriff = await repo.ermittleEffektiveTeamBerechtigung(user.uuid, teamId);
+      const zugriff = await repo.ermittleEffektiveSpaceBerechtigung(user.uuid, spaceId);
       if (
         !zugriff ||
-        !zugriff.effektiveTeamRolle ||
-        !erlaubteRollen.includes(zugriff.effektiveTeamRolle)
+        !zugriff.effektiveRolle ||
+        !erlaubteRollen.includes(zugriff.effektiveRolle)
       ) {
-        res.status(403).json({ fehler: 'Keine ausreichende Berechtigung für dieses Team.' });
+        res.status(403).json({ fehler: 'Keine ausreichende Berechtigung für diesen Space.' });
         return;
       }
-      req.coreTeamAccess = zugriff;
+      req.coreSpaceAccess = zugriff;
       next();
     } catch (err) {
       next(err);

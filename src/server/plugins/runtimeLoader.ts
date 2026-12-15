@@ -46,6 +46,8 @@ function istGueltigesPluginBackendObjekt(
   return (
     typeof obj.handleRequest === 'function' ||
     typeof obj.handlePublicRequest === 'function' ||
+    typeof obj.handleGuestRequest === 'function' ||
+    typeof obj.searchEntities === 'function' ||
     typeof obj.deliverNotification === 'function' ||
     typeof obj.listThemePresets === 'function' ||
     Boolean(obj.storageProvider) ||
@@ -55,7 +57,7 @@ function istGueltigesPluginBackendObjekt(
 }
 
 /**
- * Lädt installierte externe Plugins dynamisch aus `PLUGIN_DATA_DIR` (SDK v2.0).
+ * Lädt installierte externe Plugins dynamisch aus `PLUGIN_DATA_DIR` (SDK v3.0).
  */
 export class PluginRuntimeLoader {
   constructor(
@@ -208,7 +210,8 @@ export class PluginRuntimeLoader {
           eintrag.manifest.permissions.includes('ui:profile-tab') &&
           Array.isArray(eintrag.manifest.profileTabs) &&
           eintrag.manifest.profileTabs.length > 0;
-        if (!hatPublicShare && !hatOeffentlicheRouten && !hatProfilTab) {
+        const hatGuestRoute = Boolean(eintrag.manifest.guestRoute?.enabled);
+        if (!hatPublicShare && !hatOeffentlicheRouten && !hatProfilTab && !hatGuestRoute) {
           continue;
         }
       }
@@ -216,7 +219,7 @@ export class PluginRuntimeLoader {
       const info = await this.pruefeBundleDateien(eintrag.pluginId, eintrag.activeInstallDir);
       if (!info?.clientEntryRel) continue;
 
-      const baseUrl = `/api/v2/plugins/runtime/bundles/${encodeURIComponent(
+      const baseUrl = `/api/v3/plugins/runtime/bundles/${encodeURIComponent(
         eintrag.pluginId
       )}/${encodeURIComponent(eintrag.version)}`;
 

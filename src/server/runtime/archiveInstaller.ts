@@ -119,10 +119,31 @@ export function pruefeSichereArchivUrl(rawUrl: string): URL {
   return parsed;
 }
 
+const ERLAUBTE_CATALOG_KATEGORIEN = new Set([
+  'core',
+  'dev',
+  'tactics',
+  'creation',
+  'organisation',
+  'community',
+  'data',
+]);
+
+const ERLAUBTE_NAV_SEKTIONEN = new Set([
+  'overview',
+  'organisation',
+  'tactics',
+  'creation',
+  'members',
+  'community',
+  'tools',
+]);
+
 /**
- * Prüft ein SDK-v2.0-Manifest strikt gegen die 4-Ebenen-Navigations-, Extension-Point- und Sicherheitsregeln.
+ * Prüft ein SDK-v3.0-Manifest strikt gegen die Unified-Space-Navigations-, Taxonomie-,
+ * Entity-Slot- und Sicherheitsregeln.
  */
-export function validierePluginManifestV2(raw: unknown): PluginManifest {
+export function validierePluginManifestV3(raw: unknown): PluginManifest {
   if (!raw || typeof raw !== 'object') {
     throw new Error('plugin.json fehlt oder ist kein gültiges JSON-Objekt.');
   }
@@ -142,6 +163,11 @@ export function validierePluginManifestV2(raw: unknown): PluginManifest {
       `Inkompatible SDK-Version "${String(m.sdkVersion)}". SidelineOS-core erfordert sdkVersion "${SIDELINE_SDK_VERSION}".`
     );
   }
+  if (!m.catalogCategory || !ERLAUBTE_CATALOG_KATEGORIEN.has(String(m.catalogCategory))) {
+    throw new Error(
+      'Manifest benötigt eine gültige "catalogCategory" (core|dev|tactics|creation|organisation|community|data).'
+    );
+  }
   if (!Array.isArray(m.permissions)) {
     throw new Error('Manifest benötigt das Feld "permissions" als Array.');
   }
@@ -159,9 +185,19 @@ export function validierePluginManifestV2(raw: unknown): PluginManifest {
   }
 
   for (const s of nav.scopes) {
-    if (!['user', 'club', 'team', 'global'].includes(String(s))) {
-      throw new Error(`Ungültiger Scope "${String(s)}" in "navigation.scopes".`);
+    if (!['user', 'space', 'global'].includes(String(s))) {
+      throw new Error(`Ungültiger Scope "${String(s)}" in "navigation.scopes" (erlaubt: user|space|global).`);
     }
+  }
+
+  if (nav.surface === 'app') {
+    if (!nav.section || !ERLAUBTE_NAV_SEKTIONEN.has(String(nav.section))) {
+      throw new Error(
+        'Fachmodule (surface: "app") benötigen eine gültige "navigation.section" (overview|organisation|tactics|creation|members|community|tools).'
+      );
+    }
+  } else if (nav.section !== undefined && !ERLAUBTE_NAV_SEKTIONEN.has(String(nav.section))) {
+    throw new Error(`Ungültige "navigation.section": "${String(nav.section)}".`);
   }
 
   if (nav.sidebarGroups && nav.sidebarGroups.length > 3) {
@@ -187,8 +223,8 @@ export function validierePluginManifestV2(raw: unknown): PluginManifest {
       if (!w || typeof w.id !== 'string' || !w.id.trim() || typeof w.title !== 'string' || !w.title.trim()) {
         throw new Error('Jedes Widget im Manifest benötigt eine gültige "id" und "title".');
       }
-      if (!Array.isArray(w.scopes) || w.scopes.length === 0) {
-        throw new Error(`Widget "${w.id}" benötigt mindestens einen gültigen Scope (user|club|team).`);
+      if (!Array.isArray(w.scopes) || w.scopes.length === 0 || w.scopes.some((s) => s !== 'user' && s !== 'space')) {
+        throw new Error(`Widget "${w.id}" benötigt mindestens einen gültigen Scope (user|space).`);
       }
     }
   }
@@ -200,6 +236,25 @@ export function validierePluginManifestV2(raw: unknown): PluginManifest {
     for (const tab of m.profileTabs) {
       if (!tab || typeof tab.id !== 'string' || !tab.id.trim() || typeof tab.label !== 'string' || !tab.label.trim()) {
         throw new Error('Jeder Profil-Tab benötigt "id", "label" und "routeSegment".');
+      }
+    }
+  }
+
+  if (m.entitySlots !== undefined) {
+    if (!Array.isArray(m.entitySlots) || m.entitySlots.length > 8) {
+      throw new Error('Manifest-Feld "entitySlots" darf maximal 8 Entity-Slots deklarieren.');
+    }
+    for (const slot of m.entitySlots) {
+      if (
+        !slot ||
+        typeof slot.id !== 'string' ||
+        !slot.id.trim() ||
+        typeof slot.targetEntityType !== 'string' ||
+        !slot.targetEntityType.trim() ||
+        typeof slot.label !== 'string' ||
+        !slot.label.trim()
+      ) {
+        throw new Error('Jeder Entity-Slot benötigt "id", "targetEntityType" und "label".');
       }
     }
   }
@@ -221,6 +276,9 @@ export function validierePluginManifestV2(raw: unknown): PluginManifest {
 
   return m as PluginManifest;
 }
+
+/** Abwärtskompatibler Alias auf die v3-Prüfung. */
+export const validierePluginManifestV2 = validierePluginManifestV3;
 
 /**
  * Berechnet beim Plugin-Upgrade sicher den Capability-Diff (#32):

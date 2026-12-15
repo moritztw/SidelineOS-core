@@ -12,6 +12,7 @@ import { requireAuth, requireSysadmin } from '../middleware/auth.ts';
 import type { PluginBackendHost } from '../plugins/backendHost.ts';
 import type { PluginRuntimeLoader } from '../plugins/runtimeLoader.ts';
 import type { MinimalArchiveInstaller } from '../runtime/archiveInstaller.ts';
+import type { AnalyticsService } from '../services/analyticsService.ts';
 import type { MaintenanceAndUpdateService } from '../services/maintenanceAndUpdateService.ts';
 import {
   listeOeffentlichePluginThemes,
@@ -19,9 +20,9 @@ import {
 } from '../services/themeService.ts';
 
 /**
- * Minimaler Core-Notfall- & System-Admin-Router (`/api/v2/admin/system/*`):
+ * Minimaler Core-Notfall- & System-Admin-Router (`/api/v3/admin/system/*`):
  * - Ausschließlich für Sysadmins zugänglich.
- * - Strikt OHNE Einsicht in vereinsinterne Daten, Mitglieder oder Playbooks (#23).
+ * - Strikt OHNE Einsicht in space-interne Fachdaten, Mitgliederlisten oder Playbooks.
  */
 export function erstelleSystemAdminRouter(params: {
   db: CoreDatabaseClient;
@@ -32,6 +33,7 @@ export function erstelleSystemAdminRouter(params: {
   runtimeLoader: PluginRuntimeLoader;
   archiveInstaller: MinimalArchiveInstaller;
   maintenanceService: MaintenanceAndUpdateService;
+  analyticsService?: AnalyticsService;
 }): Router {
   const {
     db,
@@ -42,6 +44,7 @@ export function erstelleSystemAdminRouter(params: {
     runtimeLoader,
     archiveInstaller,
     maintenanceService,
+    analyticsService,
   } = params;
   const router = Router();
   const auth = requireAuth(repo, config);
@@ -51,13 +54,15 @@ export function erstelleSystemAdminRouter(params: {
 
   router.get('/status', async (_req, res, next) => {
     try {
-      const [plugins, appearance, maintenance, registrationMode, anzahlBenutzer] = await Promise.all([
-        repo.listeInstalliertePlugins(),
-        repo.holeSystemSetting<{ defaultTheme?: string }>('appearance'),
-        maintenanceService.holeWartungsModus(),
-        repo.holeRegistrierungsModus(),
-        repo.zaehleBenutzer(),
-      ]);
+      const [plugins, appearance, maintenance, registrationMode, anzahlBenutzer, analyticsEnabled] =
+        await Promise.all([
+          repo.listeInstalliertePlugins(),
+          repo.holeSystemSetting<{ defaultTheme?: string }>('appearance'),
+          maintenanceService.holeWartungsModus(),
+          repo.holeRegistrierungsModus(),
+          repo.zaehleBenutzer(),
+          repo.istAnalyticsAktiv(),
+        ]);
       res.json({
         coreVersion: config.coreVersion,
         sdkVersion: config.supportedSdkVersion,
@@ -71,13 +76,14 @@ export function erstelleSystemAdminRouter(params: {
         maintenance,
         registrationMode,
         anzahlBenutzer,
+        analyticsEnabled,
       });
     } catch (err) {
       next(err);
     }
   });
 
-  // ---- Wartungsmodus & Privilege-Separated Core-Updates (#34) ----
+  // ---- Wartungsmodus & Privilege-Separated Core-Updates ----
 
   router.get('/maintenance', async (_req, res, next) => {
     try {
@@ -136,7 +142,10 @@ export function erstelleSystemAdminRouter(params: {
       res.status(202).json(ergebnis);
     } catch (err) {
       const status =
-        err && typeof err === 'object' && 'status' in err && typeof (err as { status?: unknown }).status === 'number'
+        err &&
+        typeof err === 'object' &&
+        'status' in err &&
+        typeof (err as { status?: unknown }).status === 'number'
           ? (err as { status: number }).status
           : 400;
       res.status(status).json({
@@ -145,10 +154,63 @@ export function erstelleSystemAdminRouter(params: {
     }
   });
 
-  // Hinweis: Registrierung & Benutzerverwaltung laufen über SidelineOS-org-admin (core:users-manage),
-  // persönliche User-Speicherlimits & Nodes über SidelineOS-storage (core:storage-quota-manage / core:storage-nodes-manage).
+  // ---- DSGVO-konforme, k-anonymisierte Nutzungsstatistiken ----
 
-  // ---- Plugin-Verwaltung inkl. Blue/Green-Upgrade & Rollback (#32) ----
+  router.get('/analytics', async (req, res, next) => {
+    try {
+      const enabled = analyticsService
+        ? await analyticsService.isEnabled()
+        : await repo.istAnalyticsAktiv();
+      if (!analyticsService) {
+        res.json({ enabled, rollups: [] });
+        return;
+      }
+      const heute = new Date().toISOString().slice(0, 10);
+      const vor30Tagen = new Date(Date.now() - 30 * 86400 * 1000).toISOString().slice(0, 10);
+      const fromDate =
+        typeof req.query.fromDate === 'string' && req.query.fromDate.trim()
+          ? req.query.fromDate.trim()
+          : vor30Tagen;
+      const toDate =
+        typeof req.query.toDate === 'string' && req.query.toDate.trim()
+          ? req.query.toDate.trim()
+          : heute;
+      const scopeKey =
+        typeof req.query.scopeKey === 'string' && req.query.scopeKey.trim()
+          ? req.query.scopeKey.trim()
+          : undefined;
+      const pluginId =
+        typeof req.query.pluginId === 'string' && req.query.pluginId.trim()
+          ? req.query.pluginId.trim()
+          : undefined;
+
+      const rollups = await analyticsService.queryRollups({
+        fromDate,
+        toDate,
+        scopeKey,
+        pluginId,
+      });
+      res.json({ enabled, fromDate, toDate, rollups });
+    } catch (err) {
+      res.status(400).json({
+        fehler: err instanceof Error ? err.message : 'Analytics-Abfrage fehlgeschlagen.',
+      });
+    }
+  });
+
+  router.put('/analytics/settings', async (req, res, next) => {
+    try {
+      const enabled = Boolean((req.body as Record<string, unknown> | undefined)?.enabled);
+      const aktualisiert = analyticsService
+        ? await analyticsService.setEnabled(enabled)
+        : await repo.setzeAnalyticsAktiv(enabled);
+      res.json({ enabled: aktualisiert });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ---- Plugin-Verwaltung inkl. Blue/Green-Upgrade & Rollback ----
 
   router.get('/plugins', async (_req, res, next) => {
     try {
@@ -330,20 +392,26 @@ export function erstelleSystemAdminRouter(params: {
     }
   });
 
-  // Metadaten-only Speicher-Kontingente & Storage-Node-Zuordnung pro Club (#21, #22, #24)
-  router.get('/clubs-storage', async (_req, res, next) => {
+  // Metadaten-only Speicher-Kontingente & Storage-Node-Zuordnung pro Space
+  router.get('/spaces-storage', async (_req, res, next) => {
     try {
-      const [clubs, defaultQuota] = await Promise.all([
-        repo.listeClubs(),
+      const [spaces, defaultQuota] = await Promise.all([
+        repo.listeSpaces({ includeArchived: true }),
         repo.holeStandardSpeicherQuota(),
       ]);
       res.json({
         defaultQuota,
-        clubs: clubs.map((c) => ({
-          id: c.id,
-          slug: c.slug,
-          name: c.name,
-          speicher: c.speicher,
+        spaces: spaces.map((s) => ({
+          id: s.id,
+          parentSpaceId: s.parentSpaceId,
+          rootSpaceId: s.rootSpaceId,
+          depth: s.depth,
+          slug: s.slug,
+          name: s.name,
+          kind: s.kind,
+          status: s.status,
+          storageMode: s.storageMode,
+          speicher: s.speicher,
         })),
       });
     } catch (err) {
@@ -351,26 +419,24 @@ export function erstelleSystemAdminRouter(params: {
     }
   });
 
-  router.put('/clubs/:clubId/storage-quota', async (req, res, next) => {
+  router.put('/spaces/:spaceId/storage-quota', async (req, res, next) => {
     try {
-      const clubId = String(req.params.clubId ?? '').trim();
+      const spaceId = String(req.params.spaceId ?? '').trim();
       const body = (req.body ?? {}) as Record<string, unknown>;
       const quotaBytes =
-        body.quotaBytes === null || body.quotaBytes === ''
-          ? null
-          : Number(body.quotaBytes);
+        body.quotaBytes === null || body.quotaBytes === '' ? null : Number(body.quotaBytes);
       if (quotaBytes !== null && (!Number.isFinite(quotaBytes) || quotaBytes <= 0)) {
         res.status(400).json({ fehler: 'quotaBytes muss null (unbegrenzt) oder > 0 sein.' });
         return;
       }
       const softLimitPercent =
         body.softLimitPercent !== undefined ? Number(body.softLimitPercent) : undefined;
-      const speicher = await repo.setzeClubSpeicherQuota(clubId, {
+      const speicher = await repo.setzeSpaceSpeicherQuota(spaceId, {
         quotaBytes,
         softLimitPercent,
       });
       if (!speicher) {
-        res.status(404).json({ fehler: 'Verein nicht gefunden.' });
+        res.status(404).json({ fehler: 'Space nicht gefunden.' });
         return;
       }
       res.json({ speicher });
@@ -379,18 +445,55 @@ export function erstelleSystemAdminRouter(params: {
     }
   });
 
-  router.put('/clubs/:clubId/storage-node', async (req, res, next) => {
+  router.put('/spaces/:spaceId/storage-node', async (req, res, next) => {
     try {
-      const clubId = String(req.params.clubId ?? '').trim();
+      const spaceId = String(req.params.spaceId ?? '').trim();
       const nodeId = String((req.body as Record<string, unknown> | undefined)?.nodeId ?? '').trim();
-      const speicher = await repo.setzeClubStorageNode(clubId, nodeId);
+      const speicher = await repo.setzeSpaceStorageNode(spaceId, nodeId);
       if (!speicher) {
-        res.status(404).json({ fehler: 'Verein nicht gefunden.' });
+        res.status(404).json({ fehler: 'Space nicht gefunden.' });
         return;
       }
       res.json({ speicher });
     } catch (err) {
-      res.status(400).json({ fehler: err instanceof Error ? err.message : 'Node-Zuweisung fehlgeschlagen.' });
+      res.status(400).json({
+        fehler: err instanceof Error ? err.message : 'Node-Zuweisung fehlgeschlagen.',
+      });
+    }
+  });
+
+  router.put('/spaces/:spaceId/lock', async (req, res, next) => {
+    try {
+      const spaceId = String(req.params.spaceId ?? '').trim();
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const ownerNode = String(body.ownerNode ?? '').trim();
+      if (!ownerNode) {
+        res.status(400).json({ fehler: 'ownerNode ist erforderlich.' });
+        return;
+      }
+      const expiresAt = typeof body.expiresAt === 'string' ? body.expiresAt.trim() : null;
+      const space = await repo.sperreSpaceFuerCheckout(spaceId, { ownerNode, expiresAt });
+      if (!space) {
+        res.status(404).json({ fehler: 'Space nicht gefunden.' });
+        return;
+      }
+      res.json({ space });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete('/spaces/:spaceId/lock', async (req, res, next) => {
+    try {
+      const spaceId = String(req.params.spaceId ?? '').trim();
+      const space = await repo.entsperreSpaceCheckout(spaceId);
+      if (!space) {
+        res.status(404).json({ fehler: 'Space nicht gefunden.' });
+        return;
+      }
+      res.json({ space });
+    } catch (err) {
+      next(err);
     }
   });
 

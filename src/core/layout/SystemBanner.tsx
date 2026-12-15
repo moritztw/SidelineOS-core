@@ -1,13 +1,12 @@
-import { AlertTriangle, Archive, Wrench } from 'lucide-react';
+import { AlertTriangle, Archive, Lock, Wrench } from 'lucide-react';
 import type { WartungsModusStatus } from '../../shared/types.ts';
-import type { SessionClubDTO, SessionTeamDTO } from '../apiClient.ts';
+import type { SessionSpaceDTO } from '../apiClient.ts';
 
 interface SystemBannerProps {
-  club: SessionClubDTO | null;
-  team: SessionTeamDTO | null;
+  space: SessionSpaceDTO | null;
   maintenance?: WartungsModusStatus | null;
   istSysadmin?: boolean;
-  onClubSpeicherOeffnen?: () => void;
+  onSpaceSpeicherOeffnen?: () => void;
   onSystemOeffnen?: () => void;
 }
 
@@ -22,31 +21,37 @@ export function formatiereBytes(bytes: number): string {
 
 /**
  * Globaler Core-System-Banner unterhalb der TopBar:
- * - #34: Aktiver Wartungsmodus-Hinweis für Sysadmins.
- * - #24: 90 %-Soft-Limit Warnung & 100 %-Hard-Limit Upload-Stopp für Club-/Team-Admins.
- * - #25: Hinweis auf aktiven Lesemodus bei archivierten Teams.
+ * - Aktiver Wartungsmodus-Hinweis für Sysadmins.
+ * - 90 %-Soft-Limit Warnung & 100 %-Hard-Limit Upload-Stopp für Space-Admins.
+ * - Hinweis auf aktiven Archiv-Lesemodus (HTTP 409) und Checkout-Lock (HTTP 423).
  */
 export function SystemBanner({
-  club,
-  team,
+  space,
   maintenance,
   istSysadmin = false,
-  onClubSpeicherOeffnen,
+  onSpaceSpeicherOeffnen,
   onSystemOeffnen,
 }: SystemBannerProps) {
-  const istAdmin =
-    club?.clubRolle === 'CLUB_ADMIN' || team?.effektiveTeamRolle === 'TEAM_ADMIN';
+  const istAdmin = space?.effectiveRole === 'SPACE_ADMIN';
 
   const zeigeWartungsHinweis = Boolean(istSysadmin && maintenance?.aktiv);
   const zeigeSpeicherWarnung = Boolean(
     istAdmin &&
-      club &&
-      !club.speicher.istByoNode &&
-      (club.speicher.softLimitErreicht || club.speicher.hardLimitErreicht)
+      space &&
+      !space.speicher.istByoNode &&
+      (space.speicher.softLimitErreicht || space.speicher.hardLimitErreicht)
   );
-  const zeigeArchivHinweis = team?.status === 'ARCHIVED';
+  const zeigeArchivHinweis = space?.status === 'ARCHIVED';
+  const zeigeLockHinweis = space?.status === 'LOCKED';
 
-  if (!zeigeWartungsHinweis && !zeigeSpeicherWarnung && !zeigeArchivHinweis) return null;
+  if (
+    !zeigeWartungsHinweis &&
+    !zeigeSpeicherWarnung &&
+    !zeigeArchivHinweis &&
+    !zeigeLockHinweis
+  ) {
+    return null;
+  }
 
   return (
     <div className="border-b border-sl-border bg-sl-surface">
@@ -78,7 +83,7 @@ export function SystemBanner({
           </div>
         )}
 
-        {zeigeSpeicherWarnung && club && (
+        {zeigeSpeicherWarnung && space && (
           <div
             role="status"
             className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs"
@@ -86,40 +91,41 @@ export function SystemBanner({
             <div className="flex items-center gap-2.5">
               <AlertTriangle
                 className={`h-4 w-4 shrink-0 ${
-                  club.speicher.hardLimitErreicht ? 'text-sl-danger-text' : 'text-sl-accent'
+                  space.speicher.hardLimitErreicht ? 'text-sl-danger-text' : 'text-sl-accent'
                 }`}
                 aria-hidden="true"
               />
               <span className="text-sl-primary">
-                {club.speicher.hardLimitErreicht ? (
+                {space.speicher.hardLimitErreicht ? (
                   <>
                     <strong className="font-semibold text-sl-danger-text">
                       Speicherlimit erreicht (100 % · Upload-Stopp):
                     </strong>{' '}
-                    Neue Uploads für {club.name} sind gesperrt; Lese- und Analysefunktionen bleiben verfügbar.
+                    Neue Uploads für {space.name} sind gesperrt; Lese- und Analysefunktionen bleiben
+                    verfügbar.
                   </>
                 ) : (
                   <>
                     <strong className="font-semibold text-sl-warning-text">
-                      Vereins-Speicherpool bei{' '}
+                      Space-Speicherpool bei{' '}
                       <span className="font-mono tabular-nums">
-                        {club.speicher.auslastungProzent ?? club.speicher.softLimitPercent} %
+                        {space.speicher.auslastungProzent ?? space.speicher.softLimitPercent} %
                       </span>
                       :
                     </strong>{' '}
                     <span className="font-mono tabular-nums">
-                      {formatiereBytes(club.speicher.usedBytes)} /{' '}
-                      {formatiereBytes(club.speicher.quotaBytes ?? 0)}
+                      {formatiereBytes(space.speicher.usedBytes)} /{' '}
+                      {formatiereBytes(space.speicher.quotaBytes ?? 0)}
                     </span>{' '}
                     belegt.
                   </>
                 )}
               </span>
             </div>
-            {onClubSpeicherOeffnen && (
+            {onSpaceSpeicherOeffnen && (
               <button
                 type="button"
-                onClick={onClubSpeicherOeffnen}
+                onClick={onSpaceSpeicherOeffnen}
                 className="text-xs font-medium text-sl-accent hover:text-sl-accent-hover whitespace-nowrap"
               >
                 Speicher prüfen
@@ -128,12 +134,27 @@ export function SystemBanner({
           </div>
         )}
 
-        {zeigeArchivHinweis && team && (
+        {zeigeArchivHinweis && space && (
           <div role="status" className="flex items-center gap-2.5 py-2 text-xs text-sl-muted">
             <Archive className="h-3.5 w-3.5 shrink-0 text-sl-subtle" aria-hidden="true" />
             <span>
-              <strong className="font-semibold text-sl-primary">Archiv-Lesemodus:</strong>{' '}
-              Das Team „{team.name}“ ist archiviert. Historische Inhalte bleiben lesbar, Änderungen und Uploads sind gesperrt.
+              <strong className="font-semibold text-sl-primary">Archiv-Lesemodus:</strong> Der Space
+              „{space.name}“ ist archiviert. Historische Inhalte bleiben lesbar, Änderungen und
+              Uploads sind gesperrt.
+            </span>
+          </div>
+        )}
+
+        {zeigeLockHinweis && space && (
+          <div role="status" className="flex items-center gap-2.5 py-2 text-xs text-sl-muted">
+            <Lock className="h-3.5 w-3.5 shrink-0 text-sl-warning-text" aria-hidden="true" />
+            <span>
+              <strong className="font-semibold text-sl-warning-text">
+                Space ausgecheckt (Schreibsperre):
+              </strong>{' '}
+              Der Space „{space.name}“ wird aktuell extern bearbeitet
+              {space.lockOwnerNode ? ` (${space.lockOwnerNode})` : ''}. Lesezugriffe bleiben offen;
+              Änderungen sind bis zum Zurückspielen gesperrt.
             </span>
           </div>
         )}

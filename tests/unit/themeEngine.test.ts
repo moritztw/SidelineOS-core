@@ -285,7 +285,8 @@ test('Theme Engine 2.0 (Issue #36): Dynamische listThemePresets (Merge, Dedupliz
         kurzbeschreibung: 'Statische + dynamische Katalog-Themes',
         version: '0.4.0',
         sdkVersion: SIDELINE_SDK_VERSION,
-        minCoreVersion: '0.2.0',
+        minCoreVersion: '0.3.0',
+        catalogCategory: 'core',
         icon: 'layers',
         permissions: ['theme:presets', 'db:plugin-schema', 'ui:system-panel'],
         navigation: { surface: 'headless', scopes: ['global'] },
@@ -349,7 +350,8 @@ test('Theme Engine 2.0 (Issue #36): Dynamische listThemePresets (Merge, Dedupliz
         kurzbeschreibung: 'Darf keine dynamischen Themes liefern',
         version: '1.0.0',
         sdkVersion: SIDELINE_SDK_VERSION,
-        minCoreVersion: '0.2.0',
+        minCoreVersion: '0.3.0',
+        catalogCategory: 'core',
         icon: 'puzzle',
         permissions: ['db:plugin-schema'],
         navigation: { surface: 'headless', scopes: ['global'] },
@@ -379,7 +381,8 @@ test('Theme Engine 2.0 (Issue #36): Dynamische listThemePresets (Merge, Dedupliz
         kurzbeschreibung: 'Wirft Fehler im Hook',
         version: '1.0.0',
         sdkVersion: SIDELINE_SDK_VERSION,
-        minCoreVersion: '0.2.0',
+        minCoreVersion: '0.3.0',
+        catalogCategory: 'core',
         icon: 'layers',
         permissions: ['theme:presets'],
         navigation: { surface: 'headless', scopes: ['global'] },
@@ -428,7 +431,8 @@ test('Theme Engine 2.0 (Issue #36): Dynamische listThemePresets (Merge, Dedupliz
         kurzbeschreibung: 'Hängt im Hook',
         version: '1.0.0',
         sdkVersion: SIDELINE_SDK_VERSION,
-        minCoreVersion: '0.2.0',
+        minCoreVersion: '0.3.0',
+        catalogCategory: 'core',
         icon: 'layers',
         permissions: ['theme:presets'],
         navigation: { surface: 'headless', scopes: ['global'] },
@@ -463,13 +467,13 @@ test('Theme Engine 2.0 (Issue #36): Dynamische listThemePresets (Merge, Dedupliz
     if (!validUnbekannt.ok) assert.equal(validUnbekannt.status, 404);
 
     // 3) HTTP-Endpunkte prüfen: /runtime/themes, /auth/bootstrap-status, /auth/me, /admin/system/theme
-    const runtimeThemes = (await fetch(`${baseUrl}/api/v2/plugins/runtime/themes`).then((r) =>
+    const runtimeThemes = (await fetch(`${baseUrl}/api/v3/plugins/runtime/themes`).then((r) =>
       r.json()
     )) as { plugins: Array<{ pluginId: string; themes: PluginThemePreset[] }> };
     const runtimeTp = runtimeThemes.plugins.find((p) => p.pluginId === 'themepack');
     assert.equal(runtimeTp?.themes.length, 29);
 
-    const bootstrapStatus = (await fetch(`${baseUrl}/api/v2/auth/bootstrap-status`).then((r) =>
+    const bootstrapStatus = (await fetch(`${baseUrl}/api/v3/auth/bootstrap-status`).then((r) =>
       r.json()
     )) as { pluginThemes: Array<{ pluginId: string; themes: PluginThemePreset[] }> };
     const bootTp = bootstrapStatus.pluginThemes.find((p) => p.pluginId === 'themepack');
@@ -485,14 +489,14 @@ test('Theme Engine 2.0 (Issue #36): Dynamische listThemePresets (Merge, Dedupliz
       },
       hashPasswort('Geheim1234!')
     );
-    const sysLogin = (await fetch(`${baseUrl}/api/v2/auth/login`, {
+    const sysLogin = (await fetch(`${baseUrl}/api/v3/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ kennung: 'theme_sysadmin', passwort: 'Geheim1234!' }),
     }).then((r) => r.json())) as { token: string };
 
-    // Nutzer speichert dynamisches Theme per PATCH /api/v2/auth/me
-    const patchMe = await fetch(`${baseUrl}/api/v2/auth/me`, {
+    // Nutzer speichert dynamisches Theme per PATCH /api/v3/auth/me
+    const patchMe = await fetch(`${baseUrl}/api/v3/auth/me`, {
       method: 'PATCH',
       headers: {
         Authorization: `Bearer ${sysLogin.token}`,
@@ -501,7 +505,7 @@ test('Theme Engine 2.0 (Issue #36): Dynamische listThemePresets (Merge, Dedupliz
       body: JSON.stringify({ preferredTheme: 'themepack:nordic-frost' }),
     });
     assert.equal(patchMe.status, 200);
-    const meNachPatch = (await fetch(`${baseUrl}/api/v2/auth/me`, {
+    const meNachPatch = (await fetch(`${baseUrl}/api/v3/auth/me`, {
       headers: { Authorization: `Bearer ${sysLogin.token}` },
     }).then((r) => r.json())) as {
       user: { preferredTheme?: string };
@@ -513,8 +517,8 @@ test('Theme Engine 2.0 (Issue #36): Dynamische listThemePresets (Merge, Dedupliz
       29
     );
 
-    // Sysadmin setzt dynamisches Theme als Instanz-Standard per PUT /api/v2/admin/system/theme
-    const putSysTheme = await fetch(`${baseUrl}/api/v2/admin/system/theme`, {
+    // Sysadmin setzt dynamisches Theme als Instanz-Standard per PUT /api/v3/admin/system/theme
+    const putSysTheme = await fetch(`${baseUrl}/api/v3/admin/system/theme`, {
       method: 'PUT',
       headers: {
         Authorization: `Bearer ${sysLogin.token}`,
@@ -524,7 +528,7 @@ test('Theme Engine 2.0 (Issue #36): Dynamische listThemePresets (Merge, Dedupliz
     });
     assert.equal(putSysTheme.status, 200);
 
-    const getSysTheme = (await fetch(`${baseUrl}/api/v2/admin/system/theme`, {
+    const getSysTheme = (await fetch(`${baseUrl}/api/v3/admin/system/theme`, {
       headers: { Authorization: `Bearer ${sysLogin.token}` },
     }).then((r) => r.json())) as {
       instanzTheme: string;
