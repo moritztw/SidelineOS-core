@@ -118,7 +118,12 @@ function baueSpaceBreadcrumbs(
 export default function App() {
   const { locale, setLocale } = useI18n();
   const initialRoute = useMemo(
-    () => parseBrowserPfad(typeof window !== 'undefined' ? window.location.pathname : '/'),
+    () =>
+      parseBrowserPfad(
+        typeof window !== 'undefined'
+          ? `${window.location.pathname}${window.location.search}`
+          : '/'
+      ),
     []
   );
 
@@ -177,7 +182,8 @@ export default function App() {
 
       if (typeof window !== 'undefined') {
         const pfad = baueRoutePfad(zielModus, naechsteAnsicht);
-        if (window.location.pathname !== pfad) {
+        const aktuell = `${window.location.pathname}${window.location.search}`;
+        if (aktuell !== pfad) {
           if (replace) window.history.replaceState(null, '', pfad);
           else window.history.pushState(null, '', pfad);
         }
@@ -189,7 +195,7 @@ export default function App() {
   // Browser-Zurück/Vorwärts synchronisieren
   useEffect(() => {
     const onPopState = () => {
-      const geparst = parseBrowserPfad(window.location.pathname);
+      const geparst = parseBrowserPfad(`${window.location.pathname}${window.location.search}`);
       setRouteModus(geparst.routeModus);
       setAnsicht(geparst.ansicht);
       if (geparst.ansicht.spaceId) {
@@ -473,13 +479,64 @@ export default function App() {
           ),
         navigateToUri,
         renderEntitySlots: (options: RenderEntitySlotsOptions) => {
+          const meta = options.entityMeta ?? {};
+          const uriLetztesSegment = options.entityUri
+            .split('/')
+            .filter(Boolean)
+            .pop();
+          const resolvedEntityId =
+            (typeof options.entityId === 'string' && options.entityId.trim()) ||
+            (typeof meta.entityId === 'string' && meta.entityId.trim()) ||
+            (typeof meta.eventId === 'string' && meta.eventId.trim()) ||
+            (typeof meta.id === 'string' && meta.id.trim()) ||
+            uriLetztesSegment ||
+            undefined;
+          const resolvedEntityTitle =
+            (typeof options.entityTitle === 'string' && options.entityTitle.trim()) ||
+            (typeof meta.entityTitle === 'string' && meta.entityTitle.trim()) ||
+            (typeof meta.title === 'string' && meta.title.trim()) ||
+            undefined;
+          const rawSpaceId =
+            options.spaceId !== undefined
+              ? options.spaceId
+              : typeof meta.spaceId === 'string'
+                ? meta.spaceId
+                : null;
+          const resolvedSpaceObj =
+            rawSpaceId
+              ? session.spaces.find((s) => s.id === rawSpaceId) ?? aktiverSpace
+              : aktiverSpace;
+          const resolvedSpaceId = resolvedSpaceObj?.id ?? null;
+
+          // Kandidaten-Plugins für den Ziel-Scope bestimmen (auch wenn ein Space-Event in /me geöffnet wird)
+          const zielSpacePlugins = (() => {
+            if (!resolvedSpaceObj || (activeScope.type === 'space' && resolvedSpaceObj.id === aktiverSpace?.id)) {
+              return aktiveScopePlugins;
+            }
+            const zielCrumbs = baueSpaceBreadcrumbs(resolvedSpaceObj, session.spaces);
+            const aktivSet = new Set<PluginId>();
+            for (const crumb of zielCrumbs) {
+              for (const pid of session.scopeModules.spaces[crumb.id] ?? []) {
+                aktivSet.add(pid);
+              }
+            }
+            const userSet = new Set(session.scopeModules.user ?? []);
+            return geladenePlugins.filter((k) => {
+              const { scopes } = k.manifest.navigation;
+              if (scopes.includes('global')) return true;
+              if (scopes.includes('space') && aktivSet.has(k.manifest.id)) return true;
+              if (scopes.includes('user') && userSet.has(k.manifest.id)) return true;
+              return false;
+            });
+          })();
+
           const treffer: Array<{
             slotPlugin: SidelinePlugin;
             slotId: string;
             label: string;
             order: number;
           }> = [];
-          for (const kandidat of aktiveScopePlugins) {
+          for (const kandidat of zielSpacePlugins) {
             if (!kandidat.EntitySlot) continue;
             if (!kandidat.manifest.permissions.includes('ui:entity-slot')) continue;
             for (const slot of kandidat.manifest.entitySlots ?? []) {
@@ -501,18 +558,61 @@ export default function App() {
           }
           if (treffer.length === 0) return null;
           treffer.sort((a, b) => a.order - b.order);
+
+          const mergedEntityMeta: Record<string, unknown> = {
+            ...meta,
+            ...(resolvedEntityId && meta.entityId === undefined ? { entityId: resolvedEntityId } : {}),
+            ...(resolvedEntityTitle && meta.title === undefined ? { title: resolvedEntityTitle } : {}),
+            ...(resolvedSpaceId && meta.spaceId === undefined ? { spaceId: resolvedSpaceId } : {}),
+          };
+
           return (
             <div className="space-y-3">
               {treffer.map(({ slotPlugin, slotId, label }) => {
                 const SlotComp = slotPlugin.EntitySlot;
                 if (!SlotComp) return null;
-                const slotBaseUrl =
-                  activeScope.type === 'space' && aktiverSpace
-                    ? `/api/v3/plugins/${encodeURIComponent(slotPlugin.manifest.id)}/spaces/${encodeURIComponent(aktiverSpace.id)}`
-                    : `/api/v3/plugins/${encodeURIComponent(slotPlugin.manifest.id)}/me`;
+                const slotScopes = slotPlugin.manifest.navigation.scopes;
+                const nutzeSlotSpace = Boolean(resolvedSpaceObj && slotScopes.includes('space'));
+                const slotZielSpaceId = nutzeSlotSpace && resolvedSpaceObj ? resolvedSpaceObj.id : null;
+                const slotBaseUrl = nutzeSlotSpace && resolvedSpaceObj
+                  ? `/api/v3/plugins/${encodeURIComponent(slotPlugin.manifest.id)}/spaces/${encodeURIComponent(resolvedSpaceObj.id)}`
+                  : slotScopes.includes('user')
+                    ? `/api/v3/plugins/${encodeURIComponent(slotPlugin.manifest.id)}/me`
+                    : `/api/v3/plugins/${encodeURIComponent(slotPlugin.manifest.id)}/system`;
+                const slotScope: ActiveScope = nutzeSlotSpace && resolvedSpaceObj
+                  ? { type: 'space', id: resolvedSpaceObj.id }
+                  : { type: 'user', id: session.user.uuid };
+                const slotLockInfo =
+                  nutzeSlotSpace && resolvedSpaceObj?.status === 'LOCKED'
+                    ? {
+                        ownerNode: resolvedSpaceObj.lockOwnerNode ?? 'external-node',
+                        expiresAt: resolvedSpaceObj.lockExpiresAt ?? null,
+                      }
+                    : null;
                 const slotCtx: PluginLaufzeitKontext = {
                   ...ctx,
                   pluginId: slotPlugin.manifest.id,
+                  activeScope: slotScope,
+                  space: nutzeSlotSpace ? resolvedSpaceObj : null,
+                  spaceBreadcrumbs: nutzeSlotSpace
+                    ? baueSpaceBreadcrumbs(resolvedSpaceObj, session.spaces)
+                    : [],
+                  effectiveRole: nutzeSlotSpace ? resolvedSpaceObj?.effectiveRole ?? null : null,
+                  isReadOnly: nutzeSlotSpace
+                    ? resolvedSpaceObj?.status === 'ARCHIVED' || resolvedSpaceObj?.status === 'LOCKED'
+                    : false,
+                  lockInfo: slotLockInfo,
+                  userTags: nutzeSlotSpace ? resolvedSpaceObj?.tags ?? [] : [],
+                  navigateToView: (routeSegment) =>
+                    navigiere(
+                      { art: 'app' },
+                      {
+                        bereich: 'modul',
+                        spaceId: slotZielSpaceId,
+                        pluginId: slotPlugin.manifest.id,
+                        subRoute: routeSegment,
+                      }
+                    ),
                   apiBaseUrl: slotBaseUrl,
                   apiFetch: bauePluginApiFetch(slotBaseUrl),
                 };
@@ -525,7 +625,10 @@ export default function App() {
                       slotId={slotId}
                       entityType={options.entityType}
                       entityUri={options.entityUri}
-                      entityMeta={options.entityMeta}
+                      entityId={resolvedEntityId}
+                      entityTitle={resolvedEntityTitle}
+                      spaceId={resolvedSpaceId}
+                      entityMeta={mergedEntityMeta}
                       ctx={slotCtx}
                     />
                   </EntitySlotErrorBoundary>
@@ -547,6 +650,7 @@ export default function App() {
       aktiverSpace,
       spaceBreadcrumbs,
       aktiveScopePlugins,
+      geladenePlugins,
       locale,
       navigiere,
       navigateToUri,

@@ -1148,6 +1148,9 @@ export interface PluginCoreAdminScope {
 export interface RenderEntitySlotsOptions {
   entityType: string;
   entityUri: string;
+  entityId?: string;
+  entityTitle?: string;
+  spaceId?: string | null;
   entityMeta?: Record<string, unknown>;
   placement?: 'tab' | 'card' | 'all';
 }
@@ -1186,6 +1189,9 @@ export interface PluginEntitySlotProps {
   slotId: string;
   entityType: string;
   entityUri: string;
+  entityId?: string;
+  entityTitle?: string;
+  spaceId?: string | null;
   entityMeta?: Record<string, unknown>;
   ctx: PluginLaufzeitKontext;
 }

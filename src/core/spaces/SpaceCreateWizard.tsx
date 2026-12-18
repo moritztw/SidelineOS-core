@@ -98,6 +98,9 @@ export function SpaceCreateWizard({
   const [accentColor, setAccentColor] = useState(AKZENT_PRESETS[0]);
 
   const [templates, setTemplates] = useState<SpaceStarterTemplateDTO[]>([]);
+  const [availablePlugins, setAvailablePlugins] = useState<
+    Array<{ pluginId: PluginId; name: string; section: string }>
+  >([]);
   const [laedtTemplates, setLaedtTemplates] = useState(true);
   const [gewaehltesTemplateId, setGewaehltesTemplateId] = useState<string>('');
   const [gewaehlteModule, setGewaehlteModule] = useState<PluginId[]>([]);
@@ -111,14 +114,25 @@ export function SpaceCreateWizard({
       try {
         const res = await coreApi.holeSpaceStarterTemplates();
         if (!aktiv) return;
-        setTemplates(res.templates);
-        const standard = res.templates[0];
+        const liste = Array.isArray(res.templates) ? res.templates : [];
+        setTemplates(liste);
+        setAvailablePlugins(Array.isArray(res.availablePlugins) ? res.availablePlugins : []);
+        const standard = liste[0];
         if (standard) {
           setGewaehltesTemplateId(standard.id);
-          setGewaehlteModule(standard.recommendedPluginIds);
+          setGewaehlteModule(
+            Array.isArray(standard.recommendedPluginIds)
+              ? standard.recommendedPluginIds
+              : Array.isArray(standard.pluginIds)
+                ? standard.pluginIds
+                : []
+          );
         }
       } catch {
-        if (aktiv) setTemplates([]);
+        if (aktiv) {
+          setTemplates([]);
+          setAvailablePlugins([]);
+        }
       } finally {
         if (aktiv) setLaedtTemplates(false);
       }
@@ -128,16 +142,19 @@ export function SpaceCreateWizard({
     };
   }, []);
 
-  // Alle verfügbaren Space-Funktionen dynamisch aus den Templates deduplizieren
+  // Alle verfügbaren Space-Funktionen dynamisch aus den Templates & availablePlugins deduplizieren
   const alleVerfuegbarenFunktionen = useMemo(() => {
     const map = new Map<PluginId, { pluginId: PluginId; name: string; section: string }>();
+    for (const p of availablePlugins) {
+      if (!map.has(p.pluginId)) map.set(p.pluginId, p);
+    }
     for (const tpl of templates) {
-      for (const p of tpl.plugins) {
+      for (const p of tpl.plugins ?? []) {
         if (!map.has(p.pluginId)) map.set(p.pluginId, p);
       }
     }
     return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, 'de'));
-  }, [templates]);
+  }, [templates, availablePlugins]);
 
   const ausgewaehlterParent = useMemo(
     () => moeglicheParents.find((p) => p.id === parentSpaceId) ?? null,
@@ -158,7 +175,13 @@ export function SpaceCreateWizard({
 
   const handleTemplateWaehlen = (tpl: SpaceStarterTemplateDTO) => {
     setGewaehltesTemplateId(tpl.id);
-    setGewaehlteModule(tpl.recommendedPluginIds);
+    setGewaehlteModule(
+      Array.isArray(tpl.recommendedPluginIds)
+        ? tpl.recommendedPluginIds
+        : Array.isArray(tpl.pluginIds)
+          ? tpl.pluginIds
+          : []
+    );
   };
 
   const toggleModul = (pluginId: PluginId) => {
@@ -509,8 +532,8 @@ export function SpaceCreateWizard({
                         <p className="text-xs leading-relaxed text-sl-muted">{tpl.description}</p>
                       </div>
                       <div className="text-[11px] text-sl-subtle">
-                        {tpl.plugins.length > 0
-                          ? tpl.plugins.map((p) => p.name).join(' · ')
+                        {(tpl.plugins ?? []).length > 0
+                          ? (tpl.plugins ?? []).map((p) => p.name).join(' · ')
                           : 'Ohne voraktivierte Bereiche'}
                       </div>
                     </button>

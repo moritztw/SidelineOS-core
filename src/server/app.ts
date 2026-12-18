@@ -63,6 +63,7 @@ export function erstelleCoreApp(params: {
 
   pluginHost.setzeNotificationBridge(notificationService);
   pluginHost.setzeArchiveInstaller(archiveInstaller);
+  pluginHost.setzeRuntimeLoader(runtimeLoader);
 
   // Globale Wartungsmodus-Middleware: HTTP 503 für reguläre Nutzer, Bypass für Sysadmins & Health
   app.use(maintenanceService.erstelleWartungsMiddleware());

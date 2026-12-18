@@ -35,7 +35,10 @@ function decodeSicher(segment: string): string {
  * - `/login`, `/register`, `/invite/<token>`, `/share/<token>`, `/guest/<pluginId>/<token>[/<subPath>]`
  */
 export function parseBrowserPfad(pathname: string): GeparsterBrowserPfad {
-  const ohneQuery = pathname.split(/[?#]/)[0] ?? '/';
+  const ohneHash = pathname.split('#')[0] ?? '/';
+  const fragezeichenIndex = ohneHash.indexOf('?');
+  const ohneQuery = fragezeichenIndex >= 0 ? ohneHash.slice(0, fragezeichenIndex) : ohneHash;
+  const queryTeil = fragezeichenIndex >= 0 ? ohneHash.slice(fragezeichenIndex + 1) : '';
   const bereinigt = ohneQuery.trim().replace(/\/+$/, '') || '/';
 
   if (bereinigt === '/login') {
@@ -112,13 +115,14 @@ export function parseBrowserPfad(pathname: string): GeparsterBrowserPfad {
   if (spaceModuleMatch?.[1] && spaceModuleMatch[2]) {
     const spaceId = decodeSicher(spaceModuleMatch[1]);
     const pluginId = decodeSicher(spaceModuleMatch[2]).toLowerCase();
-    const subRoute = spaceModuleMatch[3]
+    const basisSubRoute = spaceModuleMatch[3]
       ? spaceModuleMatch[3]
           .split('/')
           .map((s) => decodeSicher(s))
           .filter(Boolean)
           .join('/')
       : '';
+    const subRoute = queryTeil ? `${basisSubRoute}?${queryTeil}` : basisSubRoute;
     if (/^[a-z0-9-]+$/.test(pluginId)) {
       return {
         routeModus: { art: 'app' },
@@ -199,13 +203,14 @@ export function parseBrowserPfad(pathname: string): GeparsterBrowserPfad {
   const modulMatch = bereinigt.match(/^\/modules\/([^/]+)(?:\/(.+))?$/);
   if (modulMatch?.[1]) {
     const pluginId = decodeSicher(modulMatch[1]).toLowerCase();
-    const subRoute = modulMatch[2]
+    const basisSubRoute = modulMatch[2]
       ? modulMatch[2]
           .split('/')
           .map((s) => decodeSicher(s))
           .filter(Boolean)
           .join('/')
       : '';
+    const subRoute = queryTeil ? `${basisSubRoute}?${queryTeil}` : basisSubRoute;
     if (/^[a-z0-9-]+$/.test(pluginId)) {
       return {
         routeModus: { art: 'app' },
@@ -255,12 +260,15 @@ export function baueAppAnsichtPfad(ansicht: AppAnsichtZiel): string {
         ? `/spaces/${encodeURIComponent(ansicht.spaceId)}/modules/${encodeURIComponent(id)}`
         : `/modules/${encodeURIComponent(id)}`;
       if (!ansicht.subRoute) return prefix;
-      const encodedSub = ansicht.subRoute
+      const qIdx = ansicht.subRoute.indexOf('?');
+      const pfadAnteil = qIdx >= 0 ? ansicht.subRoute.slice(0, qIdx) : ansicht.subRoute;
+      const queryAnteil = qIdx >= 0 ? ansicht.subRoute.slice(qIdx) : '';
+      const encodedSub = pfadAnteil
         .split('/')
         .filter(Boolean)
         .map((seg) => encodeURIComponent(seg))
         .join('/');
-      return `${prefix}/${encodedSub}`;
+      return encodedSub ? `${prefix}/${encodedSub}${queryAnteil}` : `${prefix}${queryAnteil}`;
     }
   }
 }

@@ -857,12 +857,23 @@ describe('SDK v3.0 / Core 0.3.0: Migration 004, Unified Spaces, Grants, DSGVO-An
     assert.equal(tplRes.status, 200);
     const tplBody = (await tplRes.json()) as {
       sections: Array<{ section: string; plugins: Array<{ pluginId: string }> }>;
-      templates: Array<{ id: string; pluginIds: string[] }>;
+      templates: Array<{
+        id: string;
+        pluginIds: string[];
+        recommendedPluginIds: string[];
+        plugins: Array<{ pluginId: string; name: string; section: string }>;
+      }>;
     };
     const orgSection = tplBody.sections.find((s) => s.section === 'organisation');
     assert.ok(orgSection?.plugins.some((p) => p.pluginId === 'guest-calendar'));
-    assert.ok(tplBody.templates.some((t) => t.id === 'blank'));
-    assert.ok(tplBody.templates.some((t) => t.id === 'section:organisation'));
+    const blankTpl = tplBody.templates.find((t) => t.id === 'blank');
+    const orgTpl = tplBody.templates.find((t) => t.id === 'section:organisation');
+    assert.ok(blankTpl);
+    assert.deepEqual(blankTpl.recommendedPluginIds, []);
+    assert.deepEqual(blankTpl.plugins, []);
+    assert.ok(orgTpl);
+    assert.ok(orgTpl.recommendedPluginIds.includes('guest-calendar'));
+    assert.ok(orgTpl.plugins.some((p) => p.pluginId === 'guest-calendar' && p.name === 'Kalender'));
 
     // memberListVisibility: 'admins_only' versteckt Mitgliederliste vor normalen MEMBERn (403)
     const closedSpace = await appBundle.repo.erstelleSpace({

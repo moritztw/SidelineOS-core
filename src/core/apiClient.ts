@@ -191,10 +191,12 @@ export interface SystemStatusDTO {
 export interface SpaceStarterTemplateDTO {
   id: string;
   label: string;
+  labelEn?: string;
   description: string;
-  suggestedKinds: SpaceKind[];
-  recommendedPluginIds: PluginId[];
-  plugins: Array<{ pluginId: PluginId; name: string; section: string }>;
+  suggestedKinds?: SpaceKind[];
+  pluginIds?: PluginId[];
+  recommendedPluginIds?: PluginId[];
+  plugins?: Array<{ pluginId: PluginId; name: string; section: string }>;
 }
 
 export interface SpaceMitgliedAnsichtDTO {
@@ -360,7 +362,10 @@ export const coreApi = {
   listeSpaces: () =>
     apiJson<{ spaces: SessionSpaceDTO[]; memberSpaces: MemberSpaceSummary[] }>('/api/v3/spaces'),
   holeSpaceStarterTemplates: () =>
-    apiJson<{ templates: SpaceStarterTemplateDTO[] }>('/api/v3/spaces/starter-templates'),
+    apiJson<{
+      templates: SpaceStarterTemplateDTO[];
+      availablePlugins?: Array<{ pluginId: PluginId; name: string; section: string }>;
+    }>('/api/v3/spaces/starter-templates'),
   erstelleSpace: (body: {
     name: string;
     slug?: string;

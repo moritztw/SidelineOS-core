@@ -36,6 +36,7 @@ import type { StorageBroker } from '../gateway/storageBroker.ts';
 import type { MinimalArchiveInstaller } from '../runtime/archiveInstaller.ts';
 import { hashPasswort } from '../security.ts';
 import type { AnalyticsService } from '../services/analyticsService.ts';
+import type { PluginRuntimeLoader } from './runtimeLoader.ts';
 
 export interface NotificationDispatcherBridge {
   dispatch(params: {
@@ -70,6 +71,7 @@ export class PluginBackendHost {
   private readonly plugins = new Map<PluginId, SidelineBackendPlugin>();
   private notificationBridge?: NotificationDispatcherBridge;
   private archiveInstaller?: MinimalArchiveInstaller;
+  private runtimeLoader?: PluginRuntimeLoader;
   private analyticsService?: AnalyticsService;
 
   constructor(
@@ -87,6 +89,10 @@ export class PluginBackendHost {
 
   setzeArchiveInstaller(installer: MinimalArchiveInstaller): void {
     this.archiveInstaller = installer;
+  }
+
+  setzeRuntimeLoader(loader: PluginRuntimeLoader): void {
+    this.runtimeLoader = loader;
   }
 
   setzeAnalyticsService(service: AnalyticsService): void {
@@ -962,8 +968,30 @@ export class PluginBackendHost {
         setEnabledGlobally: async (pluginId, enabled) => {
           const upd = await this.repo.aktualisierePluginStatus(pluginId, {
             enabledGlobally: enabled,
+            ...(enabled ? { lastError: null } : {}),
           });
-          return Boolean(upd);
+          if (!upd) return false;
+
+          if (enabled) {
+            if (this.runtimeLoader) {
+              try {
+                await this.runtimeLoader.ladeBackendPlugin(pluginId, upd.activeInstallDir);
+              } catch (loadErr) {
+                const msg = loadErr instanceof Error ? loadErr.message : String(loadErr);
+                await this.repo.aktualisierePluginStatus(pluginId, { lastError: msg });
+                throw erstelleStatusFehler(
+                  500,
+                  `Plugin-Backend konnte nicht geladen werden: ${msg}`
+                );
+              }
+            }
+          } else if (this.runtimeLoader) {
+            this.runtimeLoader.entladeBackendPlugin(pluginId);
+          } else {
+            this.entferneBackendPlugin(pluginId);
+          }
+
+          return true;
         },
         setScopeModuleEnabled: (scopeTyp, scopeId, pluginId, enabled) =>
           this.repo.setzeScopeModulAktiv(scopeTyp, scopeId, pluginId, enabled),
