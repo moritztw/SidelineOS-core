@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import type {
+  EntityDisplayMode,
+  EntityHookKontext,
+  EntityLinkConfig,
+  EntityPresetSubjectMode,
   NotificationDispatchErgebnis,
   NotificationPayload,
+  PickableEntityItem,
   PluginBackendKontext,
   PluginCoreAdminScope,
   PluginCoreStorageDriversScope,
@@ -14,8 +19,11 @@ import type {
   PluginSelfServiceStorageScope,
   PluginThemePreset,
   PrivilegiertePluginPermission,
+  ResolvedEntitySummary,
+  ResolveEntityRequestItem,
   SidelineBackendPlugin,
 } from '../../sdk/plugin.ts';
+import { formatSidelineUri, parseSidelineUri } from '../../shared/sidelineUri.ts';
 import type {
   ActiveScope,
   BenutzerKonto,
@@ -36,6 +44,7 @@ import type { StorageBroker } from '../gateway/storageBroker.ts';
 import type { MinimalArchiveInstaller } from '../runtime/archiveInstaller.ts';
 import { hashPasswort } from '../security.ts';
 import type { AnalyticsService } from '../services/analyticsService.ts';
+import type { PluginRuntimeLoader } from './runtimeLoader.ts';
 
 export interface NotificationDispatcherBridge {
   dispatch(params: {
@@ -49,6 +58,28 @@ export interface NotificationDispatcherBridge {
 export const THEME_PRESETS_HOOK_TIMEOUT_MS = 1500;
 export const SEARCH_ENTITIES_HOOK_TIMEOUT_MS = 800;
 export const SEARCH_ENTITIES_MAX_ITEMS_PER_PLUGIN = 10;
+export const ENTITY_HOOK_TIMEOUT_MS = 1500;
+export const ENTITY_PICK_MAX_ITEMS_PER_PLUGIN = 25;
+
+const ERLAUBTE_ENTITY_MODES: readonly EntityDisplayMode[] = ['chip', 'card', 'embed', 'stage'];
+
+function sanitisiereThumbnailUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return undefined;
+  if (trimmed.startsWith('/api/') && !trimmed.startsWith('//')) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
 
 function erstelleStatusFehler(
   status: number,
@@ -70,6 +101,7 @@ export class PluginBackendHost {
   private readonly plugins = new Map<PluginId, SidelineBackendPlugin>();
   private notificationBridge?: NotificationDispatcherBridge;
   private archiveInstaller?: MinimalArchiveInstaller;
+  private runtimeLoader?: PluginRuntimeLoader;
   private analyticsService?: AnalyticsService;
 
   constructor(
@@ -87,6 +119,10 @@ export class PluginBackendHost {
 
   setzeArchiveInstaller(installer: MinimalArchiveInstaller): void {
     this.archiveInstaller = installer;
+  }
+
+  setzeRuntimeLoader(loader: PluginRuntimeLoader): void {
+    this.runtimeLoader = loader;
   }
 
   setzeAnalyticsService(service: AnalyticsService): void {
@@ -387,6 +423,641 @@ export class PluginBackendHost {
     );
 
     return { results, timedOutPlugins };
+  }
+
+  private erstelleEntityHookKontext(params: {
+    plugin: SidelineBackendPlugin;
+    user: BenutzerKonto;
+    activeScope: ActiveScope;
+    space: SpaceKontext | null;
+    effectiveRole: SpaceRolle | null;
+    userTags: string[];
+    memberSpaces: readonly MemberSpaceSummary[];
+  }): EntityHookKontext {
+    const pluginId = params.plugin.manifest.id;
+    const grants = params.plugin.manifest.permissions.includes('grants:manage')
+      ? this.erstelleGrantsScope({
+          pluginId,
+          user: params.user,
+          activeScope: params.activeScope,
+        })
+      : undefined;
+
+    return {
+      pluginId,
+      manifest: params.plugin.manifest,
+      db: this.erstelleDbScope(pluginId),
+      user: params.user,
+      activeScope: params.activeScope,
+      space: params.space,
+      effectiveRole: params.effectiveRole,
+      userTags: [...params.userTags],
+      memberSpaces: params.memberSpaces,
+      ...(grants ? { grants } : {}),
+    };
+  }
+
+  /**
+   * Paralleler Fan-Out für den globalen Entity-Picker (`/api/v3/entities/pick`):
+   * Fragt `listPickableEntities()` (oder als Fallback `searchEntities()`) aller aktiven Plugins
+   * mit hartem Timeout-Guard ab.
+   */
+  async listeWaehlbareEntities(params: {
+    query: string;
+    entityType?: string;
+    requiredDataSchema?: string;
+    limit?: number;
+    user: BenutzerKonto;
+    activeScope: ActiveScope;
+    space: SpaceKontext | null;
+    effectiveRole: SpaceRolle | null;
+    userTags: string[];
+    memberSpaces: readonly MemberSpaceSummary[];
+    pluginIds?: readonly PluginId[];
+    timeoutMs?: number;
+  }): Promise<{
+    items: Array<PickableEntityItem & { pluginName: string }>;
+    timedOutPlugins: PluginId[];
+  }> {
+    const query = params.query.trim().slice(0, 120);
+    const limit = Math.max(1, Math.min(ENTITY_PICK_MAX_ITEMS_PER_PLUGIN, params.limit ?? 20));
+    const effektiverTimeoutMs = Math.max(50, Math.floor(params.timeoutMs ?? ENTITY_HOOK_TIMEOUT_MS));
+    const installierte = await this.repo.listeInstalliertePlugins();
+    const erlaubteIds = params.pluginIds ? new Set(params.pluginIds) : null;
+    const entityTypeFilter = params.entityType?.trim() || undefined;
+    const schemaFilter = params.requiredDataSchema?.trim() || undefined;
+
+    const kandidaten = installierte
+      .filter((p) => p.enabledGlobally && (!erlaubteIds || erlaubteIds.has(p.pluginId)))
+      .filter((p) => {
+        const defs = p.manifest.entities ?? [];
+        if (schemaFilter) {
+          return defs.some((d) => d.dataSchemas?.includes(schemaFilter));
+        }
+        if (entityTypeFilter) {
+          if (defs.length === 0) return true;
+          return defs.some((d) => d.type === entityTypeFilter && d.kind !== 'preset');
+        }
+        return true;
+      })
+      .map((p) => this.plugins.get(p.pluginId))
+      .filter(
+        (p): p is SidelineBackendPlugin =>
+          Boolean(p) &&
+          (typeof p?.listPickableEntities === 'function' ||
+            typeof p?.searchEntities === 'function')
+      );
+
+    const items: Array<PickableEntityItem & { pluginName: string }> = [];
+    const timedOutPlugins: PluginId[] = [];
+
+    await Promise.all(
+      kandidaten.map(async (plugin) => {
+        const pluginId = plugin.manifest.id;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let timedOut = false;
+
+        try {
+          const hookCtx = this.erstelleEntityHookKontext({
+            plugin,
+            user: params.user,
+            activeScope: params.activeScope,
+            space: params.space,
+            effectiveRole: params.effectiveRole,
+            userTags: params.userTags,
+            memberSpaces: params.memberSpaces,
+          });
+
+          const aufruf =
+            typeof plugin.listPickableEntities === 'function'
+              ? Promise.resolve(
+                  plugin.listPickableEntities(
+                    {
+                      query,
+                      ...(entityTypeFilter ? { entityType: entityTypeFilter } : {}),
+                      limit,
+                    },
+                    hookCtx
+                  )
+                )
+              : query.length >= 2 && typeof plugin.searchEntities === 'function'
+                ? Promise.resolve(
+                    plugin.searchEntities(query, {
+                      pluginId,
+                      manifest: plugin.manifest,
+                      db: hookCtx.db,
+                      user: params.user,
+                      activeScope: params.activeScope,
+                      space: params.space,
+                      memberSpaces: params.memberSpaces,
+                      ...(hookCtx.grants ? { grants: hookCtx.grants } : {}),
+                    })
+                  ).then((searchItems) =>
+                    (Array.isArray(searchItems) ? searchItems : [])
+                      .filter((s) => !entityTypeFilter || s.entityType === entityTypeFilter)
+                      .slice(0, limit)
+                      .map((s): PickableEntityItem => ({
+                        uri:
+                          s.entityUri ??
+                          formatSidelineUri({
+                            pluginSlug: pluginId,
+                            entityType: s.entityType,
+                            id: s.id,
+                          }),
+                        pluginId,
+                        entityType: s.entityType,
+                        id: s.id,
+                        kind: 'item',
+                        title: s.title,
+                        ...(s.subtitle ? { subtitle: s.subtitle } : {}),
+                        ...(s.spaceId !== undefined ? { spaceId: s.spaceId } : {}),
+                      }))
+                  )
+                : Promise.resolve<readonly PickableEntityItem[]>([]);
+
+          aufruf.catch(() => {});
+
+          const treffer = await Promise.race([
+            aufruf,
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(() => {
+                timedOut = true;
+                reject(new Error(`listPickableEntities timeout (${effektiverTimeoutMs} ms)`));
+              }, effektiverTimeoutMs);
+              if (
+                typeof timer === 'object' &&
+                'unref' in timer &&
+                typeof timer.unref === 'function'
+              ) {
+                timer.unref();
+              }
+            }),
+          ]);
+
+          if (Array.isArray(treffer)) {
+            for (const raw of treffer.slice(0, limit)) {
+              if (!raw || typeof raw.uri !== 'string' || typeof raw.title !== 'string') continue;
+              const parsed = parseSidelineUri(raw.uri);
+              if (!parsed || parsed.pluginSlug !== pluginId) continue;
+              if (entityTypeFilter && parsed.entityType !== entityTypeFilter) continue;
+              const safeThumb = sanitisiereThumbnailUrl(raw.thumbnailUrl);
+              items.push({
+                uri: raw.uri.trim(),
+                pluginId,
+                pluginName: plugin.manifest.name,
+                entityType: raw.entityType || parsed.entityType,
+                id: raw.id || parsed.id,
+                kind: raw.kind === 'preset' ? 'preset' : 'item',
+                title: raw.title.trim().slice(0, 200),
+                ...(typeof raw.subtitle === 'string' && raw.subtitle.trim()
+                  ? { subtitle: raw.subtitle.trim().slice(0, 280) }
+                  : {}),
+                ...(typeof raw.badge === 'string' && raw.badge.trim()
+                  ? { badge: raw.badge.trim().slice(0, 64) }
+                  : {}),
+                ...(raw.icon ? { icon: raw.icon } : { icon: plugin.manifest.icon }),
+                ...(safeThumb ? { thumbnailUrl: safeThumb } : {}),
+                ...(typeof raw.updatedAt === 'string' ? { updatedAt: raw.updatedAt } : {}),
+                ...(raw.spaceId !== undefined ? { spaceId: raw.spaceId } : {}),
+              });
+            }
+          }
+        } catch (err) {
+          if (timedOut) {
+            timedOutPlugins.push(pluginId);
+          } else {
+            console.warn(
+              `[SidelineOS-Core] listPickableEntities() für Plugin "${pluginId}" fehlgeschlagen:`,
+              err instanceof Error ? err.message : String(err)
+            );
+          }
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      })
+    );
+
+    return { items, timedOutPlugins };
+  }
+
+  /**
+   * Batch-Auflösung beliebiger `sideline://`-URIs (konkrete Entities, dynamische Presets
+   * und synthetische Legacy-HomeWidgets) für Web-UI, Mobile-Clients und Offline-Caches.
+   */
+  async loeseEntitiesAuf(params: {
+    requests: ReadonlyArray<{
+      uri: string;
+      config?: EntityLinkConfig;
+      subjectMode?: EntityPresetSubjectMode;
+      subjectUserUuid?: string | null;
+    }>;
+    user: BenutzerKonto;
+    activeScope: ActiveScope;
+    space: SpaceKontext | null;
+    effectiveRole: SpaceRolle | null;
+    userTags: string[];
+    memberSpaces: readonly MemberSpaceSummary[];
+    activePluginIds?: readonly PluginId[];
+    timeoutMs?: number;
+  }): Promise<{
+    entities: Record<string, ResolvedEntitySummary>;
+    timedOutPlugins: PluginId[];
+  }> {
+    const entities: Record<string, ResolvedEntitySummary> = {};
+    const timedOutPlugins: PluginId[] = [];
+    if (params.requests.length === 0) {
+      return { entities, timedOutPlugins };
+    }
+
+    const effektiverTimeoutMs = Math.max(50, Math.floor(params.timeoutMs ?? ENTITY_HOOK_TIMEOUT_MS));
+    const installierte = await this.repo.listeInstalliertePlugins();
+    const installiertMap = new Map(installierte.map((p) => [p.pluginId, p]));
+    const erlaubteSet = params.activePluginIds ? new Set(params.activePluginIds) : null;
+
+    const gruppen = new Map<PluginId, ResolveEntityRequestItem[]>();
+
+    for (const req of params.requests) {
+      const uri = req.uri.trim();
+      const parsed = parseSidelineUri(uri);
+      if (!parsed) {
+        entities[uri] = {
+          uri,
+          pluginId: 'core',
+          entityType: 'unknown',
+          id: uri,
+          kind: 'item',
+          accessible: false,
+          title: 'Ungültige Referenz',
+          unavailableReason: 'NOT_FOUND',
+        };
+        continue;
+      }
+
+      const inst = installiertMap.get(parsed.pluginSlug);
+      if (
+        !inst ||
+        !inst.enabledGlobally ||
+        (erlaubteSet && !erlaubteSet.has(parsed.pluginSlug))
+      ) {
+        entities[uri] = {
+          uri,
+          pluginId: parsed.pluginSlug,
+          entityType: parsed.entityType,
+          id: parsed.id,
+          kind: parsed.entityType === 'preset' || parsed.entityType === 'widget' ? 'preset' : 'item',
+          accessible: false,
+          title: inst?.manifest.name ?? parsed.pluginSlug,
+          subtitle: 'Modul in diesem Bereich nicht aktiv',
+          unavailableReason: 'PLUGIN_DISABLED',
+        };
+        continue;
+      }
+
+      // Synthetische Legacy-HomeWidgets direkt aus dem Manifest auflösen
+      if (parsed.entityType === 'widget') {
+        const widgetDef = (inst.manifest.widgets ?? []).find((w) => w.id === parsed.id);
+        if (!widgetDef) {
+          entities[uri] = {
+            uri,
+            pluginId: parsed.pluginSlug,
+            entityType: 'widget',
+            id: parsed.id,
+            kind: 'preset',
+            accessible: false,
+            title: inst.manifest.name,
+            unavailableReason: 'NOT_FOUND',
+          };
+        } else {
+          entities[uri] = {
+            uri,
+            pluginId: parsed.pluginSlug,
+            entityType: 'widget',
+            id: parsed.id,
+            kind: 'preset',
+            accessible: true,
+            title: widgetDef.title,
+            ...(widgetDef.description ? { subtitle: widgetDef.description } : {}),
+            badge: inst.manifest.name,
+            icon: inst.manifest.icon,
+            ...(widgetDef.routeSegment ? { routeSegment: widgetDef.routeSegment } : {}),
+            supportedModes: ['card'],
+          };
+        }
+        continue;
+      }
+
+      const list = gruppen.get(parsed.pluginSlug) ?? [];
+      list.push({
+        uri,
+        entityType: parsed.entityType,
+        id: parsed.id,
+        ...(req.config ? { config: req.config } : {}),
+        ...(req.subjectMode ? { subjectMode: req.subjectMode } : {}),
+        ...(req.subjectUserUuid !== undefined ? { subjectUserUuid: req.subjectUserUuid } : {}),
+      });
+      gruppen.set(parsed.pluginSlug, list);
+    }
+
+    const bauePresetManifestFallback = (
+      inst: { manifest: SidelineBackendPlugin['manifest'] },
+      req: ResolveEntityRequestItem
+    ): ResolvedEntitySummary | null => {
+      if (req.entityType !== 'preset') return null;
+      const def = (inst.manifest.entities ?? []).find(
+        (e) => e.kind === 'preset' && (e.presetId === req.id || e.type === req.id)
+      );
+      if (!def) return null;
+      return {
+        uri: req.uri,
+        pluginId: inst.manifest.id,
+        entityType: 'preset',
+        id: req.id,
+        kind: 'preset',
+        accessible: true,
+        title: def.label,
+        ...(def.description ? { subtitle: def.description } : {}),
+        badge: inst.manifest.name,
+        icon: def.icon ?? inst.manifest.icon,
+        supportedModes: def.modes ?? ['card'],
+      };
+    };
+
+    await Promise.all(
+      Array.from(gruppen.entries()).map(async ([pluginId, reqList]) => {
+        const inst = installiertMap.get(pluginId)!;
+        const plugin = this.plugins.get(pluginId);
+
+        if (!plugin || typeof plugin.resolveEntities !== 'function') {
+          for (const req of reqList) {
+            const presetFallback = bauePresetManifestFallback(inst, req);
+            entities[req.uri] = presetFallback ?? {
+              uri: req.uri,
+              pluginId,
+              entityType: req.entityType,
+              id: req.id,
+              kind: req.entityType === 'preset' ? 'preset' : 'item',
+              accessible: true,
+              title: `${inst.manifest.name} · ${req.entityType}`,
+              badge: inst.manifest.name,
+              icon: inst.manifest.icon,
+              supportedModes: ['chip', 'card'],
+            };
+          }
+          return;
+        }
+
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let timedOut = false;
+
+        try {
+          const hookCtx = this.erstelleEntityHookKontext({
+            plugin,
+            user: params.user,
+            activeScope: params.activeScope,
+            space: params.space,
+            effectiveRole: params.effectiveRole,
+            userTags: params.userTags,
+            memberSpaces: params.memberSpaces,
+          });
+
+          const aufruf = Promise.resolve(
+            plugin.resolveEntities({ requests: reqList }, hookCtx)
+          );
+          aufruf.catch(() => {});
+
+          const resolvedList = await Promise.race([
+            aufruf,
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(() => {
+                timedOut = true;
+                reject(new Error(`resolveEntities timeout (${effektiverTimeoutMs} ms)`));
+              }, effektiverTimeoutMs);
+              if (
+                typeof timer === 'object' &&
+                'unref' in timer &&
+                typeof timer.unref === 'function'
+              ) {
+                timer.unref();
+              }
+            }),
+          ]);
+
+          const ergebnisMap = new Map<string, ResolvedEntitySummary>();
+          if (Array.isArray(resolvedList)) {
+            for (const item of resolvedList) {
+              if (!item || typeof item.uri !== 'string') continue;
+              const safeThumb = sanitisiereThumbnailUrl(item.thumbnailUrl);
+              const safeModes = Array.isArray(item.supportedModes)
+                ? (item.supportedModes as unknown[]).filter((m): m is EntityDisplayMode =>
+                    ERLAUBTE_ENTITY_MODES.includes(m as EntityDisplayMode)
+                  )
+                : undefined;
+              const safeSummaryFields = Array.isArray(item.summaryFields)
+                ? (item.summaryFields as unknown[])
+                    .filter(
+                      (f): f is { label: string; value: string } =>
+                        Boolean(f) &&
+                        typeof f === 'object' &&
+                        typeof (f as { label?: unknown }).label === 'string' &&
+                        typeof (f as { value?: unknown }).value === 'string'
+                    )
+                    .slice(0, 6)
+                    .map((f: { label: string; value: string }) => ({
+                      label: f.label.trim().slice(0, 64),
+                      value: f.value.trim().slice(0, 120),
+                    }))
+                : undefined;
+
+              ergebnisMap.set(item.uri.trim(), {
+                uri: item.uri.trim(),
+                pluginId,
+                entityType: item.entityType || 'item',
+                id: item.id || '',
+                kind: item.kind === 'preset' ? 'preset' : 'item',
+                accessible: Boolean(item.accessible),
+                title:
+                  typeof item.title === 'string' && item.title.trim()
+                    ? item.title.trim().slice(0, 200)
+                    : inst.manifest.name,
+                ...(typeof item.subtitle === 'string' && item.subtitle.trim()
+                  ? { subtitle: item.subtitle.trim().slice(0, 280) }
+                  : {}),
+                ...(typeof item.badge === 'string' && item.badge.trim()
+                  ? { badge: item.badge.trim().slice(0, 64) }
+                  : {}),
+                ...(item.icon ? { icon: item.icon } : { icon: inst.manifest.icon }),
+                ...(typeof item.accentColor === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(item.accentColor.trim())
+                  ? { accentColor: item.accentColor.trim() }
+                  : {}),
+                ...(safeThumb ? { thumbnailUrl: safeThumb } : {}),
+                ...(safeSummaryFields && safeSummaryFields.length > 0
+                  ? { summaryFields: safeSummaryFields }
+                  : {}),
+                ...(typeof item.routeSegment === 'string' && item.routeSegment.trim()
+                  ? { routeSegment: item.routeSegment.trim().slice(0, 300) }
+                  : {}),
+                ...(safeModes && safeModes.length > 0 ? { supportedModes: safeModes } : {}),
+                ...(typeof item.updatedAt === 'string' ? { updatedAt: item.updatedAt } : {}),
+                ...(item.unavailableReason ? { unavailableReason: item.unavailableReason } : {}),
+              });
+            }
+          }
+
+          for (const req of reqList) {
+            const gefunden = ergebnisMap.get(req.uri);
+            if (gefunden) {
+              entities[req.uri] = gefunden;
+            } else {
+              const presetFallback = bauePresetManifestFallback(inst, req);
+              entities[req.uri] = presetFallback ?? {
+                uri: req.uri,
+                pluginId,
+                entityType: req.entityType,
+                id: req.id,
+                kind: req.entityType === 'preset' ? 'preset' : 'item',
+                accessible: false,
+                title: 'Inhalt nicht gefunden',
+                unavailableReason: 'NOT_FOUND',
+              };
+            }
+          }
+        } catch (err) {
+          if (timedOut) {
+            timedOutPlugins.push(pluginId);
+          } else {
+            console.warn(
+              `[SidelineOS-Core] resolveEntities() für Plugin "${pluginId}" fehlgeschlagen:`,
+              err instanceof Error ? err.message : String(err)
+            );
+          }
+          for (const req of reqList) {
+            entities[req.uri] = {
+              uri: req.uri,
+              pluginId,
+              entityType: req.entityType,
+              id: req.id,
+              kind: req.entityType === 'preset' ? 'preset' : 'item',
+              accessible: false,
+              title: inst.manifest.name,
+              subtitle: timedOut ? 'Zeitüberschreitung beim Laden' : 'Derzeit nicht erreichbar',
+              unavailableReason: timedOut ? 'TIMEOUT' : 'NOT_FOUND',
+            };
+          }
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      })
+    );
+
+    return { entities, timedOutPlugins };
+  }
+
+  /**
+   * Generischer Daten-Export (`exportEntityData`) für Analyse-/Stats-Plugins über typisierte `dataSchemas`.
+   */
+  async exportiereEntityDaten(params: {
+    uri: string;
+    schema: string;
+    user: BenutzerKonto;
+    activeScope: ActiveScope;
+    space: SpaceKontext | null;
+    effectiveRole: SpaceRolle | null;
+    userTags: string[];
+    memberSpaces: readonly MemberSpaceSummary[];
+    activePluginIds?: readonly PluginId[];
+    timeoutMs?: number;
+  }): Promise<{ uri: string; schema: string; pluginId: PluginId; data: unknown }> {
+    const uri = params.uri.trim();
+    const schema = params.schema.trim();
+    const parsed = parseSidelineUri(uri);
+    if (!parsed) {
+      throw erstelleStatusFehler(400, 'Ungültige Entity-URI.');
+    }
+    if (!schema || schema.length > 120) {
+      throw erstelleStatusFehler(400, 'Ungültige dataSchema-Angabe.');
+    }
+
+    const inst = await this.repo.findePlugin(parsed.pluginSlug);
+    if (
+      !inst ||
+      !inst.enabledGlobally ||
+      (params.activePluginIds && !params.activePluginIds.includes(parsed.pluginSlug))
+    ) {
+      throw erstelleStatusFehler(404, 'Ziel-Modul ist in diesem Bereich nicht aktiv.');
+    }
+
+    if (!inst.manifest.permissions.includes('entities:data-export')) {
+      throw erstelleStatusFehler(
+        403,
+        'Ziel-Modul deklariert keine Berechtigung "entities:data-export".'
+      );
+    }
+
+    const passendeDef = (inst.manifest.entities ?? []).find((e) => {
+      const matchType =
+        parsed.entityType === 'preset'
+          ? e.kind === 'preset' && (e.presetId === parsed.id || e.type === parsed.id)
+          : e.type === parsed.entityType;
+      return matchType && Boolean(e.dataSchemas?.includes(schema));
+    });
+    if (!passendeDef) {
+      throw erstelleStatusFehler(
+        400,
+        `Schema "${schema}" wird für diesen Entitätstyp nicht unterstützt.`
+      );
+    }
+
+    const plugin = this.plugins.get(parsed.pluginSlug);
+    if (!plugin || typeof plugin.exportEntityData !== 'function') {
+      throw erstelleStatusFehler(501, 'Ziel-Modul stellt keinen Daten-Export bereit.');
+    }
+
+    const effektiverTimeoutMs = Math.max(50, Math.floor(params.timeoutMs ?? ENTITY_HOOK_TIMEOUT_MS));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const hookCtx = this.erstelleEntityHookKontext({
+        plugin,
+        user: params.user,
+        activeScope: params.activeScope,
+        space: params.space,
+        effectiveRole: params.effectiveRole,
+        userTags: params.userTags,
+        memberSpaces: params.memberSpaces,
+      });
+
+      const aufruf = Promise.resolve(
+        plugin.exportEntityData(
+          {
+            uri,
+            entityType: parsed.entityType,
+            id: parsed.id,
+            schema,
+          },
+          hookCtx
+        )
+      );
+      aufruf.catch(() => {});
+
+      const data = await Promise.race([
+        aufruf,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(erstelleStatusFehler(504, `Daten-Export überschritt ${effektiverTimeoutMs} ms.`));
+          }, effektiverTimeoutMs);
+          if (
+            typeof timer === 'object' &&
+            'unref' in timer &&
+            typeof timer.unref === 'function'
+          ) {
+            timer.unref();
+          }
+        }),
+      ]);
+
+      return { uri, schema, pluginId: parsed.pluginSlug, data };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   erstelleKontext(params: {
@@ -962,8 +1633,30 @@ export class PluginBackendHost {
         setEnabledGlobally: async (pluginId, enabled) => {
           const upd = await this.repo.aktualisierePluginStatus(pluginId, {
             enabledGlobally: enabled,
+            ...(enabled ? { lastError: null } : {}),
           });
-          return Boolean(upd);
+          if (!upd) return false;
+
+          if (enabled) {
+            if (this.runtimeLoader) {
+              try {
+                await this.runtimeLoader.ladeBackendPlugin(pluginId, upd.activeInstallDir);
+              } catch (loadErr) {
+                const msg = loadErr instanceof Error ? loadErr.message : String(loadErr);
+                await this.repo.aktualisierePluginStatus(pluginId, { lastError: msg });
+                throw erstelleStatusFehler(
+                  500,
+                  `Plugin-Backend konnte nicht geladen werden: ${msg}`
+                );
+              }
+            }
+          } else if (this.runtimeLoader) {
+            this.runtimeLoader.entladeBackendPlugin(pluginId);
+          } else {
+            this.entferneBackendPlugin(pluginId);
+          }
+
+          return true;
         },
         setScopeModuleEnabled: (scopeTyp, scopeId, pluginId, enabled) =>
           this.repo.setzeScopeModulAktiv(scopeTyp, scopeId, pluginId, enabled),

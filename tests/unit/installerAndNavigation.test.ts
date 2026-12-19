@@ -236,7 +236,9 @@ describe('MinimalArchiveInstaller (SDK 3.0), Notification-Channels & Space-Navig
       '/spaces/sp-herren-1/settings',
       '/spaces/sp-herren-1/settings/modules',
       '/spaces/sp-herren-1/modules/video-analyse/playlists',
+      '/spaces/sp-herren-1/modules/video-analyse/upload?eventUri=sideline%3A%2F%2Fcalendar%2Fevent%2Fevt-1',
       '/modules/video-analyse/playlists',
+      '/modules/video-analyse/upload?eventId=evt-1',
       '/settings/account',
       '/settings/account/security',
       '/admin/system',
@@ -360,5 +362,143 @@ describe('MinimalArchiveInstaller (SDK 3.0), Notification-Channels & Space-Navig
       ermittleEffektivenSidebarZustand({ pluginId: null, pluginDefaultCollapsed: false, storage }),
       true
     );
+  });
+
+  it('lädt und entlädt Backend-Plugins live bei coreAdmin.plugins.setEnabledGlobally nach Erstinstallation', async () => {
+    const sysadmin = await appBundle.repo.erstelleBenutzer(
+      {
+        benutzername: 'dev_tools_admin',
+        vollerName: 'Dev Tools Admin',
+        email: 'dev-tools-admin@test.de',
+        istSysadmin: true,
+      },
+      hashPasswort('Geheim1234!')
+    );
+
+    const targetManifest = {
+      id: 'fresh-attendance',
+      name: 'Fresh Attendance',
+      kurzbeschreibung: 'Erstinstallation Test',
+      version: '1.0.0',
+      sdkVersion: SIDELINE_SDK_VERSION,
+      minCoreVersion: '0.3.0',
+      catalogCategory: 'organisation',
+      icon: 'clipboard-check',
+      permissions: ['db:plugin-schema'],
+      navigation: {
+        surface: 'app',
+        scopes: ['user', 'space'],
+        section: 'organisation',
+      },
+    };
+
+    const serverJs = `
+      export const backendPlugin = {
+        manifest: ${JSON.stringify(targetManifest)},
+        async handleRequest(req) {
+          return { status: 200, body: { ok: true, path: req.path } };
+        }
+      };
+    `;
+
+    const archive = erstelleTarGz([
+      { pfad: 'plugin.json', inhalt: JSON.stringify(targetManifest) },
+      { pfad: 'dist/server.js', inhalt: serverJs },
+    ]);
+
+    let installResult: { pluginId: string; version: string } | null = null;
+    const installerPlugin = definiereBackendPlugin({
+      manifest: {
+        id: 'dev-git-tools-test',
+        name: 'Dev Git Tools Test',
+        kurzbeschreibung: 'Testet coreAdmin.plugins.setEnabledGlobally',
+        version: '1.0.0',
+        sdkVersion: SIDELINE_SDK_VERSION,
+        minCoreVersion: '0.3.0',
+        catalogCategory: 'dev',
+        icon: 'git-branch',
+        permissions: ['core:plugins-manage'],
+        navigation: { surface: 'system', scopes: ['global'] },
+      },
+      async handleRequest(req, ctx) {
+        if (req.path === '/install-and-enable') {
+          installResult = await ctx.coreAdmin!.plugins!.installArchiveBuffer(archive, 'git:test');
+          const ok = await ctx.coreAdmin!.plugins!.setEnabledGlobally('fresh-attendance', true);
+          return { status: 200, body: { ok, installResult } };
+        }
+        if (req.path === '/disable') {
+          const ok = await ctx.coreAdmin!.plugins!.setEnabledGlobally('fresh-attendance', false);
+          return { status: 200, body: { ok } };
+        }
+        return { status: 404, body: { fehler: 'unknown' } };
+      },
+    });
+
+    await appBundle.repo.speichereInstalliertesPlugin({
+      manifest: installerPlugin.manifest,
+      enabledGlobally: true,
+      approvedCapabilities: ['core:plugins-manage'],
+    });
+    await appBundle.pluginHost.registriereBackendPlugin(installerPlugin, ['core:plugins-manage']);
+
+    const installerCtx = appBundle.pluginHost.erstelleKontext({
+      plugin: installerPlugin,
+      approvedCapabilities: ['core:plugins-manage'],
+      user: sysadmin,
+      activeScope: { type: 'user', id: sysadmin.uuid },
+      space: null,
+      effectiveRole: null,
+    });
+
+    // Erstinstallation + sofortiges Aktivieren über coreAdmin.plugins
+    const enableRes = await installerPlugin.handleRequest!(
+      {
+        scope: 'user',
+        method: 'POST',
+        path: '/install-and-enable',
+        params: {},
+        query: {},
+        body: {},
+      },
+      installerCtx
+    );
+    assert.equal(enableRes.status, 200);
+    assert.equal(
+      (enableRes.body as { installResult?: { pluginId: string } })?.installResult?.pluginId,
+      'fresh-attendance'
+    );
+
+    // Backend-Handler muss sofort geladen sein (kein HTTP 501!)
+    const geladen = appBundle.pluginHost.holePlugin('fresh-attendance');
+    assert.ok(geladen?.handleRequest);
+    const targetCtx = appBundle.pluginHost.erstelleKontext({
+      plugin: geladen,
+      approvedCapabilities: [],
+      user: sysadmin,
+      activeScope: { type: 'user', id: sysadmin.uuid },
+      space: null,
+      effectiveRole: null,
+    });
+    const pingRes = await geladen.handleRequest(
+      { scope: 'user', method: 'GET', path: '/ping', params: {}, query: {}, body: {} },
+      targetCtx
+    );
+    assert.equal(pingRes.status, 200);
+    assert.deepEqual(pingRes.body, { ok: true, path: '/ping' });
+
+    // Deaktivieren über coreAdmin.plugins entlädt das Backend wieder sofort
+    const disableRes = await installerPlugin.handleRequest!(
+      {
+        scope: 'user',
+        method: 'POST',
+        path: '/disable',
+        params: {},
+        query: {},
+        body: {},
+      },
+      installerCtx
+    );
+    assert.equal(disableRes.status, 200);
+    assert.equal(appBundle.pluginHost.holePlugin('fresh-attendance'), undefined);
   });
 });

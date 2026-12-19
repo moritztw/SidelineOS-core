@@ -6,6 +6,7 @@ import { StorageBroker } from './gateway/storageBroker.ts';
 import { PluginBackendHost } from './plugins/backendHost.ts';
 import { PluginRuntimeLoader } from './plugins/runtimeLoader.ts';
 import { erstelleAuthRouter } from './routes/auth.ts';
+import { erstelleEntitiesRouter } from './routes/entities.ts';
 import { erstelleNotificationsRouter } from './routes/notifications.ts';
 import { erstellePluginGatewayRouter } from './routes/pluginGateway.ts';
 import { erstellePluginRuntimeRouter } from './routes/pluginRuntime.ts';
@@ -63,6 +64,7 @@ export function erstelleCoreApp(params: {
 
   pluginHost.setzeNotificationBridge(notificationService);
   pluginHost.setzeArchiveInstaller(archiveInstaller);
+  pluginHost.setzeRuntimeLoader(runtimeLoader);
 
   // Globale Wartungsmodus-Middleware: HTTP 503 für reguläre Nutzer, Bypass für Sysadmins & Health
   app.use(maintenanceService.erstelleWartungsMiddleware());
@@ -83,6 +85,7 @@ export function erstelleCoreApp(params: {
   app.use('/api/v3/auth', erstelleAuthRouter(repo, config, storageBroker, pluginHost));
   app.use('/api/v3/spaces', erstelleSpacesRouter(repo, config, storageBroker));
   app.use('/api/v3/search', erstelleSearchRouter({ repo, config, pluginHost }));
+  app.use('/api/v3/entities', erstelleEntitiesRouter({ repo, config, pluginHost }));
   app.use('/api/v3/notifications', erstelleNotificationsRouter(repo, config));
   app.use(
     '/api/v3/admin/system',

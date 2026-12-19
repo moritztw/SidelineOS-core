@@ -126,6 +126,15 @@ export function erstelleSpacesRouter(
         })
       );
 
+      const allePluginSummaries = verfuegbare.map((p) => ({
+        pluginId: p.pluginId,
+        name: p.manifest.name,
+        kurzbeschreibung: p.manifest.kurzbeschreibung,
+        icon: p.manifest.icon,
+        section: p.manifest.navigation.section ?? 'tools',
+        catalogCategory: p.manifest.catalogCategory,
+      }));
+
       const templates = [
         {
           id: 'blank',
@@ -133,14 +142,25 @@ export function erstelleSpacesRouter(
           labelEn: 'Blank Space',
           description: 'Startet ohne voraktivierte Module.',
           pluginIds: [] as string[],
+          recommendedPluginIds: [] as string[],
+          plugins: [] as Array<{ pluginId: string; name: string; section: string }>,
         },
-        ...sections.map((sec) => ({
-          id: `section:${sec.section}`,
-          label: sec.label,
-          labelEn: sec.labelEn,
-          description: `Aktiviert alle installierten Module der Sektion "${sec.label}".`,
-          pluginIds: sec.plugins.map((p) => p.pluginId),
-        })),
+        ...sections.map((sec) => {
+          const ids = sec.plugins.map((p) => p.pluginId);
+          return {
+            id: `section:${sec.section}`,
+            label: sec.label,
+            labelEn: sec.labelEn,
+            description: `Aktiviert alle installierten Module der Sektion "${sec.label}".`,
+            pluginIds: ids,
+            recommendedPluginIds: ids,
+            plugins: sec.plugins.map((p) => ({
+              pluginId: p.pluginId,
+              name: p.name,
+              section: p.section,
+            })),
+          };
+        }),
         ...(verfuegbare.length > 0
           ? [
               {
@@ -149,19 +169,18 @@ export function erstelleSpacesRouter(
                 labelEn: 'All Available Space Modules',
                 description: 'Aktiviert alle aktuell installierten Space-Fachmodule.',
                 pluginIds: verfuegbare.map((p) => p.pluginId),
+                recommendedPluginIds: verfuegbare.map((p) => p.pluginId),
+                plugins: allePluginSummaries.map((p) => ({
+                  pluginId: p.pluginId,
+                  name: p.name,
+                  section: p.section,
+                })),
               },
             ]
           : []),
       ];
 
-      res.json({ sections, templates, availablePlugins: verfuegbare.map((p) => ({
-        pluginId: p.pluginId,
-        name: p.manifest.name,
-        kurzbeschreibung: p.manifest.kurzbeschreibung,
-        icon: p.manifest.icon,
-        section: p.manifest.navigation.section ?? 'tools',
-        catalogCategory: p.manifest.catalogCategory,
-      })) });
+      res.json({ sections, templates, availablePlugins: allePluginSummaries });
     } catch (err) {
       next(err);
     }

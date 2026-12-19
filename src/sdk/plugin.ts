@@ -42,6 +42,7 @@ export {
   STANDARD_THEME_STYLE_CONFIG,
 } from '../shared/theme.ts';
 export {
+  baueHomeSourceUri,
   formatSidelineUri,
   loeseSidelineUriAuf,
   parseSidelineUri,
@@ -190,6 +191,8 @@ export type StandardPluginPermission =
   | 'ui:home-widget'
   | 'ui:profile-tab'
   | 'ui:entity-slot'
+  | 'ui:entity-embed'
+  | 'entities:data-export'
   | 'ui:account-panel'
   | 'ui:space-panel'
   | 'ui:system-panel';
@@ -340,7 +343,10 @@ export interface PluginProfileTabDef {
   requiresPublicProfile?: boolean;
 }
 
-/** Generischer Entity-Slot (`ui:entity-slot`) zur Einbettung in Detail-Ansichten anderer Plugins. */
+/** Explizite Ziel-Regionen für Funktions-Slots (`ui:entity-slot`, Säule 2). */
+export type PluginEntitySlotRegion = 'badge' | 'header-action' | 'sidebar' | 'panel' | 'tab';
+
+/** Generischer Funktions-Slot (`ui:entity-slot`, Säule 2) für Verhaltens-Erweiterungen an fremden Entities. */
 export interface PluginEntitySlotDef {
   id: string;
   /** Ziel-Entitätstyp, z. B. 'event', 'space', 'video', 'playbook'. */
@@ -348,7 +354,145 @@ export interface PluginEntitySlotDef {
   label: string;
   labelEn?: string;
   order?: number;
+  /** Legacy-Placement ('tab' | 'card'); wird automatisch auf `region` abgebildet. */
   placement?: 'tab' | 'card';
+  /** Explizite Ziel-Region ('badge' | 'header-action' | 'sidebar' | 'panel' | 'tab'). */
+  region?: PluginEntitySlotRegion;
+}
+
+/** Darstellungsmodi für eingebettete Entities (`EntityEmbed`, Säule 1). */
+export type EntityDisplayMode = 'chip' | 'card' | 'embed' | 'stage';
+
+/** Unterscheidung zwischen konkretem Objekt ('item') und dynamischem Preset ('preset'). */
+export type EntityKind = 'item' | 'preset';
+
+/** Art einer zentral gespeicherten Entity-Verknüpfung (`core.entity_links`). */
+export type EntityLinkRelation = 'attachment' | 'pin' | 'embed' | 'reference';
+
+/**
+ * Eindeutiger Bezugskontext für dynamische Presets (z. B. "Zuletzt angesehenes Play"):
+ * - 'viewer':      Jeweiliger Betrachter persönlich (DSGVO-Standard für Lese-Historien)
+ * - 'space':       Gesamter Space (z. B. neuestes Team-Video im Space)
+ * - 'pin_creator': Person, die den Pin erstellt hat (`created_by`)
+ * - 'member':      Explizit ausgewählte Person im Space (`subjectUserUuid`)
+ */
+export type EntityPresetSubjectMode = 'viewer' | 'space' | 'pin_creator' | 'member';
+
+export interface EntityQuickCreateDef {
+  label: string;
+  labelEn?: string;
+  routeSegment: string;
+}
+
+/**
+ * Deklaration eines Entity-Typs oder dynamischen Presets im Manifest (`manifest.entities`, Säule 1).
+ * Ermöglicht universelles Auswählen (`openEntityPicker`), Einbetten (`renderEntity`),
+ * Anheften in Mein Bereich / Space-Hub sowie optionale Dataset-Exporte (`dataSchemas`).
+ */
+export interface PluginEntityDef {
+  /** Entitätstyp, z. B. 'play', 'playbook', 'reel', 'clip', 'event' oder 'preset'. */
+  type: string;
+  /** Bei `kind === 'preset'`: eindeutige Preset-ID (URI: `sideline://<plugin>/preset/<presetId>`). */
+  presetId?: string;
+  /** 'item' (konkretes Objekt, Standard) oder 'preset' (dynamische Live-Ansicht). */
+  kind?: EntityKind;
+  label: string;
+  labelEn?: string;
+  pluralLabel?: string;
+  pluralLabelEn?: string;
+  description?: string;
+  icon?: PluginIconName;
+  /** Unterstützte Darstellungs-Stufen für `EntityEmbed` (Standard: ['chip', 'card']). */
+  modes?: EntityDisplayMode[];
+  /** Scopes, in denen diese Entity/Preset verfügbar ist (Standard: ['user', 'space']). */
+  scopes?: ScopeTyp[];
+  /** Im globalen Core-Entity-Picker auswählbar (Standard: true). */
+  pickerEnabled?: boolean;
+  /** Auf Mein Bereich / Space-Hub anpinnbar (Standard: true). */
+  pinnableToHome?: boolean;
+  /** Bei Presets: automatischer Erst-Vorschlag, solange noch keine manuelle Anpassung erfolgte. */
+  defaultPinned?: boolean;
+  /** Standard-Kartenbreite auf Startseite ('half' | 'full'). */
+  defaultSpan?: 'half' | 'full';
+  /** Bei Presets: zulässige Bezugskontexte (z. B. `['viewer']` bei privaten Lese-Historien). */
+  allowedSubjectModes?: EntityPresetSubjectMode[];
+  /** Bei Presets: voreingestellter Bezugskontext. */
+  defaultSubjectMode?: EntityPresetSubjectMode;
+  /** Optionaler Schnell-Erstellen-Shortcut im Picker (z. B. "Neues Video hochladen"). */
+  quickCreate?: EntityQuickCreateDef;
+  /** Perspektivisch für SidelineOS-rooms: unterstützt synchronisierten Live-State auf der 1+3-Bühne. */
+  supportsLiveSync?: boolean;
+  /** Optionale typisierte Daten-Schemas (z. B. `['sideline.play-dataset.v1']`) für Stats/Export. */
+  dataSchemas?: string[];
+}
+
+export interface EntityLinkConfig {
+  subjectMode?: EntityPresetSubjectMode;
+  subjectUserUuid?: string | null;
+  subjectUserLabel?: string | null;
+  span?: 'half' | 'full';
+  titleOverride?: string | null;
+  [key: string]: unknown;
+}
+
+export interface EntityLinkRecord {
+  id: string;
+  scopeType: ScopeTyp;
+  scopeId: string;
+  sourceUri: string;
+  targetUri: string;
+  relation: EntityLinkRelation;
+  displayMode: EntityDisplayMode;
+  sortOrder: number;
+  config: EntityLinkConfig;
+  originInstance?: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Strukturierte, Mobile- & Offline-fähige Metadaten einer aufgelösten Entity. */
+export interface ResolvedEntitySummary {
+  uri: string;
+  pluginId: PluginId;
+  entityType: string;
+  id: string;
+  kind: EntityKind;
+  accessible: boolean;
+  title: string;
+  subtitle?: string;
+  badge?: string;
+  icon?: PluginIconName;
+  accentColor?: string;
+  thumbnailUrl?: string;
+  summaryFields?: Array<{ label: string; value: string }>;
+  routeSegment?: string;
+  supportedModes?: EntityDisplayMode[];
+  updatedAt?: string;
+  unavailableReason?: 'NOT_FOUND' | 'FORBIDDEN' | 'PLUGIN_DISABLED' | 'TIMEOUT';
+}
+
+export interface PickableEntityItem {
+  uri: string;
+  pluginId: PluginId;
+  entityType: string;
+  id: string;
+  kind: EntityKind;
+  title: string;
+  subtitle?: string;
+  badge?: string;
+  icon?: PluginIconName;
+  thumbnailUrl?: string;
+  updatedAt?: string;
+  spaceId?: string | null;
+}
+
+/** Optionale Live-Synchronisations-Brücke für `mode: 'stage'` (z. B. SidelineOS-rooms). */
+export interface EntityLiveSessionBridge<TState = Record<string, unknown>> {
+  sessionId: string;
+  role: 'presenter' | 'spectator';
+  state: TState;
+  onStateChange?: (patch: Partial<TState>) => void;
 }
 
 /** Generisches Ziel-Routing für `sideline://<pluginSlug>/<entityType>/<id>`. */
@@ -400,6 +544,7 @@ export interface PluginManifest {
   widgets?: PluginHomeWidgetDef[];
   profileTabs?: PluginProfileTabDef[];
   entitySlots?: PluginEntitySlotDef[];
+  entities?: PluginEntityDef[];
   entityRoutes?: PluginEntityRouteDef[];
   publicRoutes?: PluginPublicRouteDef[];
   guestRoute?: PluginGuestRouteDef;
@@ -1148,8 +1293,63 @@ export interface PluginCoreAdminScope {
 export interface RenderEntitySlotsOptions {
   entityType: string;
   entityUri: string;
+  entityId?: string;
+  entityTitle?: string;
+  spaceId?: string | null;
   entityMeta?: Record<string, unknown>;
+  /** Legacy-Filter ('tab' | 'card' | 'all'). */
   placement?: 'tab' | 'card' | 'all';
+  /** Expliziter Regions-Filter ('badge' | 'header-action' | 'sidebar' | 'panel' | 'tab' | 'all'). */
+  region?: PluginEntitySlotRegion | 'all';
+}
+
+export interface EntityPickerSelection {
+  uri: string;
+  kind: EntityKind;
+  pluginId: PluginId;
+  entityType: string;
+  id: string;
+  title: string;
+  displayMode: EntityDisplayMode;
+  config?: EntityLinkConfig;
+}
+
+export interface OpenEntityPickerOptions {
+  /** Welche Entity-Arten im Picker angeboten werden (Standard: ['item']). */
+  allowedKinds?: EntityKind[];
+  /** Optionale Eingrenzung auf bestimmte Entity-Typen (z. B. ['play', 'clip', 'reel']). */
+  allowedTypes?: string[];
+  /** Optionaler Filter auf Entities mit bestimmten Daten-Schemas (z. B. ['sideline.play-dataset.v1']). */
+  requiredDataSchema?: string;
+  /** Standard-Darstellungsmodus für ausgewählte Einträge. */
+  defaultDisplayMode?: EntityDisplayMode;
+  /** Optionaler Ziel-Space (überschreibt aktiven Scope, z. B. bei Space-Termin in /me). */
+  spaceId?: string | null;
+  title?: string;
+  onSelect: (selection: EntityPickerSelection) => void | Promise<void>;
+}
+
+export interface RenderEntityOptions {
+  uri: string;
+  mode?: EntityDisplayMode;
+  config?: EntityLinkConfig;
+  spaceId?: string | null;
+  liveSession?: EntityLiveSessionBridge;
+  onRemove?: () => void;
+}
+
+export interface RenderEntityAttachmentsOptions {
+  /** Quell-URI, an die Inhalte angehängt werden (z. B. `sideline://calendar/event/<id>` oder Runbook-Block). */
+  sourceUri: string;
+  relation?: EntityLinkRelation;
+  defaultDisplayMode?: EntityDisplayMode;
+  allowedKinds?: EntityKind[];
+  allowedTypes?: string[];
+  spaceId?: string | null;
+  editable?: boolean;
+  title?: string;
+  addButtonLabel?: string;
+  emptyText?: string;
 }
 
 export interface PluginLaufzeitKontext {
@@ -1167,6 +1367,9 @@ export interface PluginLaufzeitKontext {
   navigateToView: (routeSegment: string) => void;
   navigateToUri?: (sidelineUri: string) => boolean;
   renderEntitySlots?: (options: RenderEntitySlotsOptions) => ReactNode;
+  openEntityPicker?: (options: OpenEntityPickerOptions) => void;
+  renderEntity?: (options: RenderEntityOptions) => ReactNode;
+  renderEntityAttachments?: (options: RenderEntityAttachmentsOptions) => ReactNode;
   locale: UnterstuetzteSprache;
   apiBaseUrl: string;
   apiFetch: (subPfad: string, init?: RequestInit) => Promise<Response>;
@@ -1186,8 +1389,26 @@ export interface PluginEntitySlotProps {
   slotId: string;
   entityType: string;
   entityUri: string;
+  entityId?: string;
+  entityTitle?: string;
+  spaceId?: string | null;
   entityMeta?: Record<string, unknown>;
   ctx: PluginLaufzeitKontext;
+}
+
+export interface PluginEntityEmbedProps {
+  uri: string;
+  entityType: string;
+  entityId: string;
+  kind: EntityKind;
+  mode: EntityDisplayMode;
+  config?: EntityLinkConfig;
+  resolved?: ResolvedEntitySummary | null;
+  subjectMode?: EntityPresetSubjectMode;
+  subjectUserUuid?: string | null;
+  liveSession?: EntityLiveSessionBridge;
+  ctx: PluginLaufzeitKontext;
+  onOpenFull?: () => void;
 }
 
 export interface PluginProfileTabProps {
@@ -1243,6 +1464,7 @@ export interface SidelinePlugin {
   HomeWidget?: ComponentType<PluginHomeWidgetProps>;
   ProfileTab?: ComponentType<PluginProfileTabProps>;
   EntitySlot?: ComponentType<PluginEntitySlotProps>;
+  EntityEmbed?: ComponentType<PluginEntityEmbedProps>;
   OeffentlicheRouteAnsicht?: ComponentType<PluginPublicRouteProps>;
   GuestAnsicht?: ComponentType<PluginGuestViewProps>;
   SettingsPanel?: ComponentType<PluginSettingsPanelProps>;
@@ -1325,6 +1547,28 @@ export interface PluginPublicKontext {
   }) => Promise<{ url: string; key: string; expiresIn: number }>;
 }
 
+export interface EntityHookKontext {
+  pluginId: PluginId;
+  manifest: PluginManifest;
+  db: PluginDbScope;
+  user: BenutzerKonto;
+  activeScope: ActiveScope;
+  space: SpaceKontext | null;
+  effectiveRole: SpaceRolle | null;
+  userTags: string[];
+  memberSpaces: readonly MemberSpaceSummary[];
+  grants?: PluginGrantsScope;
+}
+
+export interface ResolveEntityRequestItem {
+  uri: string;
+  entityType: string;
+  id: string;
+  config?: EntityLinkConfig;
+  subjectMode?: EntityPresetSubjectMode;
+  subjectUserUuid?: string | null;
+}
+
 export interface SidelineBackendPlugin {
   manifest: PluginManifest;
   migrations?: readonly PluginSqlMigration[];
@@ -1348,6 +1592,29 @@ export interface SidelineBackendPlugin {
       grants?: PluginGrantsScope;
     }
   ) => Promise<readonly PluginSearchResultItem[]>;
+  listPickableEntities?: (
+    params: {
+      query: string;
+      entityType?: string;
+      limit: number;
+    },
+    ctx: EntityHookKontext
+  ) => Promise<readonly PickableEntityItem[]>;
+  resolveEntities?: (
+    params: {
+      requests: readonly ResolveEntityRequestItem[];
+    },
+    ctx: EntityHookKontext
+  ) => Promise<readonly ResolvedEntitySummary[]>;
+  exportEntityData?: (
+    params: {
+      uri: string;
+      entityType: string;
+      id: string;
+      schema: string;
+    },
+    ctx: EntityHookKontext
+  ) => Promise<unknown>;
   notificationChannels?: PluginNotificationChannelDef[];
   deliverNotification?: (
     event: NotificationDispatchEvent,
