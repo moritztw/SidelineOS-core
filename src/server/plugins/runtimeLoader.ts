@@ -48,6 +48,9 @@ function istGueltigesPluginBackendObjekt(
     typeof obj.handlePublicRequest === 'function' ||
     typeof obj.handleGuestRequest === 'function' ||
     typeof obj.searchEntities === 'function' ||
+    typeof obj.listPickableEntities === 'function' ||
+    typeof obj.resolveEntities === 'function' ||
+    typeof obj.exportEntityData === 'function' ||
     typeof obj.deliverNotification === 'function' ||
     typeof obj.listThemePresets === 'function' ||
     Boolean(obj.storageProvider) ||

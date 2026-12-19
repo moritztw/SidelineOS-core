@@ -1,11 +1,16 @@
 import crypto from 'node:crypto';
 import type {
   CoreStorageDefaultQuota,
+  EntityDisplayMode,
+  EntityLinkConfig,
+  EntityLinkRecord,
+  EntityLinkRelation,
   PluginManifest,
   PrivilegiertePluginPermission,
 } from '../../sdk/plugin.ts';
 import { istPrivilegierteCapability } from '../../sdk/plugin.ts';
 import { normalisiereSprache } from '../../shared/i18n.ts';
+import { parseSidelineUri } from '../../shared/sidelineUri.ts';
 import {
   MAX_SPACE_DEPTH,
   berechneSpeicherStatus,
@@ -79,6 +84,19 @@ const ERLAUBTE_SPACE_KINDS: readonly SpaceKind[] = [
 const ERLAUBTE_SPACE_VISIBILITIES: readonly SpaceVisibility[] = ['private', 'org', 'public'];
 const ERLAUBTE_JOIN_POLICIES: readonly SpaceJoinPolicy[] = ['invite_only', 'approval', 'open'];
 const ERLAUBTE_SPACE_ROLLEN: readonly SpaceRolle[] = ['SPACE_ADMIN', 'STAFF', 'MEMBER', 'GUEST'];
+const ERLAUBTE_ENTITY_RELATIONS: readonly EntityLinkRelation[] = [
+  'attachment',
+  'pin',
+  'embed',
+  'reference',
+];
+const ERLAUBTE_ENTITY_DISPLAY_MODES: readonly EntityDisplayMode[] = [
+  'chip',
+  'card',
+  'embed',
+  'stage',
+];
+const MAX_ENTITY_LINK_CONFIG_BYTES = 4096;
 
 function erstelleStatusFehler(status: number, message: string): Error & { status: number } {
   const err = new Error(message) as Error & { status: number };
@@ -399,6 +417,39 @@ function mapNotificationRow(row: Record<string, unknown>): NotificationEintrag {
     ...(row.read_at ? { readAt: isoString(row.read_at) } : {}),
     createdAt: isoString(row.created_at),
   };
+}
+
+function mapEntityLinkRow(row: Record<string, unknown>): EntityLinkRecord {
+  const relationRaw = String(row.relation ?? 'attachment') as EntityLinkRelation;
+  const displayModeRaw = String(row.display_mode ?? 'card') as EntityDisplayMode;
+  return {
+    id: String(row.id),
+    scopeType: row.scope_type === 'space' ? 'space' : 'user',
+    scopeId: String(row.scope_id),
+    sourceUri: String(row.source_uri),
+    targetUri: String(row.target_uri),
+    relation: ERLAUBTE_ENTITY_RELATIONS.includes(relationRaw) ? relationRaw : 'attachment',
+    displayMode: ERLAUBTE_ENTITY_DISPLAY_MODES.includes(displayModeRaw) ? displayModeRaw : 'card',
+    sortOrder: Number.isFinite(Number(row.sort_order)) ? Math.trunc(Number(row.sort_order)) : 0,
+    config: parseJsonObject(row.config_json) as EntityLinkConfig,
+    originInstance: row.origin_instance ? String(row.origin_instance) : null,
+    createdBy: String(row.created_by),
+    createdAt: isoString(row.created_at),
+    updatedAt: isoString(row.updated_at),
+  };
+}
+
+function normalisiereEntityLinkConfig(raw: EntityLinkConfig | undefined): EntityLinkConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const serialized = JSON.stringify(raw);
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_ENTITY_LINK_CONFIG_BYTES) {
+    throw erstelleValidierungsFehler(
+      `Entity-Link-Konfiguration überschreitet das Limit von ${MAX_ENTITY_LINK_CONFIG_BYTES} Bytes.`
+    );
+  }
+  return JSON.parse(serialized) as EntityLinkConfig;
 }
 
 export function hashEinladungsToken(token: string): string {
@@ -2426,5 +2477,237 @@ export class CoreRepository {
       [userUuid]
     );
     return res.rowCount;
+  }
+
+  // ---- Zentraler Entity-Link-Graph (`core.entity_links`) ----
+
+  async listeEntityLinks(params: {
+    scopeType: ScopeTyp;
+    scopeId: string;
+    sourceUri?: string;
+    targetUri?: string;
+    relation?: EntityLinkRelation;
+    includeDeleted?: boolean;
+  }): Promise<EntityLinkRecord[]> {
+    const bedingungen: string[] = ['scope_type = $1', 'scope_id = $2'];
+    const values: unknown[] = [params.scopeType, params.scopeId.trim()];
+
+    if (params.sourceUri?.trim()) {
+      values.push(params.sourceUri.trim());
+      bedingungen.push(`source_uri = $${values.length}`);
+    }
+    if (params.targetUri?.trim()) {
+      values.push(params.targetUri.trim());
+      bedingungen.push(`target_uri = $${values.length}`);
+    }
+    if (params.relation && ERLAUBTE_ENTITY_RELATIONS.includes(params.relation)) {
+      values.push(params.relation);
+      bedingungen.push(`relation = $${values.length}`);
+    }
+    if (!params.includeDeleted) {
+      bedingungen.push(`deleted_at IS NULL`);
+    }
+
+    const res = await this.db.query(
+      `SELECT * FROM core.entity_links
+       WHERE ${bedingungen.join(' AND ')}
+       ORDER BY sort_order ASC, created_at ASC`,
+      values
+    );
+    return res.rows.map(mapEntityLinkRow);
+  }
+
+  async hatEntityLinkHistorie(params: {
+    scopeType: ScopeTyp;
+    scopeId: string;
+    sourceUri: string;
+    relation: EntityLinkRelation;
+  }): Promise<boolean> {
+    const res = await this.db.query<{ anzahl: string | number }>(
+      `SELECT COUNT(*)::int AS anzahl
+       FROM core.entity_links
+       WHERE scope_type = $1 AND scope_id = $2 AND source_uri = $3 AND relation = $4`,
+      [params.scopeType, params.scopeId.trim(), params.sourceUri.trim(), params.relation]
+    );
+    return Number(res.rows[0]?.anzahl ?? 0) > 0;
+  }
+
+  async findeEntityLinkNachId(id: string): Promise<EntityLinkRecord | null> {
+    const res = await this.db.query(
+      `SELECT * FROM core.entity_links WHERE id = $1 AND deleted_at IS NULL LIMIT 1`,
+      [id.trim()]
+    );
+    return res.rows[0] ? mapEntityLinkRow(res.rows[0]) : null;
+  }
+
+  async erstelleEntityLink(input: {
+    id?: string;
+    scopeType: ScopeTyp;
+    scopeId: string;
+    sourceUri: string;
+    targetUri: string;
+    relation: EntityLinkRelation;
+    displayMode?: EntityDisplayMode;
+    sortOrder?: number;
+    config?: EntityLinkConfig;
+    originInstance?: string | null;
+    createdBy: string;
+  }): Promise<EntityLinkRecord> {
+    if (input.scopeType !== 'user' && input.scopeType !== 'space') {
+      throw erstelleValidierungsFehler('Ungültiger scopeType (erwartet: user oder space).');
+    }
+    const scopeId = input.scopeId.trim();
+    if (!scopeId || scopeId.length > 160) {
+      throw erstelleValidierungsFehler('scopeId darf nicht leer sein.');
+    }
+    const sourceUri = input.sourceUri.trim();
+    const targetUri = input.targetUri.trim();
+    if (!parseSidelineUri(sourceUri)) {
+      throw erstelleValidierungsFehler('Ungültige sourceUri (erwartet gültige sideline://-URI).');
+    }
+    if (!parseSidelineUri(targetUri)) {
+      throw erstelleValidierungsFehler('Ungültige targetUri (erwartet gültige sideline://-URI).');
+    }
+    if (!ERLAUBTE_ENTITY_RELATIONS.includes(input.relation)) {
+      throw erstelleValidierungsFehler(
+        `Ungültige relation "${String(input.relation)}" (erlaubt: attachment, pin, embed, reference).`
+      );
+    }
+    const displayMode: EntityDisplayMode =
+      input.displayMode && ERLAUBTE_ENTITY_DISPLAY_MODES.includes(input.displayMode)
+        ? input.displayMode
+        : 'card';
+    const config = normalisiereEntityLinkConfig(input.config);
+    const id = input.id?.trim() || `lnk-${crypto.randomUUID()}`;
+    if (id.length > 120) {
+      throw erstelleValidierungsFehler('Entity-Link-ID ist zu lang.');
+    }
+
+    let sortOrder =
+      typeof input.sortOrder === 'number' && Number.isFinite(input.sortOrder)
+        ? Math.trunc(input.sortOrder)
+        : undefined;
+
+    if (sortOrder === undefined) {
+      const maxRes = await this.db.query<{ max_sort: string | number | null }>(
+        `SELECT COALESCE(MAX(sort_order), -1) AS max_sort
+         FROM core.entity_links
+         WHERE scope_type = $1 AND scope_id = $2 AND source_uri = $3 AND relation = $4 AND deleted_at IS NULL`,
+        [input.scopeType, scopeId, sourceUri, input.relation]
+      );
+      sortOrder = Number(maxRes.rows[0]?.max_sort ?? -1) + 1;
+    }
+
+    const originInstance = input.originInstance?.trim() || null;
+
+    const res = await this.db.query(
+      `INSERT INTO core.entity_links (
+         id, scope_type, scope_id, source_uri, target_uri,
+         relation, display_mode, sort_order, config_json,
+         origin_instance, created_by
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)
+       RETURNING *`,
+      [
+        id,
+        input.scopeType,
+        scopeId,
+        sourceUri,
+        targetUri,
+        input.relation,
+        displayMode,
+        sortOrder,
+        JSON.stringify(config),
+        originInstance,
+        input.createdBy.trim(),
+      ]
+    );
+    return mapEntityLinkRow(res.rows[0]);
+  }
+
+  async aktualisiereEntityLink(
+    id: string,
+    patch: {
+      displayMode?: EntityDisplayMode;
+      sortOrder?: number;
+      config?: EntityLinkConfig;
+    }
+  ): Promise<EntityLinkRecord | null> {
+    const vorhanden = await this.findeEntityLinkNachId(id);
+    if (!vorhanden) return null;
+
+    const nextDisplayMode: EntityDisplayMode =
+      patch.displayMode && ERLAUBTE_ENTITY_DISPLAY_MODES.includes(patch.displayMode)
+        ? patch.displayMode
+        : vorhanden.displayMode;
+    const nextSortOrder =
+      typeof patch.sortOrder === 'number' && Number.isFinite(patch.sortOrder)
+        ? Math.trunc(patch.sortOrder)
+        : vorhanden.sortOrder;
+    const nextConfig =
+      patch.config !== undefined
+        ? normalisiereEntityLinkConfig({ ...vorhanden.config, ...patch.config })
+        : vorhanden.config;
+
+    const res = await this.db.query(
+      `UPDATE core.entity_links
+       SET display_mode = $2,
+           sort_order = $3,
+           config_json = $4::jsonb,
+           updated_at = NOW()
+       WHERE id = $1 AND deleted_at IS NULL
+       RETURNING *`,
+      [vorhanden.id, nextDisplayMode, nextSortOrder, JSON.stringify(nextConfig)]
+    );
+    return res.rows[0] ? mapEntityLinkRow(res.rows[0]) : null;
+  }
+
+  async sortiereEntityLinks(params: {
+    scopeType: ScopeTyp;
+    scopeId: string;
+    sourceUri: string;
+    relation: EntityLinkRelation;
+    orderedIds: readonly string[];
+  }): Promise<EntityLinkRecord[]> {
+    const bereinigt = Array.from(
+      new Set(params.orderedIds.map((id) => id.trim()).filter(Boolean))
+    );
+    await this.db.transaction(async (tx) => {
+      for (let i = 0; i < bereinigt.length; i++) {
+        await tx.query(
+          `UPDATE core.entity_links
+           SET sort_order = $1, updated_at = NOW()
+           WHERE id = $2
+             AND scope_type = $3
+             AND scope_id = $4
+             AND source_uri = $5
+             AND relation = $6
+             AND deleted_at IS NULL`,
+          [
+            i,
+            bereinigt[i],
+            params.scopeType,
+            params.scopeId.trim(),
+            params.sourceUri.trim(),
+            params.relation,
+          ]
+        );
+      }
+    });
+    return this.listeEntityLinks({
+      scopeType: params.scopeType,
+      scopeId: params.scopeId,
+      sourceUri: params.sourceUri,
+      relation: params.relation,
+    });
+  }
+
+  async loescheEntityLink(id: string): Promise<boolean> {
+    const res = await this.db.query(
+      `UPDATE core.entity_links
+       SET deleted_at = NOW(), updated_at = NOW()
+       WHERE id = $1 AND deleted_at IS NULL`,
+      [id.trim()]
+    );
+    return res.rowCount > 0;
   }
 }

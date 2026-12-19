@@ -1,19 +1,33 @@
-import { Component, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   ChevronDown,
   ChevronRight,
+  Columns2,
   FolderTree,
+  Maximize2,
+  Pin,
   Plus,
   Settings,
   SlidersHorizontal,
   Users,
 } from 'lucide-react';
 import type {
+  EntityLinkConfig,
+  EntityLinkRecord,
+  OpenEntityPickerOptions,
   PluginHomeWidgetDef,
   PluginLaufzeitKontext,
+  ResolvedEntitySummary,
   SidelinePlugin,
 } from '../../sdk/plugin.ts';
+import {
+  baueHomeSourceUri,
+  formatSidelineUri,
+  parseSidelineUri,
+} from '../../shared/sidelineUri.ts';
 import {
   MAX_SPACE_DEPTH,
   holeSpaceKindLabel,
@@ -21,40 +35,17 @@ import {
   type ActiveScope,
   type PluginId,
 } from '../../shared/types.ts';
-import type { SessionSpaceDTO, VerfuegbaresUserModulDTO } from '../apiClient.ts';
+import {
+  coreApi,
+  type SessionSpaceDTO,
+  type VerfuegbaresUserModulDTO,
+} from '../apiClient.ts';
+import { EntityRenderer } from '../entities/EntityRenderer.tsx';
 import {
   gruppiereAppPluginsNachSektion,
   holePluginIcon,
   ordneSpacesHierarchisch,
 } from '../layout/pluginUiHelpers.ts';
-
-interface WidgetErrorBoundaryProps {
-  widgetTitle: string;
-  children: ReactNode;
-}
-
-interface WidgetErrorBoundaryState {
-  hatFehler: boolean;
-}
-
-class WidgetErrorBoundary extends Component<WidgetErrorBoundaryProps, WidgetErrorBoundaryState> {
-  state: WidgetErrorBoundaryState = { hatFehler: false };
-
-  static getDerivedStateFromError(): WidgetErrorBoundaryState {
-    return { hatFehler: true };
-  }
-
-  render() {
-    if (this.state.hatFehler) {
-      return (
-        <div className="sl-card border-sl-danger/40 text-xs text-sl-danger-text">
-          Ansicht „{this.props.widgetTitle}“ konnte nicht geladen werden.
-        </div>
-      );
-    }
-    return this.props.children;
-  }
-}
 
 export interface HubHomeWidgetEintrag {
   plugin: SidelinePlugin;
@@ -62,10 +53,25 @@ export interface HubHomeWidgetEintrag {
   ctx: PluginLaufzeitKontext;
 }
 
+interface DefaultPinEintrag {
+  key: string;
+  targetUri: string;
+  pluginId: PluginId;
+  span: 'half' | 'full';
+  config: EntityLinkConfig;
+}
+
+export interface HubPickerRequestOptions extends OpenEntityPickerOptions {
+  showSpanSelector?: boolean;
+  pinnableOnly?: boolean;
+}
+
 interface SidelineHubViewProps {
   activeScope: ActiveScope;
   aktivePlugins: SidelinePlugin[];
   homeWidgets?: HubHomeWidgetEintrag[];
+  pluginsById?: Map<PluginId, SidelinePlugin>;
+  getPluginCtx?: (pluginId: PluginId) => PluginLaufzeitKontext | null;
   spaces: SessionSpaceDTO[];
   aktiverSpace: SessionSpaceDTO | null;
   verfuegbareUserModule?: VerfuegbaresUserModulDTO[];
@@ -75,7 +81,9 @@ interface SidelineHubViewProps {
   onSpaceWechseln: (spaceId: string) => void;
   onNeuerSpace: (parentSpaceId?: string | null) => void;
   onMitgliederOeffnen: () => void;
-  onModulOeffnen: (pluginId: PluginId) => void;
+  onModulOeffnen: (pluginId: PluginId, routeSegment?: string) => void;
+  onOpenUri?: (uri: string) => void;
+  onOpenEntityPicker?: (options: HubPickerRequestOptions) => void;
   onPersoenlichesModulUmschalten?: (pluginId: PluginId, enabled: boolean) => Promise<void>;
   onSpaceEinstellungenOeffnen: () => void;
   onSystemOeffnen: () => void;
@@ -83,12 +91,15 @@ interface SidelineHubViewProps {
 
 /**
  * Space-zentrierte Startseite für „Mein Bereich“ (`user`) und Space-Arbeitsbereiche (`space`).
- * Verzichtet vollständig auf technischen Plugin-Jargon in der regulären Nutzer-UI.
+ * Unterstützt unbegrenzt viele angeheftete Entities & Presets (`core.entity_links`, `relation = 'pin'`)
+ * bei voller Rückwärtskompatibilität zu bestehenden `HomeWidget`-Plugins.
  */
 export function SidelineHubView({
   activeScope,
   aktivePlugins,
   homeWidgets = [],
+  pluginsById,
+  getPluginCtx,
   spaces,
   aktiverSpace,
   verfuegbareUserModule = [],
@@ -99,6 +110,8 @@ export function SidelineHubView({
   onNeuerSpace,
   onMitgliederOeffnen,
   onModulOeffnen,
+  onOpenUri,
+  onOpenEntityPicker,
   onPersoenlichesModulUmschalten,
   onSpaceEinstellungenOeffnen,
   onSystemOeffnen,
@@ -106,6 +119,274 @@ export function SidelineHubView({
   const [persoenlicheFunktionenOffen, setPersoenlicheFunktionenOffen] = useState(false);
 
   const istUserScope = activeScope.type === 'user';
+  const homeSourceUri = useMemo(
+    () => baueHomeSourceUri(activeScope.type, activeScope.id),
+    [activeScope.type, activeScope.id]
+  );
+
+  const darfAnheften = useMemo(() => {
+    if (!onOpenEntityPicker) return false;
+    if (istUserScope) return true;
+    if (!aktiverSpace || aktiverSpace.status !== 'ACTIVE') return false;
+    return aktiverSpace.effectiveRole === 'SPACE_ADMIN' || aktiverSpace.effectiveRole === 'STAFF';
+  }, [onOpenEntityPicker, istUserScope, aktiverSpace]);
+
+  // Anpassbare Pins aus core.entity_links
+  const [pinLinks, setPinLinks] = useState<EntityLinkRecord[]>([]);
+  const [pinResolved, setPinResolved] = useState<Record<string, ResolvedEntitySummary>>({});
+  const [pinCustomized, setPinCustomized] = useState(false);
+  const [pinFehler, setPinFehler] = useState<string | null>(null);
+  const [pinBeschaeftigt, setPinBeschaeftigt] = useState(false);
+
+  const ladePins = useCallback(async () => {
+    setPinFehler(null);
+    try {
+      const res = await coreApi.listeEntityLinks({
+        scopeType: activeScope.type,
+        scopeId: activeScope.id,
+        sourceUri: homeSourceUri,
+        relation: 'pin',
+        includeResolved: true,
+      });
+      setPinLinks(res.links);
+      setPinResolved(res.resolved);
+      setPinCustomized(res.customized);
+    } catch {
+      // Fallback auf unmodifizierte Defaults, ohne die Startseite zu blockieren
+      setPinLinks([]);
+      setPinResolved({});
+      setPinCustomized(false);
+    }
+  }, [activeScope.type, activeScope.id, homeSourceUri]);
+
+  useEffect(() => {
+    void ladePins();
+  }, [ladePins]);
+
+  // Initiale Defaults (solange der Nutzer/Space noch nicht manuell angepasst hat):
+  // 1) Manifest-Presets mit defaultPinned === true
+  // 2) Legacy HomeWidgets als synthetische widget-URIs
+  const defaultPinKandidaten = useMemo<DefaultPinEintrag[]>(() => {
+    const liste: DefaultPinEintrag[] = [];
+    const gesehen = new Set<string>();
+
+    for (const plugin of aktivePlugins) {
+      for (const def of plugin.manifest.entities ?? []) {
+        if (def.kind !== 'preset' || !def.defaultPinned || !def.presetId) continue;
+        if (def.scopes && !def.scopes.includes(activeScope.type)) continue;
+        const targetUri = formatSidelineUri({
+          pluginSlug: plugin.manifest.id,
+          entityType: 'preset',
+          id: def.presetId,
+        });
+        if (gesehen.has(targetUri)) continue;
+        gesehen.add(targetUri);
+        const defaultSubject =
+          def.defaultSubjectMode ?? (activeScope.type === 'space' ? 'space' : 'viewer');
+        const span = def.defaultSpan ?? 'half';
+        liste.push({
+          key: `default:${targetUri}`,
+          targetUri,
+          pluginId: plugin.manifest.id,
+          span,
+          config: { subjectMode: defaultSubject, span },
+        });
+      }
+    }
+
+    for (const { plugin, widget } of homeWidgets) {
+      const targetUri = formatSidelineUri({
+        pluginSlug: plugin.manifest.id,
+        entityType: 'widget',
+        id: widget.id,
+      });
+      if (gesehen.has(targetUri)) continue;
+      gesehen.add(targetUri);
+      const span = widget.size === 'lg' ? 'full' : 'half';
+      liste.push({
+        key: `default:${targetUri}`,
+        targetUri,
+        pluginId: plugin.manifest.id,
+        span,
+        config: {
+          subjectMode: activeScope.type === 'space' ? 'space' : 'viewer',
+          span,
+        },
+      });
+    }
+
+    return liste;
+  }, [aktivePlugins, homeWidgets, activeScope.type]);
+
+  const effectivePluginsById = useMemo(() => {
+    if (pluginsById) return pluginsById;
+    const map = new Map<PluginId, SidelinePlugin>();
+    for (const p of aktivePlugins) map.set(p.manifest.id, p);
+    for (const hw of homeWidgets) map.set(hw.plugin.manifest.id, hw.plugin);
+    return map;
+  }, [pluginsById, aktivePlugins, homeWidgets]);
+
+  const homeWidgetCtxMap = useMemo(() => {
+    const map = new Map<PluginId, PluginLaufzeitKontext>();
+    for (const hw of homeWidgets) {
+      if (!map.has(hw.plugin.manifest.id)) {
+        map.set(hw.plugin.manifest.id, hw.ctx);
+      }
+    }
+    return map;
+  }, [homeWidgets]);
+
+  const resolvePluginCtx = useCallback(
+    (pluginId: PluginId): PluginLaufzeitKontext | null => {
+      return getPluginCtx?.(pluginId) ?? homeWidgetCtxMap.get(pluginId) ?? null;
+    },
+    [getPluginCtx, homeWidgetCtxMap]
+  );
+
+  // Materialisiert einmalig die bisherigen Default-Pins in core.entity_links vor der ersten Anpassung
+  const materialisiereDefaultsFallsNoetig = useCallback(async (): Promise<EntityLinkRecord[]> => {
+    if (pinCustomized) return pinLinks;
+    const erstellt: EntityLinkRecord[] = [];
+    for (let i = 0; i < defaultPinKandidaten.length; i++) {
+      const cand = defaultPinKandidaten[i];
+      const res = await coreApi.erstelleEntityLink({
+        scopeType: activeScope.type,
+        scopeId: activeScope.id,
+        sourceUri: homeSourceUri,
+        targetUri: cand.targetUri,
+        relation: 'pin',
+        displayMode: 'card',
+        sortOrder: i,
+        config: cand.config,
+      });
+      erstellt.push(res.link);
+    }
+    setPinLinks(erstellt);
+    setPinCustomized(true);
+    return erstellt;
+  }, [pinCustomized, pinLinks, defaultPinKandidaten, activeScope.type, activeScope.id, homeSourceUri]);
+
+  const handlePinHinzufuegen = () => {
+    if (!onOpenEntityPicker || !darfAnheften) return;
+    onOpenEntityPicker({
+      allowedKinds: ['preset', 'item'],
+      defaultDisplayMode: 'card',
+      spaceId: activeScope.type === 'space' ? activeScope.id : null,
+      title: istUserScope ? 'In „Mein Bereich“ anheften' : 'Im Space anheften',
+      showSpanSelector: true,
+      pinnableOnly: true,
+      onSelect: async (selection) => {
+        setPinBeschaeftigt(true);
+        setPinFehler(null);
+        try {
+          const basis = await materialisiereDefaultsFallsNoetig();
+          await coreApi.erstelleEntityLink({
+            scopeType: activeScope.type,
+            scopeId: activeScope.id,
+            sourceUri: homeSourceUri,
+            targetUri: selection.uri,
+            relation: 'pin',
+            displayMode: selection.displayMode,
+            sortOrder: basis.length,
+            config: selection.config,
+          });
+          await ladePins();
+        } catch (err) {
+          setPinFehler(err instanceof Error ? err.message : 'Inhalt konnte nicht angeheftet werden.');
+          throw err;
+        } finally {
+          setPinBeschaeftigt(false);
+        }
+      },
+    });
+  };
+
+  const handlePinEntfernen = async (index: number) => {
+    if (!darfAnheften || pinBeschaeftigt) return;
+    setPinBeschaeftigt(true);
+    setPinFehler(null);
+    try {
+      const basis = await materialisiereDefaultsFallsNoetig();
+      const ziel = basis[index];
+      if (!ziel) return;
+      await coreApi.loescheEntityLink(ziel.id);
+      await ladePins();
+    } catch (err) {
+      setPinFehler(err instanceof Error ? err.message : 'Pin konnte nicht entfernt werden.');
+    } finally {
+      setPinBeschaeftigt(false);
+    }
+  };
+
+  const handlePinVerschieben = async (index: number, richtung: -1 | 1) => {
+    if (!darfAnheften || pinBeschaeftigt) return;
+    setPinBeschaeftigt(true);
+    setPinFehler(null);
+    try {
+      const basis = await materialisiereDefaultsFallsNoetig();
+      const zielIndex = index + richtung;
+      if (zielIndex < 0 || zielIndex >= basis.length) return;
+      const neu = [...basis];
+      const [element] = neu.splice(index, 1);
+      neu.splice(zielIndex, 0, element);
+      await coreApi.sortiereEntityLinks({
+        scopeType: activeScope.type,
+        scopeId: activeScope.id,
+        sourceUri: homeSourceUri,
+        relation: 'pin',
+        orderedIds: neu.map((l) => l.id),
+      });
+      await ladePins();
+    } catch (err) {
+      setPinFehler(err instanceof Error ? err.message : 'Reihenfolge konnte nicht gespeichert werden.');
+    } finally {
+      setPinBeschaeftigt(false);
+    }
+  };
+
+  const handlePinBreiteUmschalten = async (index: number) => {
+    if (!darfAnheften || pinBeschaeftigt) return;
+    setPinBeschaeftigt(true);
+    setPinFehler(null);
+    try {
+      const basis = await materialisiereDefaultsFallsNoetig();
+      const ziel = basis[index];
+      if (!ziel) return;
+      const naechsteBreite: 'half' | 'full' = ziel.config.span === 'full' ? 'half' : 'full';
+      await coreApi.aktualisiereEntityLink(ziel.id, {
+        config: { ...ziel.config, span: naechsteBreite },
+      });
+      await ladePins();
+    } catch (err) {
+      setPinFehler(err instanceof Error ? err.message : 'Breite konnte nicht geändert werden.');
+    } finally {
+      setPinBeschaeftigt(false);
+    }
+  };
+
+  const sichtbarePins = useMemo(() => {
+    if (pinCustomized) {
+      return pinLinks.map((link) => ({
+        key: link.id,
+        targetUri: link.targetUri,
+        displayMode: link.displayMode,
+        config: link.config,
+        createdBy: link.createdBy,
+        span: link.config.span === 'full' ? ('full' as const) : ('half' as const),
+        resolved: pinResolved[link.targetUri],
+      }));
+    }
+    return defaultPinKandidaten.map((cand) => ({
+      key: cand.key,
+      targetUri: cand.targetUri,
+      displayMode: 'card' as const,
+      config: cand.config,
+      createdBy: undefined,
+      span: cand.span,
+      resolved: undefined,
+    }));
+  }, [pinCustomized, pinLinks, pinResolved, defaultPinKandidaten]);
+
   const aktiveUserSet = useMemo(() => new Set(aktiveUserModulIds), [aktiveUserModulIds]);
   const sektionen = useMemo(() => gruppiereAppPluginsNachSektion(aktivePlugins), [aktivePlugins]);
   const hatAktiveBereiche = sektionen.length > 0;
@@ -164,6 +445,17 @@ export function SidelineHubView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {darfAnheften && (
+            <button
+              type="button"
+              onClick={handlePinHinzufuegen}
+              disabled={pinBeschaeftigt}
+              className="sl-btn-secondary text-xs whitespace-nowrap"
+            >
+              <Pin className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Anheften</span>
+            </button>
+          )}
           {istUserScope ? (
             <button
               type="button"
@@ -198,38 +490,99 @@ export function SidelineHubView({
         </div>
       </header>
 
-      {/* Live-Widgets (`home:widget`) */}
-      {homeWidgets.length > 0 && (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          {homeWidgets.map(({ plugin, widget, ctx }) => {
-            const WidgetComp = plugin.HomeWidget;
-            if (!WidgetComp) return null;
-            return (
-              <div
-                key={`${plugin.manifest.id}:${widget.id}`}
-                className={widget.size === 'lg' ? 'md:col-span-2' : ''}
-              >
-                <WidgetErrorBoundary widgetTitle={widget.title}>
-                  <div className="sl-panel space-y-3">
-                    <div className="flex items-center justify-between gap-2 border-b border-sl-border pb-2">
-                      <h2 className="text-xs font-semibold text-sl-heading">{widget.title}</h2>
-                      <span className="text-[11px] text-sl-subtle">{plugin.manifest.name}</span>
-                    </div>
-                    <WidgetComp
-                      widgetId={widget.id}
-                      ctx={ctx}
-                      openPlugin={(routeSegment) => {
-                        onModulOeffnen(plugin.manifest.id);
-                        if (routeSegment ?? widget.routeSegment) {
-                          ctx.navigateToView(routeSegment ?? widget.routeSegment ?? '');
-                        }
-                      }}
-                    />
-                  </div>
-                </WidgetErrorBoundary>
-              </div>
-            );
-          })}
+      {/* Angeheftete Inhalte & Presets (`core.entity_links`, unbegrenzte Anzahl) */}
+      {(sichtbarePins.length > 0 || pinFehler) && (
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-display text-sm font-semibold text-sl-heading">
+              Angeheftete Inhalte
+            </h2>
+            {sichtbarePins.length > 0 && (
+              <span className="font-mono text-xs text-sl-subtle tabular-nums">
+                {sichtbarePins.length}
+              </span>
+            )}
+          </div>
+
+          {pinFehler && (
+            <div className="rounded-sl-sm border border-sl-danger/40 bg-sl-danger/10 px-3 py-2 text-xs text-sl-danger-text">
+              {pinFehler}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            {sichtbarePins.map((pin, index) => {
+              const parsed = parseSidelineUri(pin.targetUri);
+              const zielPlugin = parsed ? effectivePluginsById.get(parsed.pluginSlug) ?? null : null;
+              const zielCtx = parsed ? resolvePluginCtx(parsed.pluginSlug) : null;
+
+              const headerActions = darfAnheften ? (
+                <>
+                  {index > 0 && (
+                    <button
+                      type="button"
+                      disabled={pinBeschaeftigt}
+                      onClick={() => void handlePinVerschieben(index, -1)}
+                      title="Nach oben"
+                      aria-label="Nach oben verschieben"
+                      className="rounded-sl-sm p-1 text-sl-subtle hover:bg-sl-canvas hover:text-sl-heading"
+                    >
+                      <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                  {index < sichtbarePins.length - 1 && (
+                    <button
+                      type="button"
+                      disabled={pinBeschaeftigt}
+                      onClick={() => void handlePinVerschieben(index, 1)}
+                      title="Nach unten"
+                      aria-label="Nach unten verschieben"
+                      className="rounded-sl-sm p-1 text-sl-subtle hover:bg-sl-canvas hover:text-sl-heading"
+                    >
+                      <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={pinBeschaeftigt}
+                    onClick={() => void handlePinBreiteUmschalten(index)}
+                    title={pin.span === 'full' ? 'Halbe Breite' : 'Volle Breite'}
+                    aria-label={pin.span === 'full' ? 'Auf halbe Breite umschalten' : 'Auf volle Breite umschalten'}
+                    className="rounded-sl-sm p-1 text-sl-subtle hover:bg-sl-canvas hover:text-sl-heading"
+                  >
+                    {pin.span === 'full' ? (
+                      <Columns2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    ) : (
+                      <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                  </button>
+                </>
+              ) : undefined;
+
+              return (
+                <div
+                  key={pin.key}
+                  className={pin.span === 'full' ? 'md:col-span-2' : ''}
+                >
+                  <EntityRenderer
+                    uri={pin.targetUri}
+                    mode={pin.displayMode}
+                    scopeType={activeScope.type}
+                    scopeId={activeScope.id}
+                    config={pin.config}
+                    resolved={pin.resolved}
+                    createdBy={pin.createdBy}
+                    plugin={zielPlugin}
+                    pluginCtx={zielCtx}
+                    onOpenUri={onOpenUri}
+                    onOpenPlugin={(pluginId, routeSegment) => onModulOeffnen(pluginId, routeSegment)}
+                    onRemove={darfAnheften ? () => void handlePinEntfernen(index) : undefined}
+                    headerActions={headerActions}
+                  />
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
 

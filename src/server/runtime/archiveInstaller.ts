@@ -240,6 +240,7 @@ export function validierePluginManifestV3(raw: unknown): PluginManifest {
     }
   }
 
+  const ERLAUBTE_SLOT_REGIONEN = new Set(['badge', 'header-action', 'sidebar', 'panel', 'tab']);
   if (m.entitySlots !== undefined) {
     if (!Array.isArray(m.entitySlots) || m.entitySlots.length > 8) {
       throw new Error('Manifest-Feld "entitySlots" darf maximal 8 Entity-Slots deklarieren.');
@@ -255,6 +256,83 @@ export function validierePluginManifestV3(raw: unknown): PluginManifest {
         !slot.label.trim()
       ) {
         throw new Error('Jeder Entity-Slot benötigt "id", "targetEntityType" und "label".');
+      }
+      if (slot.region !== undefined && !ERLAUBTE_SLOT_REGIONEN.has(String(slot.region))) {
+        throw new Error(
+          `Entity-Slot "${slot.id}" hat eine ungültige Region "${String(slot.region)}" (erlaubt: badge|header-action|sidebar|panel|tab).`
+        );
+      }
+    }
+  }
+
+  const ERLAUBTE_ENTITY_MODES = new Set(['chip', 'card', 'embed', 'stage']);
+  const ERLAUBTE_SUBJECT_MODES = new Set(['viewer', 'space', 'pin_creator', 'member']);
+  if (m.entities !== undefined) {
+    if (!Array.isArray(m.entities) || m.entities.length > 24) {
+      throw new Error('Manifest-Feld "entities" darf maximal 24 Entity-/Preset-Deklarationen enthalten.');
+    }
+    for (const ent of m.entities) {
+      if (
+        !ent ||
+        typeof ent.type !== 'string' ||
+        !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(ent.type.trim()) ||
+        typeof ent.label !== 'string' ||
+        !ent.label.trim()
+      ) {
+        throw new Error('Jede Entity-Deklaration benötigt einen gültigen "type" und ein "label".');
+      }
+      const kind = ent.kind ?? 'item';
+      if (kind !== 'item' && kind !== 'preset') {
+        throw new Error(`Entity "${ent.type}" hat ungültige Art "${String(kind)}" (erlaubt: item|preset).`);
+      }
+      if (
+        kind === 'preset' &&
+        (typeof ent.presetId !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(ent.presetId.trim()))
+      ) {
+        throw new Error(`Preset-Entity "${ent.label}" benötigt eine gültige "presetId".`);
+      }
+      if (
+        ent.modes !== undefined &&
+        (!Array.isArray(ent.modes) ||
+          ent.modes.length === 0 ||
+          ent.modes.some((mode) => !ERLAUBTE_ENTITY_MODES.has(String(mode))))
+      ) {
+        throw new Error(`Entity "${ent.type}" enthält ungültige Darstellungsmodi (erlaubt: chip|card|embed|stage).`);
+      }
+      if (
+        ent.scopes !== undefined &&
+        (!Array.isArray(ent.scopes) ||
+          ent.scopes.length === 0 ||
+          ent.scopes.some((s) => s !== 'user' && s !== 'space'))
+      ) {
+        throw new Error(`Entity "${ent.type}" enthält ungültige Scopes (erlaubt: user|space).`);
+      }
+      if (
+        ent.allowedSubjectModes !== undefined &&
+        (!Array.isArray(ent.allowedSubjectModes) ||
+          ent.allowedSubjectModes.length === 0 ||
+          ent.allowedSubjectModes.some((sm) => !ERLAUBTE_SUBJECT_MODES.has(String(sm))))
+      ) {
+        throw new Error(
+          `Preset "${ent.presetId ?? ent.type}" enthält ungültige "allowedSubjectModes" (erlaubt: viewer|space|pin_creator|member).`
+        );
+      }
+      if (
+        ent.defaultSubjectMode !== undefined &&
+        !ERLAUBTE_SUBJECT_MODES.has(String(ent.defaultSubjectMode))
+      ) {
+        throw new Error(
+          `Preset "${ent.presetId ?? ent.type}" hat einen ungültigen "defaultSubjectMode".`
+        );
+      }
+      if (
+        ent.defaultSubjectMode !== undefined &&
+        Array.isArray(ent.allowedSubjectModes) &&
+        !ent.allowedSubjectModes.includes(ent.defaultSubjectMode)
+      ) {
+        throw new Error(
+          `Preset "${ent.presetId ?? ent.type}": "defaultSubjectMode" muss in "allowedSubjectModes" enthalten sein.`
+        );
       }
     }
   }

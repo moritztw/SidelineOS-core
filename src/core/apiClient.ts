@@ -1,9 +1,18 @@
 import type {
   CoreStorageDefaultQuota,
+  EntityDisplayMode,
+  EntityKind,
+  EntityLinkConfig,
+  EntityLinkRecord,
+  EntityLinkRelation,
+  EntityPresetSubjectMode,
+  PickableEntityItem,
+  PluginEntityDef,
   PluginEntityRouteDef,
   PluginEntitySlotDef,
   PluginGuestRouteDef,
   PluginHomeWidgetDef,
+  PluginIconName,
   PluginManifest,
   PluginProfileTabDef,
   PluginRollbackErgebnis,
@@ -11,6 +20,7 @@ import type {
   PluginUpgradeErgebnis,
   PrivilegiertePluginPermission,
   RegisteredStorageDriverInfo,
+  ResolvedEntitySummary,
 } from '../sdk/plugin.ts';
 import type { PluginThemePreset } from '../shared/theme.ts';
 import type {
@@ -22,6 +32,7 @@ import type {
   PluginId,
   ProfilSichtbarkeit,
   RegistrierungsModus,
+  ScopeTyp,
   SpaceJoinPolicy,
   SpaceKind,
   SpaceKontext,
@@ -33,6 +44,29 @@ import type {
   SpaceVisibility,
   WartungsModusStatus,
 } from '../shared/types.ts';
+
+export interface EntityTypeCatalogDTO {
+  pluginId: PluginId;
+  pluginName: string;
+  pluginIcon: PluginIconName;
+  definition: PluginEntityDef;
+  presetUri?: string;
+  isLegacyWidget?: boolean;
+}
+
+export interface EntitySpaceMemberOptionDTO {
+  uuid: string;
+  displayName: string;
+  username: string;
+  rolle: SpaceRolle;
+}
+
+export interface EntityLinksResponseDTO {
+  links: EntityLinkRecord[];
+  customized: boolean;
+  resolved: Record<string, ResolvedEntitySummary>;
+  timedOutPlugins: PluginId[];
+}
 
 export interface PublicThemePluginDTO {
   pluginId: string;
@@ -554,4 +588,137 @@ export const coreApi = {
       rollups: AnalyticsRollupPunkt[];
     }>(`/api/v3/admin/system/analytics${suffix}`);
   },
+
+  // ---- Einheitliches Entity- & Embed-System (/api/v3/entities/*) ----
+  holeEntityTypen: (params: {
+    scopeType: ScopeTyp;
+    scopeId: string;
+    kind?: EntityKind;
+    schema?: string;
+    pinnableOnly?: boolean;
+  }) => {
+    const query = new URLSearchParams({
+      scopeType: params.scopeType,
+      scopeId: params.scopeId,
+    });
+    if (params.kind) query.set('kind', params.kind);
+    if (params.schema) query.set('schema', params.schema);
+    if (params.pinnableOnly) query.set('pinnableOnly', '1');
+    return apiJson<{
+      scopeType: ScopeTyp;
+      scopeId: string;
+      types: EntityTypeCatalogDTO[];
+      spaceMembers: EntitySpaceMemberOptionDTO[];
+    }>(`/api/v3/entities/types?${query.toString()}`);
+  },
+  suchePickableEntities: (params: {
+    scopeType: ScopeTyp;
+    scopeId: string;
+    q?: string;
+    entityType?: string;
+    schema?: string;
+    limit?: number;
+  }) => {
+    const query = new URLSearchParams({
+      scopeType: params.scopeType,
+      scopeId: params.scopeId,
+    });
+    if (params.q) query.set('q', params.q);
+    if (params.entityType) query.set('entityType', params.entityType);
+    if (params.schema) query.set('schema', params.schema);
+    if (params.limit) query.set('limit', String(params.limit));
+    return apiJson<{
+      query: string;
+      items: Array<PickableEntityItem & { pluginName: string }>;
+      timedOutPlugins: PluginId[];
+    }>(`/api/v3/entities/pick?${query.toString()}`);
+  },
+  loeseEntitiesAuf: (payload: {
+    scopeType: ScopeTyp;
+    scopeId: string;
+    items: Array<{
+      uri: string;
+      config?: EntityLinkConfig;
+      subjectMode?: EntityPresetSubjectMode;
+      subjectUserUuid?: string | null;
+      createdBy?: string;
+    }>;
+  }) =>
+    apiJson<{
+      entities: Record<string, ResolvedEntitySummary>;
+      timedOutPlugins: PluginId[];
+    }>('/api/v3/entities/resolve', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listeEntityLinks: (params: {
+    scopeType: ScopeTyp;
+    scopeId: string;
+    sourceUri?: string;
+    relation?: EntityLinkRelation;
+    includeResolved?: boolean;
+  }) => {
+    const query = new URLSearchParams({
+      scopeType: params.scopeType,
+      scopeId: params.scopeId,
+    });
+    if (params.sourceUri) query.set('sourceUri', params.sourceUri);
+    if (params.relation) query.set('relation', params.relation);
+    if (params.includeResolved) query.set('includeResolved', '1');
+    return apiJson<EntityLinksResponseDTO>(`/api/v3/entities/links?${query.toString()}`);
+  },
+  erstelleEntityLink: (payload: {
+    scopeType: ScopeTyp;
+    scopeId: string;
+    sourceUri: string;
+    targetUri: string;
+    relation: EntityLinkRelation;
+    displayMode?: EntityDisplayMode;
+    sortOrder?: number;
+    config?: EntityLinkConfig;
+  }) =>
+    apiJson<{ link: EntityLinkRecord }>('/api/v3/entities/links', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  aktualisiereEntityLink: (
+    id: string,
+    patch: {
+      displayMode?: EntityDisplayMode;
+      sortOrder?: number;
+      config?: EntityLinkConfig;
+    }
+  ) =>
+    apiJson<{ link: EntityLinkRecord }>(`/api/v3/entities/links/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  sortiereEntityLinks: (payload: {
+    scopeType: ScopeTyp;
+    scopeId: string;
+    sourceUri: string;
+    relation: EntityLinkRelation;
+    orderedIds: string[];
+  }) =>
+    apiJson<{ links: EntityLinkRecord[] }>('/api/v3/entities/links/reorder', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  loescheEntityLink: (id: string) =>
+    apiJson<{ ok: boolean }>(`/api/v3/entities/links/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  exportiereEntityDaten: (payload: {
+    scopeType: ScopeTyp;
+    scopeId: string;
+    uri: string;
+    schema: string;
+  }) =>
+    apiJson<{ uri: string; schema: string; pluginId: PluginId; data: unknown }>(
+      '/api/v3/entities/data',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
 };

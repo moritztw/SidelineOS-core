@@ -142,6 +142,7 @@ export const manifest: PluginManifest = {
 - **[SDK-Migrationsleitfaden (v2.0 → v3.0)](04-entwicklung/sdk-v3-migration.md)**
 - **Verbindliche Architektur- & AI-Handshakes** (im Core-Repository unter `docs/handshakes/`):
   - `docs/handshakes/new-plugin-sdk-v3-handshake.md` – Gesamt-Handshake & Abnahme-Checkliste für **neue SDK-v3.0-Plugins**
+  - `docs/handshakes/entity-embed-system-handshake.md` – Verbindlicher Vertrag für das **2-Säulen-Entity-, Preset- & Embed-System** (Anhänge, Home-Pins, Bezugskontext, `stage`-Bühne & Dataset-Export)
   - `docs/handshakes/sdk-v3-specification.md` – Vollständige SDK-v3.0- & DB-Spezifikation
   - `docs/handshakes/sdk-v3-migration-handshake.md` – Checkliste & Copy-Paste-Prompt für Plugin-Migrationen
   - `docs/handshakes/sdk-v3-storage-ecosystem-handshake.md` – Storage-Ökosystem, Multi-Pool & 2-Ebenen-Migration

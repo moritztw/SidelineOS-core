@@ -3,6 +3,7 @@ import type { PluginId } from './types.ts';
 
 export interface SidelineUriRef {
   raw: string;
+  originInstance?: string;
   pluginSlug: PluginId;
   entityType: string;
   id: string;
@@ -23,12 +24,15 @@ export type SidelineUriAufloesung =
       pluginId?: PluginId;
     };
 
+const ORIGIN_INSTANCE_REGEX = /^[a-z0-9][a-z0-9.-]{1,120}[a-z0-9]$/i;
 const PLUGIN_SLUG_REGEX = /^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/;
 const ENTITY_TYPE_REGEX = /^[a-z0-9][a-z0-9_-]{0,39}$/;
-const ENTITY_ID_REGEX = /^[a-zA-Z0-9._-]{1,128}$/;
+const ENTITY_ID_REGEX = /^[a-zA-Z0-9._:@-]{1,128}$/;
 
 /**
- * Parst und validiert eine generische Cross-Plugin-URI (`sideline://<pluginSlug>/<entityType>/<id>`).
+ * Parst und validiert eine generische Cross-Plugin-URI:
+ * - Lokal:     `sideline://<pluginSlug>/<entityType>/<id>`
+ * - Föderiert: `sideline://@<originInstance>/<pluginSlug>/<entityType>/<id>`
  * Verhindert Path-Traversal, Kontrollzeichen und fremde Protokolle.
  */
 export function parseSidelineUri(raw: string): SidelineUriRef | null {
@@ -38,9 +42,25 @@ export function parseSidelineUri(raw: string): SidelineUriRef | null {
 
   const rest = trimmed.slice('sideline://'.length);
   const segmente = rest.split('/');
-  if (segmente.length !== 3) return null;
 
-  const [pluginSlug, entityType, id] = segmente.map((s) => {
+  let originInstance: string | undefined;
+  let pluginRaw: string;
+  let entityTypeRaw: string;
+  let idRaw: string;
+
+  if (segmente.length === 4 && segmente[0].startsWith('@')) {
+    originInstance = segmente[0].slice(1).trim().toLowerCase();
+    if (!ORIGIN_INSTANCE_REGEX.test(originInstance) || originInstance.includes('..')) {
+      return null;
+    }
+    [, pluginRaw, entityTypeRaw, idRaw] = segmente;
+  } else if (segmente.length === 3) {
+    [pluginRaw, entityTypeRaw, idRaw] = segmente;
+  } else {
+    return null;
+  }
+
+  const [pluginSlug, entityType, id] = [pluginRaw, entityTypeRaw, idRaw].map((s) => {
     try {
       return decodeURIComponent(s).trim();
     } catch {
@@ -53,13 +73,16 @@ export function parseSidelineUri(raw: string): SidelineUriRef | null {
     !ENTITY_TYPE_REGEX.test(entityType) ||
     !ENTITY_ID_REGEX.test(id) ||
     id === '.' ||
-    id === '..'
+    id === '..' ||
+    id.includes('..')
   ) {
     return null;
   }
 
+  const prefix = originInstance ? `sideline://@${originInstance}` : 'sideline:/';
   return {
-    raw: `sideline://${pluginSlug}/${entityType}/${encodeURIComponent(id)}`,
+    raw: `${prefix}/${pluginSlug}/${entityType}/${encodeURIComponent(id)}`,
+    ...(originInstance ? { originInstance } : {}),
     pluginSlug,
     entityType,
     id,
@@ -67,17 +90,28 @@ export function parseSidelineUri(raw: string): SidelineUriRef | null {
 }
 
 export function formatSidelineUri(params: {
+  originInstance?: string;
   pluginSlug: PluginId;
   entityType: string;
   id: string;
 }): string {
+  const prefix = params.originInstance ? `sideline://@${params.originInstance}` : 'sideline:/';
   const parsed = parseSidelineUri(
-    `sideline://${params.pluginSlug}/${params.entityType}/${encodeURIComponent(params.id)}`
+    `${prefix}/${params.pluginSlug}/${params.entityType}/${encodeURIComponent(params.id)}`
   );
   if (!parsed) {
     throw new Error('Ungültige Parameter für sideline://-URI.');
   }
   return parsed.raw;
+}
+
+/** Kanonische Source-URI für angepinnte Startseiten-Inhalte (Mein Bereich / Space-Hub). */
+export function baueHomeSourceUri(scopeType: 'user' | 'space', scopeId: string): string {
+  return formatSidelineUri({
+    pluginSlug: 'core',
+    entityType: scopeType === 'user' ? 'user-home' : 'space-home',
+    id: scopeId,
+  });
 }
 
 /**

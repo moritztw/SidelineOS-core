@@ -27,6 +27,7 @@ export function istGueltigesFrontendPlugin(kandidat: unknown): kandidat is Sidel
   const hatHomeWidget = istReactKomponente(obj.HomeWidget);
   const hatProfileTab = istReactKomponente(obj.ProfileTab);
   const hatEntitySlot = istReactKomponente(obj.EntitySlot);
+  const hatEntityEmbed = istReactKomponente(obj.EntityEmbed);
   const hatThemes = bereinigePluginThemePresets(obj.manifest.themes).length > 0;
 
   return (
@@ -38,6 +39,7 @@ export function istGueltigesFrontendPlugin(kandidat: unknown): kandidat is Sidel
     hatHomeWidget ||
     hatProfileTab ||
     hatEntitySlot ||
+    hatEntityEmbed ||
     hatThemes
   );
 }

@@ -10,7 +10,8 @@
 
 1. **Zero Hardcoded Plugin Dependencies:** Ein Plugin darf niemals direkt andere Plugins importieren oder deren interne Datenbank-Tabellen abfragen. Plugin-übergreifende Zusammenarbeit erfolgt ausschließlich über generische SDK-Primitive:
    - `sideline://<pluginSlug>/<entityType>/<id>`-URIs (`ctx.navigateToUri`, `manifest.entityRoutes`)
-   - `ui:entity-slot` (`manifest.entitySlots`, `EntitySlot`, `ctx.renderEntitySlots`)
+   - **Entity-, Preset- & Embed-System (Säule 1):** `manifest.entities[]`, `EntityEmbed`, `listPickableEntities`, `resolveEntities`, `ctx.openEntityPicker`, `ctx.renderEntity`, `ctx.renderEntityAttachments` (vollständiger Vertrag siehe `docs/handshakes/entity-embed-system-handshake.md`)
+   - **Kontext-Funktions-Slots (Säule 2):** `ui:entity-slot` (`manifest.entitySlots`, `EntitySlot`, `ctx.renderEntitySlots`)
    - `grants:manage` (`ctx.grants`)
 2. **Strikt isolierte Datenbank:** Kein direkter SQL-Zugriff auf `core.*` oder fremde `plugin_*`-Schemas. Jedes Plugin mit `db:plugin-schema` arbeitet ausschließlich in seinem eigenen, vom Core isolierten Schema `plugin_<slug>` (`search_path` wird pro Query erzwungen).
 3. **ImportMap-Vertrag im Frontend:** Die 6 Core-Shared-Pakete (`react`, `react/jsx-runtime`, `react-dom`, `react-dom/client`, `lucide-react`, `@sidelineos/plugin-sdk`) **müssen** beim Client-Build als `external` markiert werden. Das Einbetten von React bricht React-Hooks und verstößt gegen den SDK-v3.0-Vertrag.
